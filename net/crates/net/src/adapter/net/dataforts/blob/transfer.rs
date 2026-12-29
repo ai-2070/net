@@ -155,7 +155,9 @@ pub fn next_transfer_stream_id_to(local: u64, peer: u64) -> u64 {
 /// the event-frame length prefix so each raw data event rides one
 /// packet without overflowing the payload, and each `send_on_stream`
 /// of a single event sends exactly one packet (no partial-batch on
-/// backpressure).
+/// backpressure). A peer whose datagrams are to be smaller is sent smaller
+/// events; the receiver appends whatever comes. It orders them by the sequences
+/// of their packets, so an event of a transfer is never cut into pieces.
 const DATA_FRAME_BYTES: usize = 8000;
 
 /// Upper bound the receiver accepts for a chunk's `total_len`, so a
@@ -172,7 +174,7 @@ pub(crate) const SEND_RETRIES: usize = 64;
 
 /// Cap on how far ahead of the next-expected sequence the receiver will
 /// buffer out-of-order transfer packets. The sender can't have more than
-/// its window in flight, at most 1 MiB or about 130 frames,
+/// its window in flight, at most 1 MiB or about 850 of the smallest frames,
 /// so legitimate reordering never spans more than that; 1024 leaves
 /// margin while bounding the reorder buffer (a far-future seq is dropped
 /// and the sender retransmits it once the gap closes). Also bounds memory
@@ -913,7 +915,9 @@ async fn serve_chunk(
                 let total = bytes.len();
                 let mut offset = 0;
                 while offset < total {
-                    let end = (offset + DATA_FRAME_BYTES).min(total);
+                    // The path can change while the chunk is on its way.
+                    let frame = DATA_FRAME_BYTES.min(mesh.event_that_fits(requester));
+                    let end = (offset + frame).min(total);
                     if send_one(&mesh, &stream, bytes.slice(offset..end))
                         .await
                         .is_err()

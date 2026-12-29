@@ -2,7 +2,7 @@
 #
 # The audit compares the shipped headers, header by header, with two kinds of
 # baseline:
-#   * the last release tag's headers (--baseline-ref, default v0.50.0);
+#   * the last release tag's headers (--baseline-ref, default v0.51.0);
 #   * pinned fixtures in tests/c_abi/fixtures/, `<header>.<label>.h`, which
 #     stand in for one header at a point between releases. The first one,
 #     net_cortex.pre1167.h, exists because v0.39.0 never declared the token
@@ -43,15 +43,3 @@ old = "fn(*net_memories_adapter_t, u64, u64, u32) -> i32"
 new = "fn(*net_memories_adapter_t, u64, u64, u64, u32) -> i32"
 release = "0.40.0"
 reason = "#1167: a token is (origin, channel, seq); callers rebuild"
-
-# net_org_prepare, net_org_set_session_membership and
-# net_org_present_membership are new. The stamp is compared for equality, so a
-# caller built against the 0.50 header has to be rebuilt; no signature changed.
-
-[[break]]
-symbol = "NET_ORG_ABI_VERSION"
-baseline = "v0.50.0"
-old = "2"
-new = "4"
-release = "0.51.0"
-reason = "net_org_prepare and the session membership functions are added; callers that check the version rebuild"

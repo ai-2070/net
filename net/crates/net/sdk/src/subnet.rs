@@ -57,6 +57,8 @@ pub use net::adapter::net::subnet::{
     TopologySubnetId,
 };
 
+pub use net::adapter::net::subnet::admission_wire::SubnetAdmissionError;
+
 // The subnet provisioning surface now lives in the CORE
 // (`net::adapter::net::subnet::provision`) and is re-exported here
 // verbatim — ONE definition, two reachable places (review-10 P1-7).
@@ -204,6 +206,71 @@ pub mod admin {
         fact: &[u8],
     ) -> Result<SubnetControlOutcome, SubnetProvisionError> {
         Ok(node.apply_subnet_control_fact(fact)?)
+    }
+}
+
+impl crate::mesh::Mesh {
+    /// Attach this node to `subnet` at the peer `at`: present the credentials it
+    /// was issued, in wire bytes (`net-mesh subnet issue-direct`), and wait for
+    /// the peer's verdict.
+    ///
+    /// Attachment is per peer and per session. A service that takes calls from
+    /// named subnets (`serve_org_from`) refuses this node until it has attached
+    /// there, and again after a reconnect. A node has one attachment at a peer:
+    /// attaching elsewhere replaces it.
+    ///
+    /// [`Self::stay_in_subnet`] does all of this by itself.
+    pub async fn attach_to_subnet_at(
+        &self,
+        at: u64,
+        credentials: &[u8],
+        subnet: SubnetRef,
+        timeout: std::time::Duration,
+    ) -> Result<(), SubnetAdmissionError> {
+        let set = net::adapter::net::subnet::SubnetCredentialSet::from_bytes(credentials)
+            .map_err(|e| SubnetAdmissionError::Local(e.to_string()))?;
+        let rights = net::adapter::net::subnet::SubnetRights::ATTACH;
+        (self
+            .node()
+            .present_subnet_credentials(at, &set, subnet, rights, timeout))
+        .await
+    }
+
+    /// Attach this node to `subnet` at every peer it has a session with, now
+    /// and later, and again after each reconnect. `credentials` is as for
+    /// [`Self::attach_to_subnet_at`], and reaches every native peer that knows
+    /// the subnet's authority. The mesh has to be started.
+    ///
+    /// Returns at once. A protected call to a peer where the attachment is just
+    /// being made waits for it, 300 ms at most; [`Self::wait_in_subnet`] tells
+    /// how it went. A refusal is tried again after a while, up to a minute.
+    ///
+    /// Call it again with new credentials before the old ones expire.
+    pub fn stay_in_subnet(
+        &self,
+        credentials: &[u8],
+        subnet: SubnetRef,
+    ) -> Result<(), SubnetAdmissionError> {
+        let set = net::adapter::net::subnet::SubnetCredentialSet::from_bytes(credentials)
+            .map_err(|e| SubnetAdmissionError::Local(e.to_string()))?;
+        self.node().stay_in_subnet(set, subnet);
+        Ok(())
+    }
+
+    /// Wait until the peer `at` has admitted this node to the subnet of
+    /// [`Self::stay_in_subnet`]. Ends early if it refuses.
+    pub async fn wait_in_subnet(
+        &self,
+        at: u64,
+        timeout: std::time::Duration,
+    ) -> Result<(), SubnetAdmissionError> {
+        self.node().wait_in_subnet(at, timeout).await
+    }
+
+    /// Stop [`Self::stay_in_subnet`] and withdraw from the peers. Returns
+    /// whether it was on.
+    pub async fn leave_subnet(&self) -> bool {
+        self.node().leave_subnet().await
     }
 }
 

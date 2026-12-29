@@ -70,8 +70,8 @@ const POOL_SIZE: usize = 1;
 /// **A session bound over per-stream ownership, so it is RESERVED at
 /// admission rather than enforced by eviction.** Descriptors are
 /// per stream and each stream's own retransmit window bounds them,
-/// so nine streams each admitting 128 tiny reliable packets own
-/// 1 152 descriptors while every per-stream check still passes. The
+/// so nine streams each admitting 1 024 tiny reliable packets own
+/// 9 216 descriptors while every per-stream check still passes. The
 /// pre-repair table absorbed that by deleting its smallest key —
 /// ordered `(stream_id, seq)`, so the casualty was the *lowest*
 /// stream's oldest stamp, a packet another stream had been admitted
@@ -90,6 +90,11 @@ const POOL_SIZE: usize = 1;
 /// [`LeafError::ReliableWindowFull`]. Refusing is recoverable (an
 /// ack retires stamps and the caller retries); evicting another
 /// stream's ownership is not.
+///
+/// A device with little memory keeps fewer.
+#[cfg(not(feature = "compact-buffers"))]
+const MAX_RETRANSMIT_STAMPS: usize = 8_192;
+#[cfg(feature = "compact-buffers")]
 const MAX_RETRANSMIT_STAMPS: usize = 1_024;
 
 /// Process-wide session incarnation counter.
@@ -602,9 +607,9 @@ impl LeafSession {
             // **Three independent bounds, all checked before any
             // sequence is consumed.** Credit is bytes; the
             // retransmit window is a count of descriptors, and
-            // small messages exhaust the second first — 129
-            // one-byte reliable sends cost ~11.5 KiB against a
-            // 64 KiB window and overrun a 128-descriptor cap. Past
+            // small messages can exhaust the second first — past a
+            // grown window, 1025 one-byte reliable sends cost ~91 KiB
+            // and overrun a 1024-descriptor cap. Past
             // it `ReliableStream::on_send` evicts the oldest
             // still-unacknowledged descriptor: the packet is on the
             // wire, nothing can rebuild it, and neither a NACK nor
@@ -1376,13 +1381,13 @@ mod tests {
     /// recoverability.** Descriptors are per stream and each stream's
     /// own retransmit window bounds them, but the header stamps every
     /// descriptor needs to be rebuilt from live in ONE session-wide
-    /// table. Eight streams each admitting a full window of tiny
+    /// table. A dozen streams each admitting a full window of tiny
     /// reliable packets fill it while every per-stream check still
     /// passes, and the pre-repair table made room by deleting its
     /// smallest key — the LOWEST stream's oldest stamp, a packet that
     /// stream had been admitted to own.
     ///
-    /// Two halves. The ninth stream is refused typed, whole-message,
+    /// Two halves. One more stream is refused typed, whole-message,
     /// before any sequence is consumed; and the first stream's first
     /// packet is still rebuildable, which is the ownership the
     /// eviction used to destroy silently ([`LeafSession::rebuild`]
@@ -1392,20 +1397,14 @@ mod tests {
     fn a_full_stamp_table_refuses_a_new_stream_rather_than_evicting_an_owned_one() {
         let (leaf, _) = established();
         let base = 0x0002_0000_0000_0010u64;
-        // Per-stream descriptor headroom on the default window; the
-        // table holds `MAX_RETRANSMIT_STAMPS`, so this is how many
-        // streams it takes to fill it exactly.
-        let per_stream = net_wire::reliability::ReliableStream::max_pending_for_window(
-            net_wire::stream::DEFAULT_STREAM_WINDOW_BYTES,
-        );
-        let streams = MAX_RETRANSMIT_STAMPS / per_stream;
-        assert!(
-            streams > 1,
-            "the defect needs more than one stream to fit in the table"
-        );
+        // Less than the default window holds, by its bytes and its
+        // descriptors, and more than one stream's share of the table.
+        const PER_STREAM: usize = 512;
+        const _: () = assert!(MAX_RETRANSMIT_STAMPS.is_multiple_of(PER_STREAM));
+        let streams = MAX_RETRANSMIT_STAMPS / PER_STREAM;
 
         for n in 0..streams {
-            for _ in 0..per_stream {
+            for _ in 0..PER_STREAM {
                 leaf.build_packets(base + n as u64, 0, 0, 0, true, b"x")
                     .expect("each stream stays inside its own window");
             }

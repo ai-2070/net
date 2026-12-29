@@ -13,7 +13,7 @@ use tokio::net::UdpSocket;
 
 use crate::error::AdapterError;
 
-use super::protocol::MAX_PACKET_SIZE;
+use super::protocol::MAX_DATAGRAM_SIZE;
 #[cfg(test)]
 use super::protocol::{NetHeader, HEADER_SIZE};
 
@@ -182,6 +182,33 @@ fn set_buffer_size(size: usize, set: impl Fn(usize) -> io::Result<()>) -> io::Re
     }
 }
 
+/// Set the receive buffer past Linux's `net.core.rmem_max`, which is often
+/// about 200 KiB: some 15 full packets, as each is counted with what the kernel
+/// needs to keep it. A process may do that with `CAP_NET_ADMIN`, as the network
+/// service of a gateway has. Returns whether it could.
+#[cfg(target_os = "linux")]
+fn force_recv_buffer_size(socket: &socket2::Socket, size: usize) -> bool {
+    use std::os::fd::AsRawFd;
+    let size = libc::c_int::try_from(size).unwrap_or(libc::c_int::MAX);
+    // SAFETY: the socket is open for the whole call, and the value is a live
+    // `c_int` of the length that is given.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUFFORCE,
+            std::ptr::from_ref(&size).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    result == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn force_recv_buffer_size(_: &socket2::Socket, _: usize) -> bool {
+    false
+}
+
 impl SocketBufferConfig {
     /// The default of a [`MeshNode`](super::MeshNode).
     pub fn for_mesh() -> Self {
@@ -208,6 +235,8 @@ pub struct NetSocket {
     local_addr: SocketAddr,
     /// Receive buffer
     recv_buf: BytesMut,
+    /// To send one datagram that IP must not cut up.
+    whole: super::whole::Whole,
 }
 
 impl NetSocket {
@@ -233,7 +262,9 @@ impl NetSocket {
         )?;
 
         // Set buffer sizes
-        set_buffer_size(config.recv_buffer_size, |n| socket2.set_recv_buffer_size(n))?;
+        if !force_recv_buffer_size(&socket2, config.recv_buffer_size) {
+            set_buffer_size(config.recv_buffer_size, |n| socket2.set_recv_buffer_size(n))?;
+        }
         set_buffer_size(config.send_buffer_size, |n| socket2.set_send_buffer_size(n))?;
 
         // The port is this node's alone. No SO_REUSEADDR: for UDP it buys
@@ -243,6 +274,7 @@ impl NetSocket {
         // that didn't, also claim the port exclusively.
         #[cfg(windows)]
         set_exclusive_addr_use(&socket2)?;
+        super::whole::may_be_cut(&socket2, bind_addr);
 
         // Set non-blocking for tokio
         socket2.set_nonblocking(true)?;
@@ -276,7 +308,8 @@ impl NetSocket {
         Ok(Self {
             socket: Arc::new(socket),
             local_addr,
-            recv_buf: BytesMut::with_capacity(MAX_PACKET_SIZE),
+            recv_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
+            whole: Default::default(),
         })
     }
 
@@ -286,7 +319,8 @@ impl NetSocket {
         Ok(Self {
             socket: Arc::new(socket),
             local_addr,
-            recv_buf: BytesMut::with_capacity(MAX_PACKET_SIZE),
+            recv_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
+            whole: Default::default(),
         })
     }
 
@@ -330,7 +364,16 @@ impl NetSocket {
     /// Send a packet to a specific address
     #[inline]
     pub async fn send_to(&self, packet: &[u8], target: SocketAddr) -> io::Result<usize> {
-        self.socket.send_to(packet, target).await
+        let sent = self.socket.send_to(packet, target).await;
+        if sent.is_ok() {
+            return sent;
+        }
+        (self.whole.or_wait(sent, &self.socket, packet, target)).await
+    }
+
+    /// Send a packet in one datagram that IP must not cut up, now or not at all.
+    pub(super) fn try_send_whole(&self, packet: &[u8], target: SocketAddr) -> io::Result<usize> {
+        self.whole.try_send(&self.socket, packet, target)
     }
 
     /// Send a packet to the connected address
@@ -351,21 +394,22 @@ impl NetSocket {
     /// [`Self::send_to`] with an owned copy on `WouldBlock`.
     #[inline]
     pub fn try_send_to(&self, packet: &[u8], target: SocketAddr) -> io::Result<usize> {
-        self.socket.try_send_to(packet, target)
+        let sent = self.socket.try_send_to(packet, target);
+        self.whole.or_retry(sent, &self.socket, packet, target)
     }
 
     /// Receive a packet, returning the data and source address.
     ///
     /// Routes through tokio's `recv_buf_from(&mut BufMut)` for the same
     /// reason as [`PacketReceiver::recv`] (crypto-session perf #130): the
-    /// legacy `resize(MAX_PACKET_SIZE, 0)` + `recv_from(&mut [u8])` shape
+    /// legacy `resize(MAX_DATAGRAM_SIZE, 0)` + `recv_from(&mut [u8])` shape
     /// memset ~1500 bytes per packet only for the kernel to overwrite them
     /// on the next syscall. `recv_buf_from` writes directly into the
     /// `BytesMut`'s spare capacity, so the kernel's bytes are the first
     /// writers and no pre-init is needed.
     pub async fn recv_from(&mut self) -> io::Result<(Bytes, SocketAddr)> {
         self.recv_buf.clear();
-        self.recv_buf.reserve(MAX_PACKET_SIZE);
+        self.recv_buf.reserve(MAX_DATAGRAM_SIZE);
         let (_len, addr) = self.socket.recv_buf_from(&mut self.recv_buf).await?;
         Ok((self.recv_buf.split().freeze(), addr))
     }
@@ -376,7 +420,7 @@ impl NetSocket {
     /// as [`Self::recv_from`] — see that method's docs.
     pub async fn recv(&mut self) -> io::Result<Bytes> {
         self.recv_buf.clear();
-        self.recv_buf.reserve(MAX_PACKET_SIZE);
+        self.recv_buf.reserve(MAX_DATAGRAM_SIZE);
         let _len = self.socket.recv_buf(&mut self.recv_buf).await?;
         Ok(self.recv_buf.split().freeze())
     }
@@ -387,7 +431,7 @@ impl NetSocket {
     /// same reason as [`Self::recv_from`] — see that method's docs.
     pub fn try_recv_from(&mut self) -> io::Result<Option<(Bytes, SocketAddr)>> {
         self.recv_buf.clear();
-        self.recv_buf.reserve(MAX_PACKET_SIZE);
+        self.recv_buf.reserve(MAX_DATAGRAM_SIZE);
         match self.socket.try_recv_buf_from(&mut self.recv_buf) {
             Ok((_len, addr)) => Ok(Some((self.recv_buf.split().freeze(), addr))),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
@@ -484,6 +528,9 @@ pub struct PeerSink {
     /// `MeshNodeConfig::rtc`, so compiling the feature changes nothing.
     #[cfg(feature = "webrtc")]
     rtc: Option<Arc<super::rtc::RtcTransport>>,
+    /// How large the packets that go out here may be. `None`: as large as the
+    /// protocol allows.
+    packer: Option<Arc<super::mesh::Packer>>,
 }
 
 impl PeerSink {
@@ -495,7 +542,21 @@ impl PeerSink {
             relay_tunnels: Arc::new(RelayTunnels::default()),
             #[cfg(feature = "webrtc")]
             rtc: None,
+            packer: None,
         }
+    }
+
+    /// Pack what goes out here by the rules of `packer`.
+    #[must_use]
+    pub(super) fn with_packer(mut self, packer: Arc<super::mesh::Packer>) -> Self {
+        self.packer = Some(packer);
+        self
+    }
+
+    /// The rules for what goes out here, if there are any.
+    #[inline]
+    pub(super) fn packer(&self) -> Option<&super::mesh::Packer> {
+        self.packer.as_deref()
     }
 
     /// Attach the RTC admission side (Stage 3).
@@ -679,6 +740,15 @@ impl PeerSink {
         }
     }
 
+    /// Send `packet` over UDP in one datagram that IP must not cut up, now or
+    /// not at all. What goes another way is cut up by that.
+    pub(super) fn try_send_whole(&self, packet: &[u8], to: PeerAddr) -> io::Result<usize> {
+        match to {
+            PeerAddr::Udp(addr) => self.udp.try_send_whole(packet, addr),
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
     /// Awaited submission under a caller-chosen deadline. UDP: today's
     /// `bound_datagram_send(socket.send_to(..), addr, deadline)`.
     ///
@@ -783,7 +853,7 @@ impl PacketReceiver {
     pub fn new(socket: Arc<UdpSocket>) -> Self {
         Self {
             socket,
-            recv_buf: BytesMut::with_capacity(MAX_PACKET_SIZE),
+            recv_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
         }
     }
 
@@ -791,7 +861,7 @@ impl PacketReceiver {
     ///
     /// Routes through tokio's `recv_buf_from(&mut BufMut)` per
     /// crypto-session perf #130. The legacy
-    /// `resize(MAX_PACKET_SIZE, 0)` + `recv_from(&mut [u8])` shape
+    /// `resize(MAX_DATAGRAM_SIZE, 0)` + `recv_from(&mut [u8])` shape
     /// zero-filled ~1500 bytes per packet just for the kernel to
     /// overwrite them on the next syscall — pure wasted memset
     /// bandwidth at packet rate. `recv_buf_from` writes directly
@@ -799,7 +869,7 @@ impl PacketReceiver {
     /// so the kernel's bytes are the first writers and no
     /// pre-init is needed.
     ///
-    /// `clear()` + `reserve(MAX_PACKET_SIZE)` returns the buffer
+    /// `clear()` + `reserve(MAX_DATAGRAM_SIZE)` returns the buffer
     /// to length 0 while keeping the existing allocation; the
     /// `reserve` is a no-op once steady-state capacity is reached.
     /// The `freeze()` at the end transfers ownership of the
@@ -808,7 +878,7 @@ impl PacketReceiver {
     /// to reuse via `reserve`.
     pub async fn recv(&mut self) -> io::Result<(Bytes, SocketAddr)> {
         self.recv_buf.clear();
-        self.recv_buf.reserve(MAX_PACKET_SIZE);
+        self.recv_buf.reserve(MAX_DATAGRAM_SIZE);
         let (_len, addr) = self.socket.recv_buf_from(&mut self.recv_buf).await?;
         Ok((self.recv_buf.split().freeze(), addr))
     }
@@ -1177,6 +1247,20 @@ mod tests {
     use super::*;
 
     /// A tunnel nobody drains costs a shared loop the frame, not its time.
+    /// With `CAP_NET_ADMIN` a mesh socket has the buffer it asks for, whatever
+    /// `net.core.rmem_max` is. Without, it still opens, with what it can have.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_privileged_socket_has_the_receive_buffer_it_asks_for() {
+        let probe = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None);
+        let may = force_recv_buffer_size(&probe.expect("a socket"), MESH_RECV_BUFFER_SIZE);
+        let at = "127.0.0.1:0".parse().expect("an address");
+        let socket = NetSocket::with_config(at, SocketBufferConfig::for_mesh()).await;
+        let has = socket.expect("it opens").recv_buffer_size();
+        println!("privileged: {may}, has {has} bytes");
+        assert!(has >= if may { MESH_RECV_BUFFER_SIZE } else { 1 });
+    }
+
     #[tokio::test]
     async fn a_full_tunnel_refuses_a_shared_send_at_once() {
         let udp = NetSocket::new("127.0.0.1:0".parse().unwrap())
@@ -1355,7 +1439,7 @@ mod tests {
     /// on the receive buffer. Pre-fix every packet paid a
     /// `~1500 byte memset` to zero just for the kernel to
     /// overwrite the same bytes immediately. A regression that
-    /// flips back to `resize(MAX_PACKET_SIZE, 0)` would silently
+    /// flips back to `resize(MAX_DATAGRAM_SIZE, 0)` would silently
     /// re-introduce gigabytes/sec of memset on high-pps
     /// deployments — observable only as a microbenchmark
     /// regression at runtime, so pin via source inspection.
@@ -1374,7 +1458,7 @@ mod tests {
              requires pre-zeroing the buffer. Body: {body}"
         );
         assert!(
-            !body.contains("resize(MAX_PACKET_SIZE, 0)"),
+            !body.contains("resize(MAX_DATAGRAM_SIZE, 0)"),
             "regression: PacketReceiver::recv must NOT pre-zero the receive buffer; \
              pre-fix this memset ~1500 bytes per packet only for the kernel to \
              overwrite them immediately. Body: {body}"
@@ -1396,7 +1480,7 @@ mod tests {
     /// Per the same runtime-built-needle pattern as
     /// `batched_recv_must_use_set_len_not_resize_zero` in `linux.rs`,
     /// the bad needle is assembled at runtime from the template
-    /// `"resize({}, 0)"` and the identifier `"MAX_PACKET_SIZE"` so
+    /// `"resize({}, 0)"` and the identifier `"MAX_DATAGRAM_SIZE"` so
     /// this test's own assertion strings don't self-match in the
     /// inspected source.
     #[test]
@@ -1418,7 +1502,7 @@ mod tests {
             .unwrap_or(src_no_comments.len());
         let impl_body = &src_no_comments[impl_start..impl_end];
 
-        let bad_needle = format!("resize({}, 0)", "MAX_PACKET_SIZE");
+        let bad_needle = format!("resize({}, 0)", "MAX_DATAGRAM_SIZE");
         assert!(
             !impl_body.contains(&bad_needle),
             "regression: NetSocket receive methods must NOT pre-zero \

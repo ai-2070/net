@@ -26,8 +26,9 @@ The space is 16 bits — 65,536 IDs. The substrate has carved out the first `0x2
 | `0x0900`           | Replica group coordination (reserved, not active)          |
 | `0x0A00`           | Channel membership                                         |
 | `0x0A01`           | Identity proof (`SUBPROTOCOL_IDENTITY_PROOF`)              |
-| `0x0A02`           | Subnet admission (`SUBPROTOCOL_SUBNET_ADMISSION`): ChallengeRequest / Challenge / Present / Verdict |
-| `0x0B00`           | Stream-window flow control (24-byte payload, carries `ack_seq` for ack-driven retransmit pruning) |
+| `0x0A02`           | Subnet admission (`SUBPROTOCOL_SUBNET_ADMISSION`): ChallengeRequest / Challenge / Present / Verdict / Withdraw / Withdrawn. A Verdict with nonce 0 answers nothing: the verifier says that it holds no attachment of the peer, after a failure verdict that the session outlived |
+| `0x0A03`           | Session messages (`SUBPROTOCOL_SESSION_PROBE`): Probe / Ack ask whether the peer still holds the session, and with a padded Probe how large a datagram the path takes; Ended says that the sender dropped it or shuts down |
+| `0x0B00`           | Stream-window flow control (24-byte payload, carries `ack_seq` for ack-driven retransmit pruning; to a peer that announces `net.reliable.shared_datagram@1` it may share a datagram with the packet behind it) |
 | `0x0B01`           | Stream NACK — reliable-stream retransmit signaling         |
 | `0x0B02`           | Stream RESET — reliable-stream hard-failure signal         |
 | `0x0B03`           | Stream ACK — SACK-range acknowledgements for retransmit pruning |
@@ -38,6 +39,7 @@ The space is 16 bits — 65,536 IDs. The substrate has carved out the first `0x2
 | `0x0C04`           | Scoped capability announcement — the **encrypted** owner-scoped / granted-audience form of `0x0C00` (0.34) |
 | `0x0C05`           | Capability announcement part — one signed datagram of whole capability entries (reserved; not yet sent) |
 | `0x0C06`           | Capability part repair — `Want` / `NotHeld` re-requests for missing parts (reserved; not yet sent) |
+| `0x0C07`           | Direct links — the nodes a sender has a direct session with, told to its own peers so that relays skip those that already hear an origin; an older peer ignores it and is sent every copy |
 | `0x0D00`           | NAT-traversal reflex                                       |
 | `0x0D01`           | NAT-traversal rendezvous                                   |
 | `0x0E00`           | RedEX distributed replication                              |

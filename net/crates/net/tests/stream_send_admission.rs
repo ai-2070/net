@@ -247,14 +247,16 @@ async fn wire06_a_retried_first_reliable_send_still_states_the_boundary() {
         .await;
 }
 
-/// RPC-06 — the retransmit slots of a call in progress are its own. Two
-/// 17-packet calls on a 32-slot stream: the second is refused before its first
-/// packet. Pre-fix both saw 32 free slots and together evicted unacknowledged
-/// descriptors.
+/// RPC-06 — the retransmit slots of a call in progress are its own. Two calls
+/// that each need more than half of a stream's: the second is refused before its
+/// first packet. Pre-fix both saw them all free and together evicted
+/// unacknowledged descriptors.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rpc06_concurrent_calls_cannot_share_retransmit_slots() {
     let pair = Pair::new().await;
-    // A zero byte window: 32 slots and no byte credit in the way.
+    const SLOTS: usize = net_wire::reliability::ReliableStream::DEFAULT_MAX_PENDING;
+    const CALL: usize = SLOTS / 2 + 1;
+    // A zero byte window: no byte credit in the way.
     let reliable = pair.open(Reliability::Reliable, 0);
 
     let parked = Arc::new(Notify::new());
@@ -273,7 +275,7 @@ async fn rpc06_concurrent_calls_cannot_share_retransmit_slots() {
         });
     }
     let big = |call: &str| -> Vec<Bytes> {
-        (0..17)
+        (0..CALL)
             .map(|i| event(&format!("{call}-{i}"), 5000))
             .collect()
     };
@@ -288,7 +290,7 @@ async fn rpc06_concurrent_calls_cannot_share_retransmit_slots() {
         .a
         .send_on_stream(&reliable, &big("second"))
         .await
-        .expect_err("34 packets do not fit 32 slots");
+        .expect_err("two calls do not fit");
     assert!(matches!(err, StreamError::Backpressure), "got {err:?}");
     let headroom = pair
         .a
@@ -299,7 +301,7 @@ async fn rpc06_concurrent_calls_cannot_share_retransmit_slots() {
         .with_reliability(|r| r.retransmit_headroom());
     assert_eq!(
         headroom,
-        Some(32 - 17),
+        Some(SLOTS - CALL),
         "the parked call holds its slots, and the refused one took none"
     );
     release.notify_one();

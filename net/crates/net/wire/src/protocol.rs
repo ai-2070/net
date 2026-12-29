@@ -49,6 +49,14 @@ pub const NONCE_SIZE: usize = 12;
 #[cfg_attr(verus_only, verus_verify)]
 pub const MAX_PACKET_SIZE: usize = 8192;
 
+/// The largest datagram: a packet of the full size in every envelope a relay
+/// may put it in. Receive buffers have this size. With only
+/// [`MAX_PACKET_SIZE`], a relay cut a full packet short by its routing header.
+#[cfg_attr(verus_only, verus_verify)]
+pub const MAX_DATAGRAM_SIZE: usize = MAX_PACKET_SIZE
+    + crate::route_codec::ROUTING_HEADER_SIZE
+    + crate::route_hop::ROUTE_HOP_OVERHEAD;
+
 /// Maximum payload size (packet - header - tag)
 #[cfg_attr(verus_only, verus_verify)]
 pub const MAX_PAYLOAD_SIZE: usize = MAX_PACKET_SIZE - HEADER_SIZE - TAG_SIZE;

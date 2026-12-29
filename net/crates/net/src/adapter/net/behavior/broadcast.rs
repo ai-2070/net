@@ -28,6 +28,8 @@ pub const SUBPROTOCOL_CAPABILITY_ANN: u16 = 0x0C00;
 /// the guard, not merely new enough to have this constant.
 pub const SUBPROTOCOL_ROUTE_WITHDRAW: u16 = 0x0C01;
 
+// 0x0C07 (whom a node has a direct link to) lives in `super::direct_links`.
+
 // 0x0C02/0x0C03 (sensing interest / readiness attestation) are
 // sensing-owned and live in `super::sensing::wire` — committed there
 // per the SENSING_INTEREST_COALESCING_PLAN review-7 sign-off.

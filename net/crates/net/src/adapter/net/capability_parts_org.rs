@@ -771,6 +771,8 @@ pub(crate) struct OrgParts {
     /// peer node id with the session it was given on. Locked only after
     /// `own`.
     own_marks: parking_lot::Mutex<HashMap<u64, (u64, SentMark)>>,
+    /// Who gets a beacon of the own org era soon.
+    pub(super) beacons: super::OwedBeacons,
     record_clock: AtomicU64,
     /// Test seam: in the next own-era send to any peer that carries more
     /// than this many (non-refresh) parts, the part at this index is not
@@ -810,6 +812,7 @@ impl OrgParts {
             }),
             own: parking_lot::Mutex::new(OrgEmitter::default()),
             own_marks: parking_lot::Mutex::new(HashMap::new()),
+            beacons: super::OwedBeacons::default(),
             record_clock: AtomicU64::new(0),
             #[cfg(any(test, feature = "fixtures"))]
             send_drop: parking_lot::Mutex::new(None),
@@ -968,6 +971,10 @@ impl OrgParts {
         let (parts, mark) = own.emitter.catch_up(given);
         match mark {
             Some(mark) => {
+                if given.map(|given| (given.era, given.revision)) != Some((mark.era, mark.revision))
+                {
+                    self.beacons.owe(peer);
+                }
                 marks.insert(peer, (session, mark));
             }
             None => {
@@ -1065,13 +1072,20 @@ impl OrgParts {
     /// (kept verbatim to answer sealed `Want`s), delivered by `from`. Returns
     /// whether a record is due, and the copies to pass on to members waiting
     /// for an unexpired one ([`OrgInner::pull`]).
+    ///
+    /// The provider's clock may be `skew_secs` behind this node's, so what it
+    /// announces is held for that much longer than it signed: an authority that
+    /// takes its envelopes and calls has to go on seeing its services too. The
+    /// cache keeps the signed expiry, as a member that asks may allow for less.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ingest(
         &self,
         from: u64,
         provider: &EntityId,
-        part: &Part<'_>,
+        mut part: Part<'_>,
         envelope: &[u8],
         cert: CertInfo,
+        skew_secs: u64,
         now: Now,
     ) -> OrgIngest {
         let origin = provider.node_id();
@@ -1088,8 +1102,11 @@ impl OrgParts {
         inner
             .swept_secs
             .take_if(|swept| *swept > now.unix_ms / 1_000);
-        let verdict = inner.receiver.receive(from, origin, part, now);
-        let expiry = inner.receiver.profile().clamp_expiry(header.expiry, now);
+        let skew_secs = u32::try_from(skew_secs).unwrap_or(u32::MAX);
+        part.header.expiry = header.expiry.saturating_add(skew_secs);
+        let verdict = inner.receiver.receive(from, origin, &part, now);
+        let clamp = |expiry| inner.receiver.profile().clamp_expiry(expiry, now);
+        let (expiry, held_until) = (clamp(header.expiry), clamp(part.header.expiry));
         let events = inner.receiver.take_events();
         let taken = matches!(verdict, PartVerdict::Accepted | PartVerdict::OverBudget);
         if verdict == PartVerdict::Accepted {
@@ -1101,7 +1118,7 @@ impl OrgParts {
         if taken {
             inner.repair.note_taken(stream, &header, from, now.mono_ms);
             let held = inner.speaks.entry(origin).or_insert(0);
-            *held = (*held).max(expiry);
+            *held = (*held).max(held_until);
             if inner.known_members.len() < MAX_KNOWN_MEMBERS
                 || inner.known_members.contains_key(&origin)
             {
@@ -1706,7 +1723,7 @@ impl MeshNode {
             not_after: envelope.owner_cert().not_after,
         };
         let raw = envelope.to_bytes();
-        let ingested = org.ingest(from_node, &provider, &part, &raw, cert, now);
+        let ingested = org.ingest(from_node, &provider, part, &raw, cert, ictx.skew_secs, now);
         if ingested.due {
             ctx.capability_parts.wake();
         }
@@ -1767,7 +1784,15 @@ impl MeshNode {
             refuse();
             return;
         };
-        if sealed.check_binding(from_node, now_secs).is_err() {
+        let Some(authority) = ctx.node_authority.load_full() else {
+            refuse();
+            return;
+        };
+        let skew_secs = authority.config.verification_skew_secs;
+        if sealed
+            .check_binding(from_node, now_secs, skew_secs)
+            .is_err()
+        {
             refuse();
             return;
         }
@@ -1783,10 +1808,6 @@ impl MeshNode {
                 return;
             }
         }
-        let Some(authority) = ctx.node_authority.load_full() else {
-            refuse();
-            return;
-        };
         let store = ctx.org_revocation.load_full();
         let empty = OrgRevocationState::empty();
         let pinned = match store.as_ref().map(|s| s.snapshot_with_generation()) {
@@ -1809,7 +1830,7 @@ impl MeshNode {
             &owner_org,
             floors,
             now_secs,
-            authority.config.verification_skew_secs,
+            skew_secs,
         ) {
             Ok(opened) => opened,
             Err(refusal) => {
@@ -1942,10 +1963,11 @@ impl MeshNode {
             ) else {
                 continue;
             };
-            let Some(recipient) = ctx.peers.get(&peer).map(|p| PeerRecipient {
-                addr: p.addr(),
-                session: p.session.clone(),
-            }) else {
+            let Some(recipient) = ctx
+                .peers
+                .get(&peer)
+                .map(|p| PeerRecipient::of(&p, ctx.local_node_id))
+            else {
                 continue;
             };
             send_subprotocol_event(&ctx.sink, &recipient, SUBPROTOCOL_CAPABILITY_REPAIR, sealed)

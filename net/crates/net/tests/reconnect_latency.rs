@@ -46,7 +46,7 @@ use net::adapter::net::cortex::{
 };
 use net::adapter::net::mesh_rpc::CallOptions;
 use net::adapter::net::{
-    EntityKeypair, MeshNode, MeshNodeConfig, NoiseStaticKey, SocketBufferConfig,
+    EntityKeypair, MeshNode, MeshNodeConfig, NodeStatus, NoiseStaticKey, SocketBufferConfig,
 };
 use net::adapter::Adapter;
 use parking_lot::Mutex;
@@ -917,6 +917,78 @@ async fn a_peer_attached_by_a_routed_handshake_stays_relayable() {
     assert!(call.is_some(), "a stopped relaying to its live neighbour x");
 }
 
+/// X and B have a session through A and nothing to say to each other. Each is
+/// alive to the other for as long as it is, and failed once it is out of reach.
+///
+/// RED against heartbeats without a routing header: A dropped them, and either
+/// end took the other for failed 3 x session_timeout after its last call, 90 s
+/// at defaults.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_peer_behind_a_relay_stays_alive() {
+    let a = build(&Ident::generate(), same).await;
+    let b = build(&Ident::generate(), same).await;
+    let x = build(&Ident::generate(), same).await;
+    let ab = Link::new(a.local_addr(), b.local_addr()).await;
+    let xa = Link::new(x.local_addr(), a.local_addr()).await;
+    pair(&a, &b, &ab).await;
+    join_running(&x, &a, &xa).await;
+    serve(&b, "echo").await;
+    x.connect_via(xa.b_as_seen_by_a(), b.public_key(), b.node_id())
+        .await
+        .expect("x opens an end-to-end session with b through a");
+    let call = time_to_call(&x, b.node_id(), "echo", Duration::from_secs(5)).await;
+    assert!(call.is_some(), "precondition: x can call b through a");
+
+    let status = |of: &MeshNode, peer: &MeshNode| of.failure_detector().status(peer.node_id());
+    let verdict = scaled(Duration::from_secs(30)) * 3;
+    let idle_since = Instant::now();
+    while idle_since.elapsed() < verdict * 2 {
+        for (of, peer) in [(&x, &b), (&b, &x)] {
+            let after = idle_since.elapsed();
+            assert_ne!(
+                status(of, peer),
+                NodeStatus::Failed,
+                "a live peer behind a relay is taken for failed after {after:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    ab.cut();
+    let failed = time_until(verdict * 2, || status(&x, &b) == NodeStatus::Failed).await;
+    assert!(failed.is_some(), "x never notices that b is out of reach");
+}
+
+/// X calls B through A with bodies around the size of a packet, where the
+/// relay's header no longer fits beside them, and with one of many packets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_of_any_size_crosses_a_relay() {
+    let a = build(&Ident::generate(), same).await;
+    let b = build(&Ident::generate(), same).await;
+    let x = build(&Ident::generate(), same).await;
+    let ab = Link::new(a.local_addr(), b.local_addr()).await;
+    let xa = Link::new(x.local_addr(), a.local_addr()).await;
+    pair(&a, &b, &ab).await;
+    join_running(&x, &a, &xa).await;
+    serve(&b, "echo").await;
+    x.connect_via(xa.b_as_seen_by_a(), b.public_key(), b.node_id())
+        .await
+        .expect("x opens an end-to-end session with b through a");
+    for size in (7_800..8_200).step_by(10).chain([100_000, 1_000_000]) {
+        let body = Bytes::from(vec![7u8; size]);
+        let reply = x
+            .call(
+                b.node_id(),
+                "echo",
+                body.clone(),
+                opts(Duration::from_secs(2)),
+            )
+            .await;
+        let reply = reply.unwrap_or_else(|e| panic!("{size} bytes: {e}"));
+        assert_eq!(reply.body, body, "{size} bytes");
+    }
+}
+
 /// The default handshake budget: three attempts of 5 s.
 fn default_handshake(cfg: MeshNodeConfig) -> MeshNodeConfig {
     cfg.with_handshake(3, Duration::from_secs(5))
@@ -948,9 +1020,43 @@ async fn a_lost_handshake_datagram_costs_a_short_resend() {
     let msg2 = dial_losing([0, 1]).await;
     let both = dial_losing([1, 1]).await;
     eprintln!("[reconnect] lost_datagram msg1={msg1:?} msg2={msg2:?} both={both:?}");
-    assert!(msg1 < Duration::from_millis(1_000), "lost msg1: {msg1:?}");
-    assert!(msg2 < Duration::from_millis(1_000), "lost msg2: {msg2:?}");
-    assert!(both < Duration::from_millis(1_800), "lost both: {both:?}");
+    assert!(msg1 < Duration::from_millis(200), "lost msg1: {msg1:?}");
+    assert!(msg2 < Duration::from_millis(200), "lost msg2: {msg2:?}");
+    assert!(both < Duration::from_millis(400), "lost both: {both:?}");
+}
+
+/// The same for the proof of identity that follows. And when the peer's
+/// answers to the proof itself are lost, it has used up its challenge: repeats
+/// are refused, and the exchange starts over while there is time.
+///
+/// RED against three copies at fixed thirds of a quarter of the budget: a lost
+/// answer cost 167 ms, and half a second without any failed the proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_answer_does_not_fail_the_proof_of_identity() {
+    let a = build(&Ident::generate(), same).await;
+    let b = build(&Ident::generate(), same).await;
+    let link = Link::new(a.local_addr(), b.local_addr()).await;
+    pair(&a, &b, &link).await;
+    a.prove_identity_to(b.node_id()).await.expect("no loss");
+
+    let lose = |n| link.state.lose_next[1].store(n, Ordering::Release);
+    let t0 = Instant::now();
+    lose(1);
+    a.prove_identity_to(b.node_id()).await.expect("one lost");
+    let one = t0.elapsed();
+
+    // The answer with the challenge is through after two trips, and the first
+    // verdict leaves after three. None gets through for a while.
+    let t0 = Instant::now();
+    let (proof, ()) = tokio::join!(a.prove_identity_to(b.node_id()), async {
+        tokio::time::sleep(ONE_WAY * 5 / 2).await;
+        lose(u32::MAX);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        lose(0);
+    });
+    eprintln!("[reconnect] proof one={one:?} verdicts={:?}", t0.elapsed());
+    proof.expect("no verdict for 450 ms");
+    assert!(one < Duration::from_millis(150), "one lost: {one:?}");
 }
 
 /// A dial already running when its path comes back completes within about one

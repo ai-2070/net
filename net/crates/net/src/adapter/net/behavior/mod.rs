@@ -30,6 +30,7 @@ pub mod dataforts_capabilities;
 #[cfg(feature = "meshos")]
 pub mod deck;
 pub mod diff;
+pub(crate) mod direct_links;
 pub(crate) mod direct_rtt;
 pub mod fold;
 pub mod gang;
@@ -92,6 +93,7 @@ pub mod org_sensing_demand;
 pub mod org_stream_lifecycle;
 #[cfg(test)]
 pub mod org_stream_registry;
+pub mod org_verified;
 pub mod placement;
 pub mod placement_registry;
 pub mod predicate;

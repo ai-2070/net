@@ -1081,8 +1081,9 @@ async fn a_peer_that_stops_acknowledging_is_an_error() {
     assert!(sender.is_healthy().await);
 
     cut.store(true, std::sync::atomic::Ordering::Relaxed);
+    let slots = net_wire::reliability::ReliableStream::DEFAULT_MAX_PENDING as u64;
     let too_much = async {
-        for i in 0..200 {
+        for i in 0..2 * slots {
             sender.on_batch(numbered_batch(i..i + 1, 0)).await?;
         }
         Ok::<_, net::error::AdapterError>(())

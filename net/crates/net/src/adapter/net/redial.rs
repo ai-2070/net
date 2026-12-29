@@ -427,6 +427,13 @@ impl FirstInboundPush {
         }
     }
 
+    /// Whether `peer` has not been heard on `session` yet, so that it may not
+    /// have installed it.
+    pub(super) fn owes(&self, peer: u64, session: u64) -> bool {
+        self.count.load(std::sync::atomic::Ordering::Acquire) > 0
+            && self.pending.get(&peer).is_some_and(|owed| *owed == session)
+    }
+
     /// Claim the push owed to `peer` on `session`, if one is: `true`
     /// exactly once per registration, so the first inbound packet and the
     /// fallback settle never both push.

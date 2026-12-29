@@ -23,9 +23,9 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 | `0x0900` | Replica group coordination (reserved) |
 | `0x0A00` | Channel membership |
 | `0x0A01` | Identity proof (`SUBPROTOCOL_IDENTITY_PROOF`) |
-| `0x0A02` | Subnet admission (`SUBPROTOCOL_SUBNET_ADMISSION`): ChallengeRequest / Challenge / Present / Verdict |
-| `0x0A03` | Session incumbency probe (`SUBPROTOCOL_SESSION_PROBE`, NHS-02): Probe / Ack, 9 bytes (kind, nonce), on the session being asked about. A node with sensing on also times it, to measure the round trip to its direct peers |
-| `0x0B00` | Stream-window flow control |
+| `0x0A02` | Subnet admission (`SUBPROTOCOL_SUBNET_ADMISSION`): ChallengeRequest / Challenge / Present / Verdict / Withdraw / Withdrawn. A Verdict with nonce 0 answers nothing: the verifier says that it holds no attachment of the peer, after a failure verdict that the session outlived |
+| `0x0A03` | Session incumbency probe (`SUBPROTOCOL_SESSION_PROBE`, NHS-02): Probe / Ack / Ended, 9 bytes (kind, nonce), on the session it is about. A Probe may have any bytes behind that, which the receiver ignores: with them a node asks how large a datagram the path takes. Ended says that the sender dropped the session, because its peer's membership no longer holds or because the sender shuts down: the receiver takes the peer for failed at once. A node with sensing on also times it, to measure the round trip to its direct peers |
+| `0x0B00` | Stream-window flow control; may share a datagram with the packet behind it (see [`TRANSPORT.md`](TRANSPORT.md)) |
 | `0x0B01` | Stream retransmit request (NACK) |
 | `0x0B02` | Stream reset, 16 bytes (stream id, sequence to resume at): the sender gave up on what came before. Repeated until acknowledged. **Changed form:** 8 bytes, without the sequence, up to v0.50 |
 | `0x0B03` | Stream acknowledgement ranges (SACK) |
@@ -34,6 +34,7 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 | `0x0C04` | Scoped (org-private) capability announcement (`SUBPROTOCOL_SCOPED_CAPABILITY_ANN`): an encrypted, provider-signed envelope for one audience, flooded opaque — a descriptor envelope (version 1), or since slice 11 one sealed capability part of the owner stream (version 2); see the note below |
 | `0x0C05` | Capability announcement part (`SUBPROTOCOL_CAPABILITY_PART`): one signed datagram of whole entry records, one slice of a multi-part entry, or a refresh — sent and handled by default since v0.48 (see the note below; codec in `net_wire::cap_part`) |
 | `0x0C06` | Capability part repair (`SUBPROTOCOL_CAPABILITY_REPAIR`): `Want` / `NotHeld` — sent and handled since v0.48 (see the note below) |
+| `0x0C07` | Direct links (`SUBPROTOCOL_DIRECT_LINKS`): the nodes the sender has a direct session with, told to its peers only. Version byte, 8-byte sequence, then up to 128 node ids of 8 bytes, little-endian. Relays use it to leave out peers that hear an origin themselves (see "Announcements take the direct path" in `TRANSPORT.md`) |
 | `0x0D00` | NAT-traversal reflex |
 | `0x0D01` | NAT-traversal rendezvous |
 | `0x0D02` | RTC signalling (`RtcSignalMsg`: Offer / Answer / Candidate / Reject) — `webrtc` feature |
@@ -131,8 +132,8 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 >     for the owner stream, sealed under the owner audience key with
 >     associated data `net.cap.org-repair.v1 ‖ asker ‖ issued_at`, and signed
 >     by the asker.
->   - It is accepted only from the asker's own session, within ±60 s, from a
->     member whose certificate is valid and at or above its floor. Anything
+>   - It is accepted only from the asker's own session, within ±60 s or the
+>     authority's `verification_skew_secs` if that is more, from a member whose certificate is valid and at or above its floor. Anything
 >     else gets no answer.
 > - **Cleartext `Want` / `NotHeld`** never name a scope but 0. A cleartext
 >   `Want` for another scope is answered with nothing at all.

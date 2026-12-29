@@ -255,14 +255,13 @@ async fn rpc06_reliable_publishes_are_refused_not_evicted() {
         "a full window refuses as backpressure: {refusal:?}"
     );
     let capacity = ReliableStream::max_pending_for_window(DEFAULT_STREAM_WINDOW_BYTES);
-    assert_eq!(published, capacity, "every slot was filled first");
     assert_eq!(
         session
             .try_stream(STREAM)
             .unwrap()
             .with_reliability(|r| r.retransmit_headroom()),
-        Some(0),
-        "and every one of them is still owned"
+        Some(capacity - published),
+        "every one of them is still owned"
     );
 }
 
@@ -821,4 +820,188 @@ async fn a_full_inbound_queue_drops_fire_and_forget_events() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(drain_queue(&b).await.is_empty());
+}
+
+/// One call may be for more packets than the retransmit window ever holds. It
+/// used to be refused as if that would pass, and a caller that waited did so for
+/// good. It goes in parts now, and all of it arrives in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_larger_than_the_retransmit_window_goes_in_parts() {
+    const STREAM: u64 = 0xC3C0;
+    const EVENTS: u32 = 3_000;
+    let (a, b, seen) = pair(STREAM).await;
+    let stream = reliable_stream(&a, &b, STREAM, DEFAULT_STREAM_WINDOW_BYTES);
+    // Two do not fit one packet.
+    let events: Vec<Bytes> = (0..EVENTS)
+        .map(|n| {
+            let mut event = vec![0; 4_100];
+            event[..4].copy_from_slice(&n.to_le_bytes());
+            event.into()
+        })
+        .collect();
+    assert!(EVENTS as usize > ReliableStream::max_pending_for_window(DEFAULT_STREAM_WINDOW_BYTES));
+    let sent = tokio::time::timeout(Duration::from_secs(30), a.send_blocking(&stream, &events));
+    sent.await.expect("in time").expect("sent");
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while seen.lock().len() < EVENTS as usize {
+        assert!(
+            std::time::Instant::now() < end,
+            "{} arrived",
+            seen.lock().len()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let seen = seen.lock();
+    let numbers = seen
+        .iter()
+        .map(|event| u32::from_le_bytes(event[..4].try_into().unwrap()));
+    assert!(numbers.eq(0..EVENTS), "in order, once each");
+}
+
+/// The count of packets and the parts that a call is cut into are one rule.
+#[test]
+fn parts_of_a_call_hold_what_they_say() {
+    let sizes = [1usize, 700, 1_100, 1_126, 1_127, 3_000, 8_104, 20, 500, 500];
+    let events: Vec<Bytes> = (0..400)
+        .map(|n| vec![0; sizes[n * 7 % 10]].into())
+        .collect();
+    for packing in [
+        Packing {
+            room: 1_130,
+            piece: Some(1_126),
+        },
+        Packing {
+            room: 8_108,
+            piece: None,
+        },
+    ] {
+        for most in [1, 2, 9, 100, usize::MAX] {
+            let mut rest = &events[..];
+            while !rest.is_empty() {
+                let (packets, end) = MeshNode::packets_up_to(rest, packing, most);
+                assert!(end > 0);
+                assert!(packets <= most || end == 1, "{packets} of {most}");
+                let part = rest[..end].iter().cloned();
+                assert_eq!(Packets::pack(part, packing).packets.len(), packets);
+                rest = &rest[end..];
+            }
+        }
+    }
+}
+
+/// The path of `session` takes only the smallest datagrams from now on, and
+/// nothing larger is asked for in the next minute.
+fn shrink_path(session: &NetSession) {
+    let (search, least) = (session.path_size(), LEAST_MAX_DATAGRAM_BYTES);
+    let later = std::time::Instant::now() + Duration::from_secs(60);
+    search.begin(least, least, 0, later);
+    for _ in 0..10 {
+        if search.get() == Some(least) {
+            return;
+        }
+        if let Some(ask) = search.due(later) {
+            search.refused(ask.nonce);
+        }
+    }
+    panic!("still {:?}", search.get());
+}
+
+/// The path of a blob shrinks while the blob is on it. An event that was cut to
+/// fit was never put in its place: the receiver waited for the sequences of its
+/// first pieces, until it gave up after 15 s.
+#[cfg(feature = "dataforts")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blob_arrives_over_a_path_that_shrinks_meanwhile() {
+    use super::super::dataforts::blob::{BlobAdapter, BlobRef, MeshBlobAdapter};
+    use crate::adapter::net::redex::Redex;
+
+    let (a, b, _) = pair(0xC3D0).await;
+    let blobs = |name| Arc::new(MeshBlobAdapter::new(name, Arc::new(Redex::new())));
+    let holder = blobs("a");
+    a.serve_blob_transfer(holder.clone());
+    b.serve_blob_transfer(blobs("b"));
+    let blob: Vec<u8> = (0..2_000_000u32).map(|n| (n % 251) as u8).collect();
+    let hash: [u8; 32] = blake3::hash(&blob).into();
+    let of = BlobRef::small("mesh://shrinks", hash, blob.len() as u64);
+    holder.store(&of, &blob).await.expect("stored");
+
+    let session = a.peers.get(&b.node_id()).unwrap().session.clone();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while session.path_size().get() != Some(DEFAULT_MAX_DATAGRAM_BYTES) {
+        assert!(std::time::Instant::now() < end, "the search has not begun");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let packer = a.sink.packer().expect("a packer");
+    let takes_pieces = ControlSupport {
+        event_pieces: true,
+        ..ControlSupport::default()
+    };
+    let known = (takes_pieces, std::time::Instant::now());
+    packer.support.insert(b.node_id(), known);
+    a.set_stream_deliver_hook_for_test(Some(Arc::new(move |_, seq, _| {
+        if seq == 100 {
+            shrink_path(&session);
+        }
+        Box::pin(async { StreamDeliverVerdict::Deliver })
+    })));
+    let fetched = b.transfer_fetch_chunk(a.node_id(), hash);
+    let fetched = tokio::time::timeout(Duration::from_secs(10), fetched).await;
+    assert!(fetched.expect("in time").expect("fetched") == blob);
+
+    // The path can shrink between the choice of an event's size and the packing
+    // of it, too.
+    let id = super::super::dataforts::blob::transfer_stream_id(77);
+    let stream = reliable_stream(&a, &b, id, DEFAULT_STREAM_WINDOW_BYTES);
+    a.send_on_stream(&stream, &[vec![1; 8_000].into()])
+        .await
+        .expect("sent");
+    let session = a.peers.get(&b.node_id()).unwrap().session.clone();
+    let packets = session.try_stream(id).unwrap().current_tx_seq();
+    assert_eq!(packets, 1, "an event of a transfer is never cut");
+}
+
+/// A publish of several packets with room for only one in the congestion window.
+/// It sent that one, waited a second for more, and then said that nothing had
+/// been sent, so its caller published all of it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publish_of_several_packets_is_not_held_up_after_the_first() {
+    const STREAM: u64 = 0xC3E0;
+    const BUSY: u64 = 0xC3E1;
+    let (a, b, seen) = pair(STREAM).await;
+    let session = a.peers.get(&b.node_id()).unwrap().session.clone();
+    shrink_path(&session);
+    // More is under way on another stream than the window takes.
+    session.open_stream_full(BUSY, true, 1, 0);
+    let mut under_way = Vec::new();
+    while let TxAdmission::Admitted(ticket) = session.admit_tx(TxRequest {
+        stream_id: BUSY,
+        lifetime: None,
+        positions: 1,
+        bytes: 8_192,
+        requested_reliable: true,
+        lossy: false,
+        credit: CreditMode::Windowed,
+        congestion: Congestion::EachPacket,
+        reservation: None,
+    }) {
+        under_way.push(ticket);
+        assert!(under_way.len() < 1_000, "the window has no end");
+    }
+
+    // The other packets cannot go because the first is acknowledged.
+    b.block_peer(a.local_addr());
+    let events: Vec<Bytes> = (0..7u8).map(|n| vec![n; 1_000].into()).collect();
+    let started = std::time::Instant::now();
+    a.publish_to_peer(b.node_id(), 0xC3, STREAM, true, &events)
+        .await
+        .expect("a stream with nothing under way may always send");
+    assert!(started.elapsed() < Duration::from_millis(500), "it waited");
+    let refused = (a.publish_to_peer(b.node_id(), 0xC3, STREAM, true, &events)).await;
+    let refused = refused.expect_err("there is no room at all");
+    assert!(is_publish_backpressure(&refused), "{refused}");
+    let sent = session.try_stream(STREAM).unwrap().current_tx_seq();
+    assert_eq!(sent, 7, "nothing of the second was sent");
+    b.unblock_peer(&a.local_addr());
+    let want: Vec<&[u8]> = events.iter().map(|e| &e[..]).collect();
+    expect_delivered(&seen, &want, "once each").await;
 }

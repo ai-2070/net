@@ -210,13 +210,14 @@ async fn a_lost_first_subscribe_is_sent_again_soon() {
     );
 }
 
-/// The early repeat is added to the even schedule, not taken from it: the
+/// The early repeats are added to the even schedule, not taken from it: the
 /// later transmissions stay where they were and the budget is unchanged.
 #[test]
-fn membership_waits_add_an_early_repeat_to_an_even_schedule() {
+fn membership_waits_add_early_repeats_to_an_even_schedule() {
     let ms = Duration::from_millis;
     let plan = |budget, attempts| membership_waits(budget, attempts).collect::<Vec<_>>();
-    assert_eq!(plan(ms(3_000), 3), [ms(200), ms(800), ms(1_000), ms(1_000)]);
+    let early = [ms(50), ms(150), ms(800), ms(1_000), ms(1_000)];
+    assert_eq!(plan(ms(3_000), 3), early);
     assert_eq!(plan(ms(300), 3), [ms(100); 3], "already close together");
     assert_eq!(
         plan(ms(5_000), 1),
@@ -224,4 +225,16 @@ fn membership_waits_add_an_early_repeat_to_an_even_schedule() {
         "one attempt is single-shot"
     );
     assert_eq!(plan(ms(5_000), 0), [ms(5_000)]);
+}
+
+/// Copies of a proof's messages lie ever further apart, and the last one has all
+/// the time that is left.
+#[test]
+fn waits_for_answer_grow_and_fill_the_budget() {
+    let ms = Duration::from_millis;
+    let plan = |budget, copies| waits_for_answer(budget, copies).collect::<Vec<_>>();
+    assert_eq!(plan(ms(1_000), 4), [ms(50), ms(150), ms(450), ms(350)]);
+    assert_eq!(plan(ms(150), 4), [ms(50), ms(100)], "no time for more");
+    assert_eq!(plan(ms(1_000), 1), [ms(1_000)]);
+    assert!(plan(ms(0), 4).is_empty());
 }

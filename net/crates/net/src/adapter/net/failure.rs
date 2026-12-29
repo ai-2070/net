@@ -476,6 +476,38 @@ impl FailureDetector {
         newly_failed.into_iter().map(|e| e.node_id).collect()
     }
 
+    /// The peer said that it ended the incarnation `epoch`: fail it now, as
+    /// [`Self::check_all`] does once it has missed enough heartbeats.
+    ///
+    /// Nothing happens if the detector follows a newer incarnation, or has
+    /// failed this one already.
+    pub fn fail_incarnation(&self, node_id: u64, addr: PeerAddr, epoch: u64) {
+        let failed = {
+            let mut state = self.nodes.entry(node_id).or_insert_with(|| {
+                self.num_nodes.fetch_add(1, Ordering::Relaxed);
+                NodeState::new(addr, epoch)
+            });
+            let other = state.epoch != 0 && state.epoch != epoch;
+            if other || state.status == NodeStatus::Failed {
+                return;
+            }
+            state.status = NodeStatus::Failed;
+            // Ordered under the shard guard, like every verdict.
+            state.verdict_seq = self.issue_verdict_seq();
+            PeerFailureEvent {
+                node_id,
+                addr: state.addr,
+                epoch,
+                verdict_seq: state.verdict_seq,
+                status: VerdictStatus::Failed,
+            }
+        };
+        self.total_failures.fetch_add(1, Ordering::Relaxed);
+        if let Some(cb) = &self.on_failures {
+            cb(self, &[failed]);
+        }
+    }
+
     /// Get node status
     pub fn status(&self, node_id: u64) -> NodeStatus {
         self.nodes
@@ -1199,6 +1231,25 @@ impl Default for RecoveryManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_that_says_it_ended_fails_at_once_and_once() {
+        let failed = Arc::new(Mutex::new(Vec::new()));
+        let seen = failed.clone();
+        let detector = FailureDetector::new()
+            .on_failures(move |_, events| seen.lock().extend(events.iter().map(|e| e.epoch)));
+        let addr = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+        detector.heartbeat_for_incarnation(7, addr, 2);
+        // About the incarnation before this one.
+        detector.fail_incarnation(7, addr, 1);
+        assert_eq!(detector.status(7), NodeStatus::Healthy);
+        detector.fail_incarnation(7, addr, 2);
+        detector.fail_incarnation(7, addr, 2);
+        assert_eq!(detector.status(7), NodeStatus::Failed);
+        assert_eq!(*failed.lock(), [2]);
+        detector.heartbeat_for_incarnation(7, addr, 3);
+        assert_eq!(detector.status(7), NodeStatus::Healthy);
+    }
 
     #[test]
     fn test_failure_detector_basic() {

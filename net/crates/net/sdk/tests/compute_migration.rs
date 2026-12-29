@@ -1056,6 +1056,14 @@ async fn a_target_that_restarts_in_the_handover_does_not_lose_the_daemon() {
     }
     // Which the target replays one after the other for some time.
     assert!(accepted > 20, "precondition: {accepted} events");
+    // It takes no more events a moment before it is listed.
+    let listed = async {
+        while source_rt.frozen_daemons().is_empty() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let listed = tokio::time::timeout(Duration::from_millis(200), listed).await;
+    listed.expect("the stopped copy is kept");
     let frozen = source_rt.frozen_daemons();
     assert_eq!(frozen.len(), 1);
     assert_eq!(

@@ -219,6 +219,10 @@ rand = "0.10"
 anyhow = "1"
 schemars = "1"
 
+# The vehicle example puts nodes in network namespaces of their own.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["thread"] }
+
 [features]
 # R6: pass the core's `webrtc` transport through, so an SDK
 # consumer can build the browser-facing anchor whose enrollment
@@ -503,6 +507,18 @@ required-features = ["net", "cortex"]
 # through hubs, and cut off when its membership or a permission is revoked.
 [[example]]
 name = "agent_swarm"
+required-features = ["net", "cortex"]
+
+# A BMW M5 (G90): its computers, services and bridged sensors in one
+# organization, with a call matrix, arbitration and latency.
+[[example]]
+name = "vehicle"
+required-features = ["net", "cortex"]
+
+# Four nodes of an organization, upgraded one at a time from an older release:
+# who can call whom at each step.
+[[example]]
+name = "release_mix"
 required-features = ["net", "cortex"]
 
 # OSDK-L X2 — generate a live cross-org call scenario (adopted authorities,

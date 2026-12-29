@@ -141,6 +141,7 @@ async fn attaching_replays_only_the_tenants_own_announcements() {
 
     MeshNode::replay_relay_announcements_once(
         0xB2,
+        ctx.local_node_id,
         &ctx.relay_announcements,
         &ctx.capability_parts,
         &ctx.peers,
@@ -150,6 +151,7 @@ async fn attaching_replays_only_the_tenants_own_announcements() {
     .await;
     MeshNode::replay_relay_announcements_once(
         0x0E,
+        ctx.local_node_id,
         &ctx.relay_announcements,
         &ctx.capability_parts,
         &ctx.peers,
@@ -300,6 +302,7 @@ async fn a_provisional_session_sees_no_tenants_announcements() {
     hold(&ctx, 0x0F, None);
     MeshNode::replay_relay_announcements_once(
         0xC1,
+        ctx.local_node_id,
         &ctx.relay_announcements,
         &ctx.capability_parts,
         &ctx.peers,
@@ -332,6 +335,7 @@ async fn a_departed_origins_announcement_stays_in_its_tenant() {
     install(&ctx, 0xB2, b_addr, Some(GAME_B));
     MeshNode::replay_relay_announcements_once(
         0xB2,
+        ctx.local_node_id,
         &ctx.relay_announcements,
         &ctx.capability_parts,
         &ctx.peers,
@@ -371,6 +375,7 @@ async fn the_second_replay_pass_leaves_out_what_parts_cover() {
         for (full, expected) in [(true, 2), (false, second)] {
             MeshNode::replay_relay_announcements_once(
                 peer,
+                ctx.local_node_id,
                 &ctx.relay_announcements,
                 &ctx.capability_parts,
                 &ctx.peers,
@@ -794,4 +799,45 @@ fn forwarded_pair_counts_are_bounded() {
     forwarded.count(1, 0xB1);
     assert_eq!(forwarded.get(1, 0xB1), 2);
     assert_eq!(forwarded.get(u32::MAX, 0xA2), 0);
+}
+
+/// A node that stays in its subnet presents its credentials to native peers
+/// only, so a call to a browser has nothing to wait for. RED before it looked
+/// at the peer: every protected call to one took 300 ms longer.
+#[tokio::test]
+async fn a_call_to_a_browser_does_not_wait_for_a_subnet() {
+    use crate::adapter::net::subnet::{SubnetCredentialSet, SubnetGrant, SubnetRights};
+    let (node, root) = (node().await, EntityKeypair::generate());
+    let ctx = node.dispatch_ctx();
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let (player, stranger, native) = (0xA1, 0xA2, 0x0E);
+    install(&ctx, player, addr, Some(GAME_A));
+    install(&ctx, stranger, addr, None);
+    make_provisional(&ctx, stranger);
+    install(&ctx, native, addr, None);
+
+    let subnet = crate::adapter::net::subnet::SubnetRef {
+        authority: root.entity_id().clone(),
+        path: crate::adapter::net::subnet::TopologySubnetId::new(&[1]),
+    };
+    let grant = SubnetGrant::try_issue(
+        &root,
+        subnet.authority.clone(),
+        subnet.path,
+        0,
+        node.entity_id().clone(),
+        SubnetRights::ATTACH,
+        1,
+        1,
+        60,
+    );
+    let set = SubnetCredentialSet::Direct(grant.expect("a grant"));
+    // The node is not started, so no peer is ever asked.
+    node.stay_in_subnet(set, subnet);
+    let within = Duration::from_millis(100);
+    for (peer, waits) in [(player, false), (stranger, false), (native, true)] {
+        let began = std::time::Instant::now();
+        node.settle_in_subnet(peer, within).await;
+        assert_eq!(began.elapsed() >= within, waits, "{peer:#x}");
+    }
 }

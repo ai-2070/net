@@ -6202,15 +6202,15 @@ async fn concurrent_sends_cannot_break_a_fragment_groups_sequence_ownership() {
 /// packet then took BYTE admission only, while
 /// `ReliableStream::on_send` evicts the OLDEST unacknowledged
 /// descriptor at capacity. So with the documented unbounded byte
-/// window (`window_bytes = 0`, descriptor capacity 32) and 31
-/// pending single-packet sends, a newly allowed two-piece event
-/// passed the gate and then needed 33 slots: the second fragment
+/// window (`window_bytes = 0`) and all but one descriptor slot taken
+/// by pending single-packet sends, a newly allowed two-piece event
+/// passed the gate and then needed one too many: the second fragment
 /// evicted a lost head, whose retransmit could no longer be
 /// rebuilt, and the send still returned `Ok`. Untracked eviction is
 /// not a send policy.
 ///
 /// The receiver's pump is paused, so nothing is acknowledged and the
-/// 31 descriptors really are outstanding — that is the premise, and
+/// descriptors really are outstanding — that is the premise, and
 /// it is asserted rather than assumed.
 ///
 /// Inverse: drop the `retransmit_headroom` arm from
@@ -6220,6 +6220,7 @@ async fn concurrent_sends_cannot_break_a_fragment_groups_sequence_ownership() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oversized_send_is_refused_rather_than_evicting_a_descriptor() {
     const STREAM: u64 = 0x07AB;
+    const SLOTS: usize = net_wire::reliability::ReliableStream::DEFAULT_MAX_PENDING;
     const PENDING: usize = 31;
 
     let (a, b, _, _) = pair_with(rtc_config(), rtc_config()).await;
@@ -6247,14 +6248,24 @@ async fn an_oversized_send_is_refused_rather_than_evicting_a_descriptor() {
         .peer_session_for_test(b_id)
         .expect("A's session to B")
         .clone();
+    // The channel's own queue does not take enough packets to use up the rest,
+    // so another call has them.
+    let lifetime = net_wire::session::StreamLifetime {
+        session_id: session.session_id(),
+        epoch: session.try_stream(STREAM).expect("stream").epoch(),
+    };
+    let taken = (SLOTS - PENDING - 1) as u32;
+    let _other_call = session
+        .reserve_tx_call(STREAM, lifetime, taken, true)
+        .expect("free slots");
     let headroom = session
         .get_or_create_stream(STREAM)
         .with_reliability(|r| r.retransmit_headroom());
     assert_eq!(
         headroom,
         Some(1),
-        "premise: {PENDING} descriptors are outstanding against a capacity \
-         of 32, so exactly one slot is left"
+        "premise: {PENDING} descriptors are outstanding and {taken} slots taken \
+         of {SLOTS}, so exactly one slot is left"
     );
     let seq_before = tx_seq_of(&a, b_id, STREAM);
 

@@ -670,3 +670,76 @@ async fn a_lost_chunk_request_is_sent_again() {
     assert_eq!(got.expect("fetch").as_ref(), bytes.as_slice());
     assert_eq!(to_lose.load(Ordering::SeqCst), 0, "nothing was lost");
 }
+
+/// With a limit on its datagrams, nothing of a blob goes out in a larger one,
+/// and lost ones are sent again as small as they were. The receiver keeps to
+/// the default: it needs to know nothing of this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_keeps_to_the_largest_datagram() {
+    use net::adapter::net::dataforts::blob::is_transfer_stream_id;
+    use net::adapter::net::NetHeader;
+    use std::sync::atomic::AtomicUsize;
+
+    const MOST: usize = 1_232;
+    let holder = test_config().with_max_datagram_bytes(MOST);
+    let holder = MeshNode::new(EntityKeypair::generate(), holder).await;
+    let (node_a, node_b) = (Arc::new(holder.expect("holder")), build_node().await);
+    let (a_id, b_id) = (node_a.node_id(), node_b.node_id());
+
+    // The largest datagram of a transfer, and how many there were. Every
+    // 50th of those from A is lost.
+    let seen = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+    let bind = async || Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let (faces_a, faces_b) = (bind().await, bind().await);
+    let a_seen_by_b = faces_b.local_addr().unwrap();
+    for (from, to, dest, watched) in [
+        (faces_a.clone(), faces_b.clone(), node_b.local_addr(), true),
+        (faces_b, faces_a, node_a.local_addr(), false),
+    ] {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                let Ok((n, _)) = from.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let of_a_transfer = NetHeader::from_bytes(&buf[..n])
+                    .is_some_and(|header| is_transfer_stream_id(header.stream_id));
+                if watched && of_a_transfer {
+                    seen.0.fetch_max(n, Ordering::SeqCst);
+                    if seen.1.fetch_add(1, Ordering::SeqCst) % 50 == 49 {
+                        continue;
+                    }
+                }
+                let _ = to.send_to(&buf[..n], dest).await;
+            }
+        });
+    }
+    let accept = {
+        let node_a = node_a.clone();
+        tokio::spawn(async move { node_a.accept(b_id).await })
+    };
+    node_b
+        .connect(a_seen_by_b, node_a.public_key(), a_id)
+        .await
+        .expect("connect");
+    accept.await.unwrap().expect("accept");
+    node_a.start();
+    node_b.start();
+
+    let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
+    node_a.serve_blob_transfer(adapter_a.clone());
+    node_b.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new()))));
+    let bytes = payload(300_000);
+    let (hash, blob_ref) = small_ref(&bytes);
+    adapter_a.store(&blob_ref, &bytes).await.expect("A store");
+    let fetch = node_b.transfer_fetch_chunk(a_id, hash);
+    let got = tokio::time::timeout(Duration::from_secs(10), fetch).await;
+    assert_eq!(got.expect("in time").expect("fetch").as_ref(), bytes);
+
+    let (largest, count) = (&seen.0, &seen.1);
+    let largest = largest.load(Ordering::SeqCst);
+    // A routing header would still have fitted.
+    assert_eq!(largest, MOST - 18, "full, and no fuller");
+    assert!(count.load(Ordering::SeqCst) > bytes.len() / MOST);
+}

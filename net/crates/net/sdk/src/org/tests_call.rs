@@ -166,8 +166,41 @@ async fn plan_builds_the_canonical_same_org_intent() {
     assert_eq!(intent.provider_owner_org, a.org_id());
     assert_eq!(&intent.provider, provider.entity_id());
     assert_eq!(intent.capability, capability);
-    assert_eq!(intent.proof_ttl_secs, 30, "the shared frozen TTL");
+    assert_eq!(intent.proof_ttl_secs, 15, "half of what a provider accepts");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The clocks of a caller and a provider that allows for no difference may be
+/// seconds apart, either way.
+///
+/// RED against a proof that is good for the longest a provider accepts: a caller
+/// 20 ms ahead was refused.
+#[tokio::test]
+async fn a_call_allows_for_clocks_that_differ() {
+    const SECOND: u64 = 1_000_000_000;
+    let at = 1_700_000_000 * SECOND;
+    let org = org_a();
+    let caller = EntityKeypair::generate();
+    let member = caller.entity_id().clone();
+    let capability = CapabilityAuthorityId::for_tag("nrpc:svc");
+    let proof = net::adapter::net::behavior::org_call::OrgCallProof::sign_for_call(
+        &caller,
+        OrgMembershipCert::try_issue(&org, member.clone(), 1, 3_600).expect("membership"),
+        OrgDispatcherGrant::try_issue(&org, member, DispatcherScope::Exact(capability), 3_600)
+            .expect("dispatcher"),
+        None,
+        org.org_id(),
+        org.org_id(),
+        EntityKeypair::generate().entity_id().clone(),
+        1,
+        capability,
+        at + super::call::DEFAULT_PROOF_TTL_SECS * SECOND,
+        [0; 32],
+    );
+    for ahead in [SECOND / 50, SECOND, 14 * SECOND] {
+        assert_eq!(proof.check_expiry_at(at - ahead, 0), Ok(()));
+        assert_eq!(proof.check_expiry_at(at + ahead, 0), Ok(()));
+    }
 }
 
 #[tokio::test]

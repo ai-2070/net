@@ -60,6 +60,7 @@ use super::org_call::{OrgCallProof, OrgStreamCallProof, RpcCallShape, MAX_ORG_CA
 use super::org_grant::CapabilityAuthorityId;
 use super::org_grant_revocation::RevokedGrantKind;
 use super::org_revocation::OrgRevocationState;
+use super::org_verified::{CredentialKey, VerifiedCredentials};
 use crate::adapter::net::identity::{EntityId, MAX_TOKEN_CLOCK_SKEW_SECS};
 
 /// The admission mode a provider registered for one capability
@@ -256,6 +257,9 @@ pub enum AdmissionDenied {
     /// The provider-local policy (application veto, run LAST)
     /// rejected the call.
     ProviderPolicyRejected,
+    /// The service takes calls from named subnets only, and the caller is not
+    /// admitted at this provider to any of them on its current session.
+    CallerOutsideSubnets,
 }
 
 impl std::fmt::Display for AdmissionDenied {
@@ -308,7 +312,7 @@ impl CoarseAdmissionReason {
 
 impl AdmissionDenied {
     /// Whether the refusal is charged to the peer's failed-admission budget.
-    /// Two say nothing about what the caller sent:
+    /// Three are not:
     ///
     /// - `AuthorityChanged` (D7): the §9.5 stability recheck failed because
     ///   the provider's own security view moved mid-verification, an org
@@ -318,10 +322,16 @@ impl AdmissionDenied {
     ///   and was refused where a slot was free. Refusing it is cheap: the
     ///   node and caller limits are checked before any signature, and a call
     ///   over the organization's limit has used up a replay slot.
+    /// - `CallerOutsideSubnets`: an honest caller is outside after every
+    ///   reconnect, until it has presented its subnet credentials again.
+    ///   Charged, its retries would keep it out afterwards too. It is refused
+    ///   before any signature.
     pub fn counts_as_failed_admission(&self) -> bool {
         !matches!(
             self,
-            AdmissionDenied::AuthorityChanged | AdmissionDenied::ActiveStreamCapacity
+            AdmissionDenied::AuthorityChanged
+                | AdmissionDenied::ActiveStreamCapacity
+                | AdmissionDenied::CallerOutsideSubnets
         )
     }
 
@@ -375,7 +385,8 @@ impl AdmissionDenied {
             | D::BindingInvalid
             | D::Replay
             | D::CallIdCollision
-            | D::ProviderPolicyRejected => C::Denied,
+            | D::ProviderPolicyRejected
+            | D::CallerOutsideSubnets => C::Denied,
         }
     }
 }
@@ -449,6 +460,9 @@ pub struct AdmissionContext<'a> {
     /// it answers whether this provider holds recent enough revocation
     /// material from that org. `None` (the default) checks nothing.
     pub revocation_freshness: Option<&'a RevocationFreshness<'a>>,
+    /// The credentials whose signatures this provider has already verified.
+    /// `None` verifies every signature on every call.
+    pub verified: Option<&'a VerifiedCredentials>,
 }
 
 /// See [`AdmissionContext::revocation_freshness`].
@@ -458,6 +472,13 @@ impl<'a> AdmissionContext<'a> {
     /// Attach the provider's revocation-freshness policy.
     pub fn with_revocation_freshness(mut self, policy: &'a RevocationFreshness<'a>) -> Self {
         self.revocation_freshness = Some(policy);
+        self
+    }
+
+    /// Skip the signatures of credentials that `verified` knows, and tell it of
+    /// those that verify.
+    pub fn with_verified(mut self, verified: &'a VerifiedCredentials) -> Self {
+        self.verified = Some(verified);
         self
     }
 
@@ -497,6 +518,7 @@ impl<'a> AdmissionContext<'a> {
             floors,
             skew_secs,
             revocation_freshness: None,
+            verified: None,
         }
     }
 }
@@ -920,10 +942,21 @@ fn verify_credentials(
     //    never a freshly-sampled `current_timestamp()` — so a
     //    wall-clock jump mid-admission cannot make one check disagree
     //    with another or with the replay retention below.
+    //
+    //    The signatures of credentials that verified here before are not
+    //    checked again. Everything else is, on every call.
     let now_secs = clock.wall_secs();
-    membership
-        .is_valid_at_with_skew(now_secs, ctx.skew_secs)
-        .map_err(|_| AdmissionDenied::MembershipInvalid)?;
+    let known = ctx.verified.map(|verified| {
+        let key = CredentialKey::of_caller(membership, dispatcher, cap_grant.as_ref());
+        (verified, key, verified.knows(&key))
+    });
+    let signatures_verified = matches!(known, Some((_, _, true)));
+    if signatures_verified {
+        membership.window_is_current_at_with_skew(now_secs, ctx.skew_secs)
+    } else {
+        membership.is_valid_at_with_skew(now_secs, ctx.skew_secs)
+    }
+    .map_err(|_| AdmissionDenied::MembershipInvalid)?;
     // §14 — BOUNDARY, stated because it is invisible at this call site.
     //
     // `floor_for` returns 0 for an org this node holds no floors for, and
@@ -966,13 +999,24 @@ fn verify_credentials(
             return Err(AdmissionDenied::RevocationsStale);
         }
     }
-    dispatcher
-        .is_valid_at_with_skew(now_secs, ctx.skew_secs)
-        .map_err(|_| AdmissionDenied::DispatcherGrantInvalid)?;
+    if signatures_verified {
+        dispatcher.window_is_current_at_with_skew(now_secs, ctx.skew_secs)
+    } else {
+        dispatcher.is_valid_at_with_skew(now_secs, ctx.skew_secs)
+    }
+    .map_err(|_| AdmissionDenied::DispatcherGrantInvalid)?;
     if let Some(grant) = &cap_grant {
-        grant
-            .is_valid_at_with_skew(now_secs, ctx.skew_secs)
-            .map_err(|_| AdmissionDenied::CapabilityGrantInvalid)?;
+        if signatures_verified {
+            grant.window_is_current_at_with_skew(now_secs, ctx.skew_secs)
+        } else {
+            grant.is_valid_at_with_skew(now_secs, ctx.skew_secs)
+        }
+        .map_err(|_| AdmissionDenied::CapabilityGrantInvalid)?;
+    }
+    // Every signature has verified by now, and only now: an entry is never
+    // made for a set of which one did not.
+    if let Some((verified, key, false)) = known {
+        verified.remember(key);
     }
     // Grant revocation: a grant its issuer has withdrawn early. Each
     // grant is looked up under its OWN issuer, so only that org's
@@ -1176,6 +1220,7 @@ mod tests {
             floors,
             skew_secs: 0,
             revocation_freshness: None,
+            verified: None,
         }
     }
 
@@ -1224,6 +1269,7 @@ mod tests {
             floors,
             skew_secs: 0,
             revocation_freshness: None,
+            verified: None,
         }
     }
 
@@ -1242,6 +1288,7 @@ mod tests {
             floors,
             skew_secs: 0,
             revocation_freshness: None,
+            verified: None,
         }
     }
 
@@ -1844,6 +1891,158 @@ mod tests {
             admit(&ctx, &cross_org_proof(), &replay),
             Err(AdmissionDenied::CapabilityMismatch)
         );
+    }
+
+    /// Knowing a caller's credentials saves their signatures and nothing else:
+    /// each other reason to refuse them still holds on the next call.
+    #[test]
+    fn known_credentials_are_still_refused_for_everything_else() {
+        use crate::adapter::net::behavior::org_grant_revocation::RevokedGrant;
+        let verified = VerifiedCredentials::default();
+        let proof = cross_org_proof();
+        let grant = proof.capability_grant.clone().expect("cross-org grant");
+        let key = CredentialKey::of_caller(
+            &proof.caller_membership,
+            &proof.dispatcher_grant,
+            Some(&grant),
+        );
+        let guard = AdmissionReplayGuard::with_defaults;
+        let floors = empty_floors();
+        assert!(!verified.knows(&key));
+        let ctx = cross_org_ctx(&floors).with_verified(&verified);
+        admit(&ctx, &proof, &guard()).expect("admitted");
+        assert!(verified.knows(&key));
+        admit(&ctx, &proof, &guard()).expect("and again, from memory");
+
+        // A generation floor.
+        let mut map = BTreeMap::new();
+        map.insert(caller().entity_id().clone(), 2u32);
+        let mut raised = OrgRevocationState::empty();
+        raised.merge_bundle(&OrgRevocationBundle::try_issue(&org_a(), &map).expect("bundle"));
+        let ctx = cross_org_ctx(&raised).with_verified(&verified);
+        let refused = admit(&ctx, &proof, &guard()).unwrap_err();
+        assert_eq!(refused, AdmissionDenied::MembershipRevoked);
+
+        // Either grant withdrawn.
+        let withdrawn = floors_revoking(&org_b(), [RevokedGrant::capability(&grant)]);
+        let ctx = cross_org_ctx(&withdrawn).with_verified(&verified);
+        let refused = admit(&ctx, &proof, &guard()).unwrap_err();
+        assert_eq!(refused, AdmissionDenied::CapabilityGrantRevoked);
+        let dispatcher = RevokedGrant::dispatcher(&proof.dispatcher_grant);
+        let withdrawn = floors_revoking(&org_a(), [dispatcher]);
+        let ctx = cross_org_ctx(&withdrawn).with_verified(&verified);
+        let refused = admit(&ctx, &proof, &guard()).unwrap_err();
+        assert_eq!(refused, AdmissionDenied::DispatcherGrantRevoked);
+
+        // The end of the window, and a skew no provider may have.
+        let ctx = cross_org_ctx(&floors).with_verified(&verified);
+        let header = proof.encode().expect("encode");
+        let mut later = ClockSample::now();
+        later.wall_ns += 3601 * 1_000_000_000;
+        let refused = precheck_org_admission(&ctx, &[&header], later).unwrap_err();
+        assert_eq!(refused, AdmissionDenied::MembershipInvalid);
+        let mut ctx = cross_org_ctx(&floors).with_verified(&verified);
+        ctx.skew_secs = MAX_TOKEN_CLOCK_SKEW_SECS + 1;
+        let refused = admit(&ctx, &proof, &guard()).unwrap_err();
+        assert_eq!(refused, AdmissionDenied::MembershipInvalid);
+    }
+
+    /// A provider that requires fresh revocation material asks for it of known
+    /// credentials too.
+    #[test]
+    fn known_credentials_still_need_fresh_revocations() {
+        let floors = empty_floors();
+        let verified = VerifiedCredentials::default();
+        let proof = cross_org_proof();
+        let ctx = cross_org_ctx(&floors).with_verified(&verified);
+        admit(&ctx, &proof, &AdmissionReplayGuard::with_defaults()).expect("admitted");
+        let stale = |_: &OrgId, _: u64| false;
+        let ctx = cross_org_ctx(&floors)
+            .with_verified(&verified)
+            .with_revocation_freshness(&stale);
+        let refused = admit(&ctx, &proof, &AdmissionReplayGuard::with_defaults());
+        assert_eq!(refused, Err(AdmissionDenied::RevocationsStale));
+    }
+
+    /// Whether the credentials are verified or known, each proof gets the same
+    /// answer as from a provider that remembers nothing.
+    #[test]
+    fn a_known_and_a_verified_credential_get_the_same_answer() {
+        let floors = empty_floors();
+        let verified = VerifiedCredentials::default();
+        type Alter = fn(&mut OrgCallProof);
+        let same_org: [Alter; 2] = [|_| {}, |p| p.call_binding_sig[0] ^= 1];
+        let cross_org: [Alter; 5] = [
+            |_| {},
+            |p| p.call_binding_sig[0] ^= 1,
+            |p| p.proof_expires_at_unix_ns += 1,
+            |p| p.capability_grant = None,
+            |p| p.caller_membership.signature[0] ^= 1,
+        ];
+        type Context = fn(&OrgRevocationState) -> AdmissionContext<'_>;
+        let cases = (same_org.into_iter())
+            .map(|alter| (owner_delegated_proof(), owner_ctx as Context, alter))
+            .chain(
+                (cross_org.into_iter())
+                    .map(|alter| (cross_org_proof(), cross_org_ctx as Context, alter)),
+            );
+        for (case, (good, ctx, alter)) in cases.enumerate() {
+            let mut proof = good;
+            alter(&mut proof);
+            let answer =
+                |ctx: AdmissionContext| admit(&ctx, &proof, &AdmissionReplayGuard::with_defaults());
+            let without = answer(ctx(&floors));
+            for round in ["first", "again"] {
+                let with = answer(ctx(&floors).with_verified(&verified));
+                assert_eq!(with, without, "case {case}, {round}");
+            }
+        }
+    }
+
+    /// A credential that differs in anything from a known one is verified, and
+    /// a set of which one does not verify is not remembered.
+    #[test]
+    fn an_altered_credential_is_not_a_known_one() {
+        type Alter = fn(&mut OrgCallProof);
+        let floors = empty_floors();
+        let verified = VerifiedCredentials::default();
+        let ctx = cross_org_ctx(&floors).with_verified(&verified);
+        let good = cross_org_proof();
+        admit(&ctx, &good, &AdmissionReplayGuard::with_defaults()).expect("admitted");
+        let alterations: [(Alter, AdmissionDenied); 6] = [
+            (
+                |p| p.caller_membership.generation += 1,
+                AdmissionDenied::MembershipInvalid,
+            ),
+            (
+                |p| p.caller_membership.signature[0] ^= 1,
+                AdmissionDenied::MembershipInvalid,
+            ),
+            (
+                |p| p.dispatcher_grant.not_after += 1,
+                AdmissionDenied::DispatcherGrantInvalid,
+            ),
+            (
+                |p| p.dispatcher_grant.signature[0] ^= 1,
+                AdmissionDenied::DispatcherGrantInvalid,
+            ),
+            (
+                |p| p.capability_grant.as_mut().expect("grant").nonce ^= 1,
+                AdmissionDenied::CapabilityGrantInvalid,
+            ),
+            (
+                |p| p.capability_grant.as_mut().expect("grant").signature[0] ^= 1,
+                AdmissionDenied::CapabilityGrantInvalid,
+            ),
+        ];
+        for (alter, reason) in alterations {
+            let mut proof = good.clone();
+            alter(&mut proof);
+            for _ in 0..2 {
+                let refused = admit(&ctx, &proof, &AdmissionReplayGuard::with_defaults());
+                assert_eq!(refused.unwrap_err(), reason);
+            }
+        }
     }
 
     #[test]

@@ -71,8 +71,9 @@ pub(super) enum ProbeKind {
     /// "Yes." Any authenticated packet on the session answers too; this
     /// one exists so an idle holder has something to send.
     Ack = 1,
-    /// "I ended this session." Sent once, so that the holder need not wait
-    /// for its timeout to find out.
+    /// "I ended this session", because its membership no longer holds or
+    /// because the sender shuts down. Sent once, so that the holder need not
+    /// wait for its timeout to find out.
     Ended = 2,
 }
 
@@ -85,7 +86,8 @@ pub(super) fn encode_probe(kind: ProbeKind, nonce: u64) -> [u8; PROBE_MESSAGE_SI
 }
 
 /// Decode a probe message; `None` for an unknown kind or a short one.
-/// Bytes past the nonce are ignored, for later fields.
+/// Bytes past the nonce are ignored: a probe that asks how large a datagram the
+/// path takes is as long as that.
 pub(super) fn decode_probe(payload: &[u8]) -> Option<(ProbeKind, u64)> {
     let (&kind, rest) = payload.split_first()?;
     let kind = match kind {

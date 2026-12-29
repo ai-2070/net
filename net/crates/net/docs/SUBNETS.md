@@ -195,6 +195,12 @@ Wiring these live — gated by `SubnetGrant::ROUTE`/`EXPORT` — is slice
 S4 of `SUBNET_AUTH_PLAN.md`; no ungated forwarding path will ship
 first.
 
+**Calls.** nRPC does not look at subnets by itself: a caller with a direct
+session and the right to call is answered wherever it is. A provider that wants
+its callers in certain subnets serves with `serve_org_from`
+(`MeshNode::serve_rpc_from_subnets`); see
+[ORGANIZATIONS.md](ORGANIZATIONS.md#the-verbs).
+
 ## Source Files
 
 | File | Purpose |

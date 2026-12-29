@@ -269,6 +269,19 @@ pub trait ReliabilityMode: Send + Sync {
     /// [`Self::on_nack`] for the `Arc`-sharing contract.
     fn get_timed_out(&mut self) -> Vec<Arc<RetransmitDescriptor>>;
 
+    /// The newest packet, to be sent once more, if its acknowledgement is late.
+    ///
+    /// When the last packet of a burst is lost, nothing arrives behind it and
+    /// the receiver cannot ask for it. The timeout leaves room for a path that
+    /// just got slower: at least 25 ms, where a round trip can take a tenth of
+    /// one. This does not wait for that (RFC 8985 §7). It costs a duplicate if
+    /// the packet was not lost, so it says nothing about the path: no loss, no
+    /// backoff, and no attempt less. If more is missing, the receiver sees that
+    /// now and asks for it. Default: nothing.
+    fn take_tail_probe(&mut self) -> Option<Arc<RetransmitDescriptor>> {
+        None
+    }
+
     /// The lost packets that the congestion window has room for now, after an
     /// acknowledgement. [`Self::get_timed_out`] returns them as well, but only
     /// as often as it is called. Default: nothing.
@@ -425,9 +438,9 @@ pub trait ReliabilityMode: Send + Sync {
     ///
     /// Byte credit and descriptor capacity are **independent
     /// bounds**, and a sender that admits on bytes alone can outrun
-    /// this one: with the default 64 KiB window and the default
-    /// 128-descriptor cap, 129 one-byte reliable messages cost
-    /// ~11.5 KiB — admitted on credit, and the 129th silently
+    /// this one: with a 512 KiB window and the default
+    /// 1024-descriptor cap, 1025 one-byte reliable messages cost
+    /// ~91 KiB — admitted on credit, and the last silently
     /// evicts the oldest unacknowledged descriptor, which no NACK
     /// or RTO can recover afterwards. `has_pending` cannot answer
     /// that question: it says *something* is tracked, not that
@@ -492,6 +505,12 @@ pub trait ReliabilityMode: Send + Sync {
     /// fill. Default: [`Self::has_pending`].
     fn has_outstanding(&self) -> bool {
         self.has_pending()
+    }
+
+    /// The wire bytes of the packets that are not acknowledged. Walks them all.
+    /// Default: none are kept.
+    fn unacknowledged_bytes(&self) -> u64 {
+        0
     }
 
     /// Test-only: every retained descriptor, oldest first.
@@ -899,7 +918,7 @@ impl Acknowledged {
 /// Reliable stream mode with selective NACKs.
 ///
 /// Features:
-/// - Bounded retransmit window (32 packets)
+/// - Bounded retransmit window ([`Self::DEFAULT_MAX_PENDING`] packets or more)
 /// - Selective NACKs (receiver-driven)
 /// - Per-stream state
 /// - Configurable RTO
@@ -1011,7 +1030,11 @@ impl ReliableStream {
     /// Default max pending packets — also the floor when the window is
     /// auto-sized from a stream's tx-window (see
     /// [`Self::max_pending_for_window`]).
-    pub const DEFAULT_MAX_PENDING: usize = 32;
+    ///
+    /// It holds 1 MiB in the smallest packets that a sender fills, on a stream
+    /// with the default window. Every receiver takes in packets this far ahead
+    /// of a gap.
+    pub const DEFAULT_MAX_PENDING: usize = 1_024;
 
     /// Lower bound on the per-packet size assumed when sizing the
     /// retransmit window from a tx-window. The window must track at least
@@ -1097,10 +1120,19 @@ impl ReliableStream {
         if tx_window == 0 {
             return Self::DEFAULT_MAX_PENDING;
         }
-        // DEFAULT_MAX_PENDING (32) <= MAX_RETRANSMIT_WINDOW (16384), so the
+        // DEFAULT_MAX_PENDING (1024) <= MAX_RETRANSMIT_WINDOW (16384), so the
         // clamp bounds are well-ordered.
         ((tx_window / Self::MIN_TRACKED_PACKET_BYTES) as usize)
             .clamp(Self::DEFAULT_MAX_PENDING, Self::MAX_RETRANSMIT_WINDOW)
+    }
+
+    /// What a sender without byte backpressure may have unacknowledged on a
+    /// stream of `tx_window`: as much as the retransmit window held in full
+    /// packets before there were small ones, 1 MiB for the default window.
+    pub(crate) fn most_unacknowledged(tx_window: u32) -> u64 {
+        let packets = (tx_window / Self::MIN_TRACKED_PACKET_BYTES)
+            .clamp(32, Self::MAX_RETRANSMIT_WINDOW as u32);
+        u64::from(packets) * crate::protocol::MAX_PACKET_SIZE as u64
     }
 
     /// Create a new reliable stream with default settings.
@@ -1207,6 +1239,22 @@ impl ReliableStream {
         if let Some(sent_at) = newest_lost {
             self.share.cut(Loss::Packet, lost, sent_at, now);
         }
+    }
+
+    /// What a probe waits beyond the round trip: a receiver may keep an
+    /// acknowledgement for 2 ms, and be as late again.
+    const PROBE_MARGIN: Duration = Duration::from_millis(4);
+
+    /// When the newest packet is late enough for
+    /// [`ReliabilityMode::take_tail_probe`]. Never without a known round trip,
+    /// nor on a carrier that repairs its own losses.
+    fn probe_wait(&self) -> Option<Duration> {
+        let path = self.share.path();
+        if !path.least_timeout().is_zero() {
+            return None;
+        }
+        let round_trip = self.srtt.or_else(|| path.round_trip())?;
+        Some(round_trip + round_trip.max(self.rttvar * 4) + Self::PROBE_MARGIN)
     }
 
     /// How long a packet that has already been retransmitted
@@ -1744,6 +1792,18 @@ impl ReliabilityMode for ReliableStream {
         self.resend_lost(now)
     }
 
+    fn take_tail_probe(&mut self) -> Option<Arc<RetransmitDescriptor>> {
+        let wait = self.probe_wait()?;
+        let now = SystemClock::now();
+        let newest = self.window.packets_mut().0.next_back()?;
+        let first = newest.first_sent_at.is_none() && !newest.lost;
+        if !first || now.duration_since(newest.sent_at) < wait {
+            return None;
+        }
+        newest.sent_again(now);
+        Some(Arc::clone(&newest.descriptor))
+    }
+
     fn take_failed(&mut self) -> bool {
         std::mem::take(&mut self.failed)
     }
@@ -1936,6 +1996,11 @@ impl ReliabilityMode for ReliableStream {
     #[inline]
     fn has_outstanding(&self) -> bool {
         self.window.in_flight() > 0
+    }
+
+    fn unacknowledged_bytes(&self) -> u64 {
+        let packets = self.window.packets().iter();
+        packets.map(|packet| packet.descriptor.wire_bytes()).sum()
     }
 
     #[cfg(test)]
@@ -2167,6 +2232,38 @@ mod tests {
             resent.iter().any(|d| d.seq == 0),
             "oldest in-flight packet must still be retransmittable"
         );
+    }
+
+    /// The newest packet goes out once more, soon after its acknowledgement is
+    /// late, and that is no loss to the path or to the stream.
+    #[test]
+    fn a_late_tail_is_probed_once() {
+        let mut s = ReliableStream::with_settings(Duration::from_secs(5), 32, 7);
+        s.on_send(descriptor(0, Bytes::from_static(b"p")));
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(s.take_tail_probe().is_none(), "no round trip is known yet");
+        s.srtt = Some(Duration::from_millis(1));
+        s.on_send(descriptor(1, Bytes::from_static(b"p")));
+        s.on_send(descriptor(2, Bytes::from_static(b"p")));
+        assert!(s.take_tail_probe().is_none(), "too early");
+        std::thread::sleep(Duration::from_millis(15));
+        let window = s.share.path().window();
+        assert_eq!(s.take_tail_probe().unwrap().seq, 2);
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(s.take_tail_probe().is_none(), "once");
+        assert_eq!(s.share.path().window(), window);
+        assert_eq!(s.share.counted().1, 0, "nothing counts as lost");
+        assert!(s.window.packets().iter().all(|p| p.retries == 0));
+
+        // The next newest one gets its own, unless the carrier is reliable.
+        s.on_send(descriptor(3, Bytes::from_static(b"p")));
+        std::thread::sleep(Duration::from_millis(15));
+        s.share.path().set_reliable_carrier(true);
+        assert!(s.take_tail_probe().is_none());
+        s.share.path().set_reliable_carrier(false);
+        assert_eq!(s.take_tail_probe().unwrap().seq, 3);
+        assert!(s.on_ack(4, SENT));
+        assert!(s.take_tail_probe().is_none());
     }
 
     /// RECONNECTION_LATENCY_PLAN slice 6: a fresh send collects the packets

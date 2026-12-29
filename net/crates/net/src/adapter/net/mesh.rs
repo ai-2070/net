@@ -58,6 +58,8 @@ use super::identity::{
     SUBPROTOCOL_IDENTITY_PROOF,
 };
 use super::pool::PacketBuilder;
+use super::short_tasks::ShortTasks;
+use super::stream_grants::{AckWait, GrantsByStream, PendingGrants, PendingStreamGrant};
 
 use super::behavior::broadcast::{
     RouteWithdrawal, WithdrawalSeqGate, SUBPROTOCOL_CAPABILITY_ANN, SUBPROTOCOL_ROUTE_WITHDRAW,
@@ -113,6 +115,22 @@ const STREAM_GRANT_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
 /// receiver NACK.
 const RETRANSMIT_TICK: Duration = Duration::from_millis(25);
 
+/// The same while reliable packets are being sent, for the last packet of a
+/// burst only ([`NetSession::collect_tail_probes`]). An idle node wakes up no
+/// more often for it.
+const TAIL_PROBE_TICK: Duration = Duration::from_millis(5);
+
+/// A look at every stream may take this part of the time between two at most,
+/// however many streams there are.
+const TAIL_PROBE_SHARE: u32 = 20;
+
+/// When to look for tail probes again after a look that took `scan`. Never
+/// later than [`RETRANSMIT_TICK`], which the timeouts depend on: a look that
+/// was preempted for 50 ms says nothing about the next.
+fn next_tail_probe_look(scan: Duration) -> Duration {
+    (scan.saturating_mul(TAIL_PROBE_SHARE)).clamp(TAIL_PROBE_TICK, RETRANSMIT_TICK)
+}
+
 /// How often calls are checked against their sessions
 /// ([`MeshNode::spawn_rpc_pending_loop`]), so the longest a call without a
 /// deadline outlives the session it was sent on.
@@ -127,6 +145,10 @@ const RPC_PENDING_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const RPC_QUIET_BEFORE_ASKING: Duration = Duration::from_secs(1);
 #[cfg(feature = "cortex")]
 const RPC_ASK_AGAIN: Duration = Duration::from_millis(250);
+
+/// How long `shutdown` tries to tell the peers that the node leaves. A datagram
+/// goes out in microseconds, unless its transport is stuck.
+const TELL_PEERS_WITHIN: Duration = Duration::from_millis(100);
 
 /// How long [`MeshNode::shutdown`] waits for one background task,
 /// first for it to finish and then again for a cancellation to land.
@@ -159,8 +181,13 @@ const LIVENESS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 /// accounting); every other control frame — including the variable-
 /// size `StreamAckRanges` — is packed by actual size via
 /// [`pack_control_events`].
-const GRANT_EVENTS_PER_PACKET: usize =
-    protocol::MAX_PAYLOAD_SIZE / (EventFrame::LEN_SIZE + STREAM_WINDOW_SIZE);
+#[cfg(test)]
+const GRANT_EVENTS_PER_PACKET: usize = grants_in(protocol::MAX_PAYLOAD_SIZE);
+
+/// How many grants fit into `room` bytes.
+const fn grants_in(room: usize) -> usize {
+    room / (EventFrame::LEN_SIZE + STREAM_WINDOW_SIZE)
+}
 
 /// Capability tag advertising support for positive SACK-range ACKs
 /// (`StreamAckRanges`, STREAM_ACK_BATCHING R-5). Auto-merged into
@@ -191,10 +218,24 @@ pub const ACK_RANGES_CAPABILITY_TAG: &str = "net.reliable.stream_ack_ranges@1";
 /// again. Announced like [`ACK_RANGES_CAPABILITY_TAG`].
 pub const REORDER_POOL_CAPABILITY_TAG: &str = "net.reliable.reorder_pool@1";
 
+/// Capability tag: this node puts together the events that a sender cut to
+/// keep its packets small, over UDP ([`net_wire::pieces`]). A node cuts events
+/// only for peers that announce it; every other peer gets one large datagram for
+/// each, as before. Announced like [`ACK_RANGES_CAPABILITY_TAG`].
+pub const EVENT_PIECES_CAPABILITY_TAG: &str = "net.event_pieces@1";
+
 /// Capability tag: this node takes pingwave batch datagrams
 /// ([`PINGWAVE_BATCH_MAGIC`]). A node forwards batches only to peers that
 /// announce it; every other peer gets one pingwave per datagram, as before.
 pub const PINGWAVE_BATCH_CAPABILITY_TAG: &str = "net.pingwave.batch@1";
+
+/// Capability tag: this node takes a datagram with two packets in it, the
+/// first a `StreamWindow`. Each has its own header, seal and tag, and the
+/// first one's header says where it ends. A node acknowledges a small message
+/// that way to a peer that announces it, in front of the next packet that goes
+/// there anyway; every other peer gets one packet per datagram, as before.
+/// Announced like [`ACK_RANGES_CAPABILITY_TAG`].
+pub const SHARED_DATAGRAM_CAPABILITY_TAG: &str = "net.reliable.shared_datagram@1";
 
 /// First two bytes (little-endian) of a pingwave batch datagram: `magic`,
 /// a version byte (`1`), a count byte, then `count` 72-byte pingwaves.
@@ -315,7 +356,7 @@ fn encode_pingwave_batch(pingwaves: &[&[u8; EnhancedPingwave::SIZE]], out: &mut 
 /// through this cache instead of taking the fold lock every cycle.
 const ACK_RANGES_CAP_CACHE_TTL: Duration = Duration::from_secs(5);
 
-/// Age bound for `ack_ranges_peer_cache` entries, enforced by the
+/// Age bound for `control_support_cache` entries, enforced by the
 /// heartbeat loop's sweep (review P2: the cache is insert-on-lookup,
 /// so without a sweep, peer churn grows it without bound). Entries
 /// belonging to peers with active gapped streams are refreshed every
@@ -338,6 +379,9 @@ pub struct ControlPlaneStats {
     pub grant_packets_sent: AtomicU64,
     /// Individual `StreamWindow` grant events emitted.
     pub grant_events_sent: AtomicU64,
+    /// `StreamWindow` packets that shared the datagram of another packet,
+    /// so no datagram was sent for them. Not in `grant_packets_sent`.
+    pub grant_packets_shared: AtomicU64,
     /// `StreamNack` control packets emitted (drainer piggyback +
     /// the 25 ms proactive gap tick).
     pub nack_packets_sent: AtomicU64,
@@ -350,6 +394,10 @@ pub struct ControlPlaneStats {
     /// Data packets re-sent by the reliability layer: NACK-driven
     /// fast retransmits + RTO-driven timeout retransmits.
     pub retransmit_packets_sent: AtomicU64,
+    /// Data packets sent once more because their acknowledgement was late,
+    /// before any timeout: the last ones of a burst, lost or not
+    /// ([`NetSession::collect_tail_probes`]).
+    pub tail_probe_packets_sent: AtomicU64,
     /// `StreamAckRanges` control packets emitted (R-4; capability-
     /// gated per peer).
     pub ack_range_packets_sent: AtomicU64,
@@ -456,16 +504,235 @@ async fn await_credit_or_stall(
 }
 
 /// One batch producer's packets: `events` cut where the next one would
-/// overflow [`protocol::MAX_PAYLOAD_SIZE`], each with its wire bytes.
-pub(super) fn batch_packets(events: impl Iterator<Item = Bytes>) -> Vec<(Vec<Bytes>, u32)> {
-    batch_packets_within(events, protocol::MAX_PAYLOAD_SIZE)
+/// overflow `room`, each with its wire bytes. An event that is larger than
+/// `room` has a packet to itself.
+pub(super) fn batch_packets(
+    events: impl Iterator<Item = Bytes>,
+    room: usize,
+) -> Vec<(Vec<Bytes>, u32)> {
+    let mut packets = Vec::new();
+    let mut current: Vec<Bytes> = Vec::with_capacity(events.size_hint().0.min(64));
+    let mut size = 0usize;
+    for event in events {
+        let frame = EventFrame::LEN_SIZE + event.len();
+        if size + frame > room && !current.is_empty() {
+            packets.push((std::mem::take(&mut current), wire_bytes_for_payload(size)));
+            size = 0;
+        }
+        current.push(event);
+        size += frame;
+    }
+    if !current.is_empty() {
+        packets.push((current, wire_bytes_for_payload(size)));
+    }
+    packets
 }
 
 /// The inner payload a packet may carry when an 18-byte routing header
-/// will be prepended to it (RENV-01): the routed datagram must still fit
-/// [`protocol::MAX_PACKET_SIZE`], which is what every receive buffer —
-/// the 8 192-byte batched-ingress iovec included — is sized for.
+/// will be prepended to it (RENV-01). Receive buffers take
+/// [`protocol::MAX_DATAGRAM_SIZE`] since 0.52, so a full packet fits with its
+/// header. Those of an older relay take [`protocol::MAX_PACKET_SIZE`], and
+/// batches still keep to that.
 const ROUTED_MAX_PAYLOAD_SIZE: usize = protocol::MAX_PAYLOAD_SIZE - ROUTING_HEADER_SIZE;
+
+/// The least [`MeshNodeConfig::max_datagram_bytes`]: with its IPv6 and UDP
+/// headers such a datagram is 1,280 bytes, which every IPv6 path takes whole.
+pub const LEAST_MAX_DATAGRAM_BYTES: usize = net_wire::path_size::LEAST;
+
+/// The default [`MeshNodeConfig::max_datagram_bytes`], and the most: a full
+/// packet behind a routing header.
+pub const DEFAULT_MAX_DATAGRAM_BYTES: usize = protocol::MAX_PACKET_SIZE + ROUTING_HEADER_SIZE;
+
+/// What the frames of a packet's events may take for the packet to fit a
+/// datagram of `datagram` bytes, also when it goes behind a routing header: a
+/// packet that was sent directly may be sent again through a relay.
+const fn room_for_events(datagram: usize) -> usize {
+    datagram - ROUTING_HEADER_SIZE - PACKET_WIRE_OVERHEAD
+}
+
+const _: () = assert!(room_for_events(DEFAULT_MAX_DATAGRAM_BYTES) == protocol::MAX_PAYLOAD_SIZE);
+
+/// How a sender packs events for one peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Packing {
+    /// What the frames of a packet's events may take.
+    room: usize,
+    /// Events that are larger than this are cut into pieces of it. `None`: the
+    /// peer cannot put them together, and each has a packet to itself.
+    piece: Option<usize>,
+}
+
+// The receiver takes no smaller piece, so that an event has few.
+const _: () = assert!(
+    room_for_events(LEAST_MAX_DATAGRAM_BYTES) - EventFrame::LEN_SIZE - TURN_CHANNEL_HEADER
+        >= net_wire::pieces::LEAST_PIECE
+);
+
+/// What a TURN server's channel puts in front of a packet.
+const TURN_CHANNEL_HEADER: usize = 4;
+
+/// How a node packs what it sends.
+pub(super) struct Packer {
+    /// [`MeshNodeConfig::max_datagram_bytes`], in its range.
+    datagram: usize,
+    /// [`MeshNodeConfig::find_datagram_size`].
+    find: bool,
+    support: Arc<DashMap<u64, (ControlSupport, Instant)>>,
+    capability_fold: Arc<super::behavior::fold::Fold<super::behavior::fold::CapabilityFold>>,
+}
+
+impl Packer {
+    /// The size for `addr` before anything is known of the path. Loopback cuts
+    /// nothing up. A search corrects it, if the peer is not on this host after
+    /// all.
+    fn first_size(&self, addr: &PeerAddr) -> usize {
+        match addr {
+            PeerAddr::Udp(addr) if addr.ip().to_canonical().is_loopback() => self.datagram,
+            _ => LEAST_MAX_DATAGRAM_BYTES,
+        }
+    }
+
+    /// The largest datagram for the peer of `session` at `addr`.
+    fn datagram_towards(&self, session: &NetSession, addr: &PeerAddr) -> usize {
+        if self.find {
+            let found = session.path_size().get();
+            found.unwrap_or_else(|| self.first_size(addr))
+        } else {
+            self.datagram
+        }
+    }
+}
+
+/// What the events of one packet from `sink` on `session` to `addr` may take. A
+/// DataChannel cuts and repairs its messages itself.
+fn room_towards(sink: &PeerSink, session: &NetSession, addr: &PeerAddr) -> usize {
+    match sink.packer() {
+        Some(packer) if !is_data_channel(addr) => {
+            let relayed = matches!(addr, PeerAddr::Relayed { .. });
+            room_for_events(packer.datagram_towards(session, addr))
+                - if relayed { TURN_CHANNEL_HEADER } else { 0 }
+        }
+        _ => protocol::MAX_PAYLOAD_SIZE,
+    }
+}
+
+/// How to pack events of up to `largest` bytes from `sink` for `node_id` on
+/// `session` at `addr`. They are cut if the peer has said that it puts them
+/// together.
+fn packing_towards(
+    sink: &PeerSink,
+    node_id: u64,
+    session: &NetSession,
+    addr: &PeerAddr,
+    largest: usize,
+) -> Packing {
+    let room = room_towards(sink, session, addr);
+    let piece = room - EventFrame::LEN_SIZE;
+    let cuts = largest > piece
+        && !is_data_channel(addr)
+        && sink
+            .packer()
+            .is_some_and(|p| control_support(&p.support, &p.capability_fold, node_id).event_pieces);
+    Packing {
+        room,
+        piece: cuts.then_some(piece),
+    }
+}
+
+/// The packets of one send, in the order of their sequences.
+#[derive(Default)]
+struct Packets {
+    /// The events of each, and its wire bytes.
+    packets: Vec<(Vec<Bytes>, u32)>,
+    /// For each that carries a piece: the index of its event's first, and its
+    /// stamp, of which the `fragment_id` is not known before the sequences are.
+    /// Empty if no event was cut.
+    pieces: Vec<Option<(u64, FragmentStamp)>>,
+}
+
+impl Packets {
+    /// `events` packed for a peer, in order.
+    fn pack(events: impl Iterator<Item = Bytes>, packing: Packing) -> Self {
+        let Some(piece) = packing.piece else {
+            return Self {
+                packets: batch_packets(events, packing.room),
+                pieces: Vec::new(),
+            };
+        };
+        let mut all = Self::default();
+        let mut small = Vec::new();
+        for event in events {
+            if event.len() <= piece {
+                small.push(event);
+                continue;
+            }
+            all.add(batch_packets(small.drain(..), packing.room));
+            let first = all.packets.len() as u64;
+            for index in 0..event.len().div_ceil(piece) {
+                let (bytes, stamp) = net_wire::session::fragment_piece(&event, piece, 0, index);
+                let wire = wire_bytes_for_payload(EventFrame::LEN_SIZE + bytes.len());
+                all.packets.push((vec![bytes], wire));
+                all.pieces.push(Some((first, stamp)));
+            }
+        }
+        all.add(batch_packets(small.into_iter(), packing.room));
+        all
+    }
+
+    fn add(&mut self, packets: Vec<(Vec<Bytes>, u32)>) {
+        self.packets.extend(packets);
+        self.pieces.resize(self.packets.len(), None);
+    }
+
+    fn bytes(&self) -> u32 {
+        (self.packets.iter()).fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes))
+    }
+
+    /// Of packet `index`, if it carries a piece: the index of its event's first,
+    /// and its stamp without the `fragment_id`.
+    fn piece(&self, index: usize) -> Option<(u64, FragmentStamp)> {
+        *self.pieces.get(index)?
+    }
+
+    /// The stamp of packet `index`, in a send whose sequences are `first_seq`
+    /// and those that follow it.
+    fn stamp(&self, index: usize, first_seq: u64) -> Option<FragmentStamp> {
+        let (first, stamp) = self.piece(index)?;
+        Some(stamp_for(stamp, first_seq + first))
+    }
+}
+
+/// `stamp` for the event whose first piece has the sequence `event_from`.
+fn stamp_for(stamp: FragmentStamp, event_from: u64) -> FragmentStamp {
+    let fragment_id = net_wire::pieces::fragment_id_of(event_from);
+    FragmentStamp {
+        fragment_id,
+        ..stamp
+    }
+}
+
+/// Stamp the next packet that `builder` builds as a piece, if it is one.
+fn set_stamp(
+    builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
+    stamp: Option<FragmentStamp>,
+) {
+    if let Some(stamp) = stamp {
+        builder.set_fragment(stamp.fragment_id, stamp.fragment_offset, stamp.frag_flags);
+    }
+}
+
+/// Whether what goes to or came from `addr` goes over a DataChannel, which cuts
+/// and repairs messages by itself.
+fn is_data_channel(addr: &PeerAddr) -> bool {
+    #[cfg(feature = "webrtc")]
+    let over_rtc = matches!(addr, PeerAddr::Rtc(_));
+    #[cfg(not(feature = "webrtc"))]
+    let over_rtc = {
+        let _ = addr;
+        false
+    };
+    over_rtc
+}
 
 /// [`batch_packets`] for a packet that will travel behind a routing
 /// header (RENV-01). Batching used to fill packets to the full inner
@@ -478,9 +745,12 @@ const ROUTED_MAX_PAYLOAD_SIZE: usize = protocol::MAX_PAYLOAD_SIZE - ROUTING_HEAD
 /// rather than sent to be lost.
 fn routed_batch_packets(
     events: impl Iterator<Item = Bytes>,
-) -> Result<Vec<(Vec<Bytes>, u32)>, AdapterError> {
-    let packets = batch_packets_within(events, ROUTED_MAX_PAYLOAD_SIZE);
-    for (events, _) in &packets {
+    packing: Packing,
+) -> Result<Packets, AdapterError> {
+    let room = packing.room.min(ROUTED_MAX_PAYLOAD_SIZE);
+    let piece = (packing.piece).map(|piece| piece.min(room - EventFrame::LEN_SIZE));
+    let packets = Packets::pack(events, Packing { room, piece });
+    for (events, _) in &packets.packets {
         if events.len() == 1 && EventFrame::LEN_SIZE + events[0].len() > ROUTED_MAX_PAYLOAD_SIZE {
             return Err(AdapterError::Fatal(format!(
                 "a {}-byte event does not fit a routed packet (at most {} bytes of event \
@@ -491,29 +761,6 @@ fn routed_batch_packets(
         }
     }
     Ok(packets)
-}
-
-/// [`batch_packets`] against an explicit payload `budget`.
-fn batch_packets_within(
-    events: impl Iterator<Item = Bytes>,
-    budget: usize,
-) -> Vec<(Vec<Bytes>, u32)> {
-    let mut packets = Vec::new();
-    let mut current: Vec<Bytes> = Vec::with_capacity(64);
-    let mut size = 0usize;
-    for event in events {
-        let frame = EventFrame::LEN_SIZE + event.len();
-        if size + frame > budget && !current.is_empty() {
-            packets.push((std::mem::take(&mut current), wire_bytes_for_payload(size)));
-            size = 0;
-        }
-        current.push(event);
-        size += frame;
-    }
-    if !current.is_empty() {
-        packets.push((current, wire_bytes_for_payload(size)));
-    }
-    packets
 }
 
 /// Admit a batch producer's whole batch as one run of consecutive sequences
@@ -546,7 +793,7 @@ pub(super) fn admit_batch(
         requested_reliable,
         lossy: false,
         credit: CreditMode::Unconditional,
-        congestion: false,
+        congestion: Congestion::Exempt,
         reservation: None,
     }) {
         TxAdmission::Admitted(ticket) => Ok(ticket),
@@ -600,6 +847,28 @@ fn retransmit_descriptor(
     })
 }
 
+/// What is to be sent again on one session.
+type DueResends = (
+    WireRoute,
+    Arc<NetSession>,
+    Vec<Arc<super::RetransmitDescriptor>>,
+);
+
+/// Send every packet of `work` again, and count them in `sent`.
+async fn resend(sink: &PeerSink, work: Vec<DueResends>, sent: &AtomicU64) {
+    for (addr, session, due) in work {
+        let pool = session.thread_local_pool();
+        let mut builder = pool.get();
+        for d in due {
+            let packet = rebuild_packet(&mut builder, &d);
+            let result = sink.send_owed(&addr.frame(&packet), addr.addr).await;
+            if result.is_ok() {
+                sent.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Build a packet again from its descriptor, under a fresh counter.
 ///
 /// Everything its header carried is stamped again. A piece without its
@@ -620,44 +889,6 @@ pub(super) fn rebuild_packet(
     }
     let subprotocol_id = d.header.map_or(0, |h| h.subprotocol_id);
     builder.build_subprotocol(d.stream_id, d.seq, &d.events, d.flags, subprotocol_id)
-}
-
-/// One entry in the per-mesh pending-grant queue. Captures the
-/// AEAD session (for cipher + packet pool + next_control_tx_seq)
-/// and the peer's wire address. The receive path already has both
-/// resolved, so the drainer doesn't need to redo the peer lookup.
-#[derive(Clone)]
-struct PendingStreamGrant {
-    session: Arc<NetSession>,
-    peer_addr: PeerAddr,
-    total_consumed: u64,
-    /// The cumulative ack when it was queued. The drainer reads a fresher one
-    /// from the stream; this is for a stream closed in between, as a receiver
-    /// does on the last packet it was waiting for. Without it the sender
-    /// never heard that its last packets had arrived, and sent them again
-    /// until it gave up.
-    ack_seq: u64,
-}
-
-/// Queue `grant`, in place of one already waiting for the same stream: the
-/// consumed total is authoritative, so the latest counts. The ack does not go
-/// back. A late duplicate that arrives after the stream was closed opens it
-/// anew, with nothing received, and must not take back what was.
-fn queue_stream_grant(
-    pending: &mut HashMap<(u64, u64), PendingStreamGrant>,
-    stream_id: u64,
-    mut grant: PendingStreamGrant,
-) {
-    use std::collections::hash_map::Entry;
-    match pending.entry((grant.session.session_id(), stream_id)) {
-        Entry::Vacant(entry) => {
-            entry.insert(grant);
-        }
-        Entry::Occupied(mut entry) => {
-            grant.ack_seq = NamedSeq::replace(entry.get().ack_seq, grant.ack_seq);
-            entry.insert(grant);
-        }
-    }
 }
 
 /// A queued grant of one session: what [`build_session_control_events`]
@@ -712,7 +943,7 @@ enum InboundDisposition {
 /// grouping-key contract is unit-testable.
 #[allow(clippy::type_complexity)]
 fn group_grants_by_session(
-    drained: HashMap<(u64, u64), PendingStreamGrant>,
+    drained: GrantsByStream,
 ) -> HashMap<u64, (Arc<NetSession>, PeerAddr, Vec<QueuedGrant>)> {
     let mut by_session: HashMap<u64, (Arc<NetSession>, PeerAddr, Vec<QueuedGrant>)> =
         HashMap::new();
@@ -722,6 +953,7 @@ fn group_grants_by_session(
             peer_addr,
             total_consumed,
             ack_seq,
+            wait: _,
         } = grant;
         by_session
             .entry(session_id)
@@ -960,33 +1192,51 @@ fn resend_from_dispatch(
     });
 }
 
-/// Capability gate for `StreamAckRanges` emission (STREAM_ACK_BATCHING
-/// R-5): does the peer behind `session_id` advertise
-/// [`ACK_RANGES_CAPABILITY_TAG`]? Resolution is session → node via
-/// `session_id_to_node`, then a per-node tag lookup in the capability
-/// fold, read through a [`ACK_RANGES_CAP_CACHE_TTL`] cache (the
-/// drainer asks at up to 1 kHz per session; the fold lookup takes the
-/// fold's read lock). Unknown node or no tag ⇒ `false` — the legacy
-/// cumulative-ACK + NACK path is always safe.
-fn peer_supports_ack_ranges(
-    cache: &DashMap<u64, (bool, Instant)>,
-    session_id_to_node: &DashMap<u64, u64>,
+/// What a peer says it takes from this node's control plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ControlSupport {
+    /// [`ACK_RANGES_CAPABILITY_TAG`] (STREAM_ACK_BATCHING R-5).
+    ack_ranges: bool,
+    /// [`SHARED_DATAGRAM_CAPABILITY_TAG`].
+    shared_datagrams: bool,
+    /// [`EVENT_PIECES_CAPABILITY_TAG`].
+    event_pieces: bool,
+}
+
+/// [`ControlSupport`] of the peer `node_id`, from its tags in the capability
+/// fold, read through a [`ACK_RANGES_CAP_CACHE_TTL`] cache: the fold lookup
+/// takes the fold's read lock, and this is asked per packet. A peer without
+/// tags supports nothing: what it gets then is always safe.
+fn control_support(
+    cache: &DashMap<u64, (ControlSupport, Instant)>,
     capability_fold: &super::behavior::fold::Fold<super::behavior::fold::CapabilityFold>,
-    session_id: u64,
-) -> bool {
-    let Some(node_id) = session_id_to_node.get(&session_id).map(|e| *e.value()) else {
-        return false;
-    };
+    node_id: u64,
+) -> ControlSupport {
     if let Some(hit) = cache.get(&node_id) {
         if hit.value().1.elapsed() < ACK_RANGES_CAP_CACHE_TTL {
             return hit.value().0;
         }
     }
-    let supports = super::behavior::fold::capability::capability_tags_for(capability_fold, node_id)
-        .iter()
-        .any(|t| t == ACK_RANGES_CAPABILITY_TAG);
-    cache.insert(node_id, (supports, Instant::now()));
-    supports
+    let tags = super::behavior::fold::capability::capability_tags_for(capability_fold, node_id);
+    let has = |tag: &str| tags.iter().any(|t| t == tag);
+    let support = ControlSupport {
+        ack_ranges: has(ACK_RANGES_CAPABILITY_TAG),
+        shared_datagrams: has(SHARED_DATAGRAM_CAPABILITY_TAG),
+        event_pieces: has(EVENT_PIECES_CAPABILITY_TAG),
+    };
+    cache.insert(node_id, (support, Instant::now()));
+    support
+}
+
+/// Whether the peer behind `session_id` takes `StreamAckRanges`.
+fn peer_supports_ack_ranges(
+    cache: &DashMap<u64, (ControlSupport, Instant)>,
+    session_id_to_node: &DashMap<u64, u64>,
+    capability_fold: &super::behavior::fold::Fold<super::behavior::fold::CapabilityFold>,
+    session_id: u64,
+) -> bool {
+    let node_id = session_id_to_node.get(&session_id).map(|e| *e.value());
+    node_id.is_some_and(|id| control_support(cache, capability_fold, id).ack_ranges)
 }
 
 /// Capability gate for outbound stream fragmentation
@@ -1019,14 +1269,7 @@ fn peer_reassembles_fragments(
     node_id: u64,
     addr: &PeerAddr,
 ) -> bool {
-    #[cfg(feature = "webrtc")]
-    let over_rtc = matches!(addr, PeerAddr::Rtc(_));
-    #[cfg(not(feature = "webrtc"))]
-    let over_rtc = {
-        let _ = addr;
-        false
-    };
-    if !over_rtc {
+    if !is_data_channel(addr) {
         return false;
     }
     super::behavior::fold::capability::capability_tags_for(capability_fold, node_id)
@@ -1034,14 +1277,14 @@ fn peer_reassembles_fragments(
         .any(|t| t == super::behavior::capability::FRAGMENT_REASSEMBLY_TAG)
 }
 
-/// Drop `ack_ranges_peer_cache` entries not refreshed within
+/// Drop `control_support_cache` entries not refreshed within
 /// `max_age` — the heartbeat-tick backstop that keeps the
 /// insert-on-lookup cache bounded under peer churn (targeted removal
 /// at dead-peer eviction handles the common case; this catches peers
 /// that never reach eviction, e.g. a session that was replaced by a
 /// re-handshake). O(cache) per tick; cache size ≤ peers seen within
 /// the age window.
-fn sweep_ack_ranges_cache(cache: &DashMap<u64, (bool, Instant)>, max_age: Duration) {
+fn sweep_control_support_cache(cache: &DashMap<u64, (ControlSupport, Instant)>, max_age: Duration) {
     cache.retain(|_, (_, cached_at)| cached_at.elapsed() < max_age);
 }
 
@@ -1138,6 +1381,28 @@ fn build_session_control_events(
     (grant_entries, nack_events, ack_events)
 }
 
+/// The two packets of a datagram that has a `StreamWindow` in front of another
+/// packet ([`SHARED_DATAGRAM_CAPABILITY_TAG`]). The second is never one of
+/// those, so a datagram holds two packets at most.
+fn split_shared_datagram(data: &Bytes) -> Option<(Bytes, Bytes)> {
+    let window_packet = |packet: &[u8]| {
+        let header = protocol::NetHeader::from_bytes(packet)?;
+        (header.subprotocol_id == SUBPROTOCOL_STREAM_WINDOW)
+            .then(|| HEADER_SIZE + header.payload_len as usize + TAG_SIZE)
+    };
+    // Every packet comes through here, and nearly none is split.
+    if data.len() < 2 * (HEADER_SIZE + TAG_SIZE) {
+        return None;
+    }
+    let end = window_packet(data)?;
+    if data.len() <= end || window_packet(&data[end..]).is_some() {
+        return None;
+    }
+    let rest = data.slice(end..);
+    rest.starts_with(&MAGIC.to_le_bytes())
+        .then(|| (data.slice(..end), rest))
+}
+
 /// Greedily split `events` into consecutive chunks (as index ranges)
 /// that each fit `MAX_PAYLOAD_SIZE` once framed (STREAM_ACK_BATCHING
 /// B-2/B-3/R-4). Framed size is exactly [`EventFrame::calculate_size`]
@@ -1152,7 +1417,7 @@ fn build_session_control_events(
 /// exceeds the budget still gets its own chunk — `build_subprotocol`
 /// enforces the hard cap — but the fixed-schema control frames here
 /// are all far below it.
-pub(super) fn pack_control_events(events: &[Bytes]) -> Vec<std::ops::Range<usize>> {
+pub(super) fn pack_control_events(events: &[Bytes], room: usize) -> Vec<std::ops::Range<usize>> {
     let mut chunks: Vec<std::ops::Range<usize>> = Vec::new();
     let mut start = 0usize;
     let mut acc = 0usize;
@@ -1162,7 +1427,7 @@ pub(super) fn pack_control_events(events: &[Bytes]) -> Vec<std::ops::Range<usize
         // would overflow — but only when the chunk already holds at
         // least one event (`i > start`), so an oversized lone event
         // still ships alone rather than producing an empty chunk.
-        if i > start && acc + framed > protocol::MAX_PAYLOAD_SIZE {
+        if i > start && acc + framed > room {
             chunks.push(start..i);
             start = i;
             acc = 0;
@@ -1200,7 +1465,7 @@ async fn emit_control_chunks(
     packets_ctr: &AtomicU64,
     events_ctr: &AtomicU64,
 ) {
-    for range in pack_control_events(events) {
+    for range in pack_control_events(events, room_towards(sink, session, &route.addr)) {
         let chunk = &events[range];
         let seq = session.next_control_tx_seq();
         let packet = builder.build_subprotocol(
@@ -1323,6 +1588,8 @@ mod msg2_copies;
 mod redial;
 #[path = "relay_announcements.rs"]
 mod relay_announcements;
+#[path = "subnet_stay.rs"]
+mod subnet_stay;
 #[cfg(feature = "cortex")]
 use super::behavior::service_descriptor::ServiceDescriptor;
 use super::handshake_payload::{Carrier, MembershipProof};
@@ -1332,7 +1599,7 @@ use super::router::{NetRouter, RouterConfig};
 #[cfg(feature = "cortex")]
 use super::service_descriptions::{DescribeServiceError, ServiceDescription, ServiceDescriptions};
 use super::session::{
-    ControlDebitGuard, CreditMode, NetSession, StreamCloseOutcome, StreamDrainState,
+    Congestion, ControlDebitGuard, CreditMode, NetSession, StreamCloseOutcome, StreamDrainState,
     StreamLifetime, StreamState, StreamTerminalCause, TxAdmission, TxCallReservation, TxRequest,
     CONTROL_STREAM_ID,
 };
@@ -1360,6 +1627,7 @@ use super::transport::{
 use super::tx_progress::{RetryPacer, TxProgress, TxProgressWaiter};
 use super::Visibility;
 pub use capability_parts::CapabilityPartStats;
+use net_wire::reliability::FragmentStamp;
 use tokio::sync::oneshot;
 
 use crate::adapter::{Adapter, ShardPollResult};
@@ -1850,7 +2118,7 @@ struct PeerEvictionCtx {
     addr_to_node: Arc<DashMap<PeerAddr, u64>>,
     peer_addrs: Arc<DashMap<u64, PeerAddr>>,
     session_id_to_node: Arc<DashMap<u64, u64>>,
-    ack_ranges_peer_cache: Arc<DashMap<u64, (bool, Instant)>>,
+    control_support_cache: Arc<DashMap<u64, (ControlSupport, Instant)>>,
     /// The admission projection the §12 gates read (R3). Ordinary
     /// eviction never cleared it, so a normally closed provisional
     /// endpoint stayed in the projection for ever (Kyra:
@@ -1903,7 +2171,7 @@ impl PeerEvictionCtx {
         let addr_to_node = &self.addr_to_node;
         let peer_addrs = &self.peer_addrs;
         let session_id_to_node = &self.session_id_to_node;
-        let ack_ranges_peer_cache = &self.ack_ranges_peer_cache;
+        let control_support_cache = &self.control_support_cache;
         commit_peer_transition(
             &self.session_routing,
             &self.routing_registry,
@@ -1925,7 +2193,7 @@ impl PeerEvictionCtx {
                     }
                     peer_addrs.remove_if(&node_id, |_, a| *a == old_info.addr());
                     session_id_to_node.remove_if(&session_id, |_, n| *n == node_id);
-                    ack_ranges_peer_cache.remove(&node_id);
+                    control_support_cache.remove(&node_id);
                     #[cfg(feature = "webrtc")]
                     self.provisional_endpoints.remove(&endpoint);
                     // N3: the session is gone, so the partial
@@ -1951,7 +2219,7 @@ impl PeerEvictionCtx {
         let addr_to_node = &self.addr_to_node;
         let peer_addrs = &self.peer_addrs;
         let session_id_to_node = &self.session_id_to_node;
-        let ack_ranges_peer_cache = &self.ack_ranges_peer_cache;
+        let control_support_cache = &self.control_support_cache;
         commit_peer_transition(
             &self.session_routing,
             &self.routing_registry,
@@ -1970,7 +2238,7 @@ impl PeerEvictionCtx {
                     }
                     peer_addrs.remove_if(&node_id, |_, a| *a == old_info.addr());
                     session_id_to_node.remove_if(&session_id, |_, n| *n == node_id);
-                    ack_ranges_peer_cache.remove(&node_id);
+                    control_support_cache.remove(&node_id);
                     // R3: same projection cleanup on the
                     // exact-session path.
                     #[cfg(feature = "webrtc")]
@@ -2003,7 +2271,7 @@ impl PeerEvictionCtx {
         let addr_to_node = &self.addr_to_node;
         let peer_addrs = &self.peer_addrs;
         let session_id_to_node = &self.session_id_to_node;
-        let ack_ranges_peer_cache = &self.ack_ranges_peer_cache;
+        let control_support_cache = &self.control_support_cache;
         let evicted = commit_peer_transition(
             &self.session_routing,
             &self.routing_registry,
@@ -2026,7 +2294,7 @@ impl PeerEvictionCtx {
                     }
                     peer_addrs.remove_if(&node_id, |_, a| *a == old_info.addr());
                     session_id_to_node.remove_if(&old_session_id, |_, n| *n == node_id);
-                    ack_ranges_peer_cache.remove(&node_id);
+                    control_support_cache.remove(&node_id);
                     // R3: the admission projection is part of the
                     // peer's state, so ordinary eviction clears it.
                     #[cfg(feature = "webrtc")]
@@ -2824,8 +3092,8 @@ enum RoutedRotationOutcome {
 /// reliable data on any stream, these included, still counts as busy.
 const CONTROL_SUBPROTOCOL_STREAM_IDS: &[u16] = &[
     0x0400, 0x0401, 0x0500, 0x0600, 0x0700, 0x0701, 0x0702, 0x0800, 0x0801, 0x0900, 0x0A00, 0x0A01,
-    0x0A02, 0x0B00, 0x0C00, 0x0C01, 0x0C02, 0x0C03, 0x0C04, 0x0C05, 0x0C06, 0x0D00, 0x0D01, 0x0D02,
-    0x0E00, 0x0F00, 0x1000, 0x1100, 0x1200,
+    0x0A02, 0x0B00, 0x0C00, 0x0C01, 0x0C02, 0x0C03, 0x0C04, 0x0C05, 0x0C06, 0x0C07, 0x0D00, 0x0D01,
+    0x0D02, 0x0E00, 0x0F00, 0x1000, 0x1100, 0x1200,
     // NHS-02 incumbency probe (`handshake_payload::SUBPROTOCOL_SESSION_PROBE`).
     0x0A03,
 ];
@@ -3528,6 +3796,9 @@ impl Drop for ClearOnDrop {
 #[derive(Clone)]
 struct DispatchCtx {
     local_node_id: u64,
+    short_tasks: Arc<ShortTasks>,
+    /// [`MeshNodeConfig::enable_shared_datagrams`].
+    shared_datagrams: bool,
     /// Accepted pingwaves for the forwarder task (perf audit 61).
     pingwave_forwards: Arc<PingwaveForwards>,
     peers: Arc<DashMap<u64, PeerInfo>>,
@@ -3883,7 +4154,7 @@ struct DispatchCtx {
     /// Pending StreamWindow grants enqueue by the receive path,
     /// drained by `MeshNode::spawn_stream_grant_drainer_loop`. T1.1
     /// from `PERF_AUDIT_2026_05_19_NRPC.md`.
-    pending_stream_grants: Arc<parking_lot::Mutex<HashMap<(u64, u64), PendingStreamGrant>>>,
+    pending_stream_grants: Arc<parking_lot::Mutex<PendingGrants>>,
     /// Wakes the grant drainer on enqueue.
     pending_stream_grants_notify: Arc<Notify>,
     /// Control-plane emission counters, shared with the mesh's
@@ -3953,6 +4224,8 @@ struct DispatchCtx {
     >,
     /// Bound on concurrently served verifier-side admission legs.
     subnet_admission_permits: Arc<tokio::sync::Semaphore>,
+    /// The subnet this node stays attached to ([`subnet_stay`]).
+    subnet_stay: Arc<subnet_stay::SubnetStay>,
     /// Bound on concurrently sent `NotFound` answers to nRPC requests
     /// for services this node does not serve. Past it, the request is
     /// left unanswered (the caller waits out its deadline, as before),
@@ -4071,7 +4344,7 @@ struct DispatchCtx {
     /// instead of serving a verdict cached before the announcement
     /// landed (STREAM_ACK_BATCHING R-5; see
     /// [`peer_supports_ack_ranges`]).
-    ack_ranges_peer_cache: Arc<DashMap<u64, (bool, Instant)>>,
+    control_support_cache: Arc<DashMap<u64, (ControlSupport, Instant)>>,
     /// Generation-keyed LRU cache of synthesized
     /// `Arc<CapabilitySet>` per node. Backs the per-packet greedy
     /// admission scope (mesh.rs `process_data_packet`) and other
@@ -4287,17 +4560,15 @@ impl DispatchCtx {
 /// A re-sealed hop is exactly as long as the one that arrived: the
 /// envelope overhead is a constant and the inner packet is copied
 /// through byte for byte, so output length equals input length. An
-/// inbound datagram is bounded by [`protocol::MAX_PACKET_SIZE`] —
+/// inbound datagram is bounded by [`protocol::MAX_DATAGRAM_SIZE`] —
 /// that is what the receive path reserves — which makes this the exact
-/// ceiling rather than an estimate. It was previously
-/// `sealed_len(MAX_PACKET_SIZE)`, which double-counted the overhead an
-/// arriving envelope already carries.
+/// ceiling rather than an estimate.
 ///
 /// Sizing for the maximum up front is what makes the buffer genuinely
 /// allocation-free: a `Vec` that grew on demand still called the
 /// allocator on its first packet and again at every new high-water
 /// mark, both inside the forwarding path.
-const PROTECTED_FORWARD_BUF_SIZE: usize = protocol::MAX_PACKET_SIZE;
+const PROTECTED_FORWARD_BUF_SIZE: usize = protocol::MAX_DATAGRAM_SIZE;
 
 // The identity above, checked rather than trusted. The largest inner
 // packet a maximum-sized envelope can carry must re-seal back into
@@ -4305,11 +4576,7 @@ const PROTECTED_FORWARD_BUF_SIZE: usize = protocol::MAX_PACKET_SIZE;
 // this fails at compile time instead of silently dropping full-sized
 // hops at runtime.
 const _: () = assert!(
-    super::subnet::route_hop::sealed_len(
-        protocol::MAX_PACKET_SIZE
-            - super::subnet::route_hop::ROUTE_HOP_OVERHEAD
-            - ROUTING_HEADER_SIZE,
-    ) == PROTECTED_FORWARD_BUF_SIZE,
+    super::subnet::route_hop::sealed_len(protocol::MAX_PACKET_SIZE) == PROTECTED_FORWARD_BUF_SIZE,
     "the protected forwarding buffer must hold exactly one maximum-sized re-sealed hop",
 );
 
@@ -4574,7 +4841,7 @@ pub struct MeshNodeConfig {
     /// dedupes on it (see `membership_dedupe`), so a retransmit is
     /// re-acked from the cached verdict instead of being re-authorized.
     /// With more than one attempt, the first is also repeated early
-    /// (after 200 ms, when the attempts are further apart than that).
+    /// (after 50 and 200 ms, when the attempts are further apart than that).
     ///
     /// `1` restores the pre-fix single-shot behavior.
     pub membership_max_attempts: u32,
@@ -4599,7 +4866,9 @@ pub struct MeshNodeConfig {
     /// on the wire, **counting the first transmission**. Same
     /// rationale as `membership_max_attempts`: one dropped datagram
     /// on a control plane with no retransmit window should not cost
-    /// the whole budget.
+    /// the whole budget. The waits between them grow from 50 ms threefold.
+    /// More than 4 are of no use on a path slower than that: a verifier
+    /// keeps the challenges of a peer's last 4 requests.
     pub identity_proof_max_attempts: u32,
     /// Drop inbound `CapabilityAnnouncement` packets whose signature
     /// is missing. Defaults to `true` because the cap data feeds
@@ -4720,6 +4989,32 @@ pub struct MeshNodeConfig {
     /// announce fall back to the legacy path; call
     /// [`MeshNode::announce_capabilities`] to engage SACK ranges.
     pub enable_stream_ack_ranges: bool,
+    /// Let the acknowledgement of a small message wait up to 2 ms for a packet
+    /// that goes to the same peer anyway, such as the response to it, and send
+    /// both in one datagram; and announce that this node takes such datagrams
+    /// ([`SHARED_DATAGRAM_CAPABILITY_TAG`]). Only towards peers that announce
+    /// it too. Default `true`.
+    pub enable_shared_datagrams: bool,
+    /// The largest datagram this node fills with events. A larger one than the
+    /// path takes is cut up by IP, and then one lost piece loses all of it. On
+    /// Linux a receiver that has lost some 360 of them drops every further
+    /// one for up to 30 s.
+    ///
+    /// It applies to what goes over UDP, except handshakes and sensing frames. An
+    /// event that is larger is cut into pieces if the peer announces
+    /// [`EVENT_PIECES_CAPABILITY_TAG`]; for any other it still goes in one larger
+    /// datagram. A receiver needs no support for the rest. From
+    /// [`LEAST_MAX_DATAGRAM_BYTES`], which fits every path, to
+    /// [`DEFAULT_MAX_DATAGRAM_BYTES`], the default.
+    ///
+    /// With [`Self::find_datagram_size`] this is only the most that is tried.
+    pub max_datagram_bytes: usize,
+    /// Find out how large a datagram the path to each peer takes in one piece,
+    /// and fill none that is larger. Until that is known a peer gets
+    /// [`LEAST_MAX_DATAGRAM_BYTES`], but one on this host
+    /// [`Self::max_datagram_bytes`]. Off, every peer gets the latter, which is
+    /// less work for bulk data over a network that loses nothing. Default `true`.
+    pub find_datagram_size: bool,
     /// This node's subnet. Defaults to [`SubnetId::GLOBAL`] — "no
     /// restriction." Visibility checks compare against this value on
     /// both the publish and subscribe paths.
@@ -4835,8 +5130,9 @@ pub struct MeshNodeConfig {
     /// that re-announce in tight loops.
     ///
     /// [`Self::announce_burst`] in-window announces go out at once before
-    /// coalescing starts, so the window limits sustained churn rather than
-    /// a burst of registrations.
+    /// coalescing starts, and those after them wait for a flush that comes
+    /// after 10 ms, then 20 ms, and so on up to the window. So the window
+    /// limits sustained churn rather than a burst of registrations.
     pub min_announce_interval: Duration,
     /// How many announces inside [`Self::min_announce_interval`] go out at
     /// once instead of coalescing. A token bucket of this capacity,
@@ -4844,8 +5140,9 @@ pub struct MeshNodeConfig {
     /// broadcast per window while a node that registers several
     /// capabilities in a row (a restart re-registering its handlers, say)
     /// advertises each within the announce debounce instead of waiting out
-    /// the window (RECONNECTION_LATENCY_PLAN slice 1). `0` restores pure
-    /// coalescing. Default 4.
+    /// the window (RECONNECTION_LATENCY_PLAN slice 1). A longer burst is
+    /// announced within about twice the time it took. `0` restores pure
+    /// coalescing: everything in the window waits for its end. Default 4.
     pub announce_burst: u32,
 
     /// Whether the caller EXPLICITLY supplied this node's identity, as opposed
@@ -5040,6 +5337,8 @@ pub struct MeshNodeConfig {
     /// subscribes short-circuit with `AckReason::RateLimited` for
     /// [`Self::auth_throttle_duration`] without running the
     /// cap-filter + ed25519 path. Set to `u16::MAX` to disable.
+    /// A channel that does not exist (yet) is no such failure: a peer may ask
+    /// for 64 times as many of those at once, and per window from then on.
     pub max_auth_failures_per_window: u16,
     /// Rolling window over which failed subscribes are counted for
     /// the throttle check above. Default: 60 s.
@@ -5164,7 +5463,7 @@ impl MeshNodeConfig {
             // preparation is comfortably shorter than the
             // membership ack timeout it precedes.
             identity_proof_timeout: Duration::from_secs(2),
-            identity_proof_max_attempts: 3,
+            identity_proof_max_attempts: 4,
             require_signed_capabilities: true,
             capability_gc_interval: Duration::from_secs(60),
             admission_replay: super::behavior::org_admission_replay::AdmissionReplayConfig::default(
@@ -5179,6 +5478,9 @@ impl MeshNodeConfig {
             announce_noise_key: false,
             capability_parts: capability_parts_default(),
             enable_stream_ack_ranges: true,
+            enable_shared_datagrams: true,
+            max_datagram_bytes: DEFAULT_MAX_DATAGRAM_BYTES,
+            find_datagram_size: true,
             subnet: SubnetId::GLOBAL,
             subnet_policy: None,
             subnet_authorities: Vec::new(),
@@ -5397,6 +5699,24 @@ impl MeshNodeConfig {
     /// [`Self::enable_stream_ack_ranges`].
     pub fn with_stream_ack_ranges(mut self, enable: bool) -> Self {
         self.enable_stream_ack_ranges = enable;
+        self
+    }
+
+    /// See [`Self::enable_shared_datagrams`].
+    pub fn with_shared_datagrams(mut self, enable: bool) -> Self {
+        self.enable_shared_datagrams = enable;
+        self
+    }
+
+    /// See [`Self::max_datagram_bytes`]. Brought into its range.
+    pub fn with_max_datagram_bytes(mut self, bytes: usize) -> Self {
+        self.max_datagram_bytes = bytes;
+        self
+    }
+
+    /// See [`Self::find_datagram_size`].
+    pub fn with_find_datagram_size(mut self, enable: bool) -> Self {
+        self.find_datagram_size = enable;
         self
     }
 
@@ -5887,6 +6207,16 @@ struct PeerInfo {
 }
 
 impl PeerInfo {
+    /// Whether this is no browser. A browser is told of no other peer, verifies
+    /// nobody's subnet, and is provisional until it has enrolled.
+    fn is_native(&self) -> bool {
+        #[cfg(feature = "webrtc")]
+        let browser = self.admission.is_provisional() || self.admission.tenant().is_some();
+        #[cfg(not(feature = "webrtc"))]
+        let browser = false;
+        !browser
+    }
+
     /// Where datagrams for this peer are sent.
     #[inline]
     fn addr(&self) -> PeerAddr {
@@ -5924,12 +6254,22 @@ impl PeerInfo {
 /// routing header addressed to the peer, so the relay's forward arm
 /// carries it (the relay holds no session for the end-to-end session id,
 /// and drops a bare frame). The inner packet stays sealed end to end.
-/// Link-local frames (heartbeats, pingwaves, traversal probes) never use
-/// this: they are about the hop, not the far endpoint.
+/// Link-local frames (pingwaves, traversal probes) never use this: they are
+/// about the hop, not the far endpoint. A heartbeat is about the session, and
+/// does.
 #[derive(Clone, Copy, Debug)]
 struct WireRoute {
     addr: PeerAddr,
     header: Option<RoutingHeader>,
+}
+
+/// Whom a grant for an inbound session goes to.
+struct GrantPeer {
+    node_id: u64,
+    addr: PeerAddr,
+    /// Its session crosses a relay hop.
+    routed: bool,
+    session: Arc<NetSession>,
 }
 
 impl WireRoute {
@@ -5980,11 +6320,26 @@ fn msg1_ephemeral(msg1: &[u8]) -> Option<[u8; 32]> {
 /// Not an estimate of the round trip, and it need not exceed one: every copy
 /// is the same msg1, so whichever reply arrives, however late, completes the
 /// handshake. A path slower than this costs a duplicate datagram each way.
-const MSG1_RESEND_FIRST: Duration = Duration::from_millis(250);
+const MSG1_RESEND_FIRST: Duration = Duration::from_millis(50);
 
 /// Longest wait between copies of one msg1: how late a dial already in flight
 /// notices that its path came back.
 const MSG1_RESEND_CAP: Duration = Duration::from_secs(1);
+
+/// How long to wait for an answer after each copy of a request that nothing
+/// else repeats: 50, 150 and 450 ms, and what is left of `budget` after the last
+/// of `copies`. As with a msg1, whichever answer comes first will do. Few copies
+/// that lie far apart get past a short outage too.
+fn waits_for_answer(budget: Duration, copies: u32) -> impl Iterator<Item = Duration> {
+    let mut left = budget;
+    let mut next = Duration::from_millis(50);
+    (1..=copies.max(1)).map_while(move |copy| {
+        let wait = if copy < copies { next.min(left) } else { left };
+        left -= wait;
+        next *= 3;
+        (!wait.is_zero()).then_some(wait)
+    })
+}
 
 /// A verified routed msg1 whose session is not installed yet: the
 /// responder's msg2 and keys, held so the install can run now or after a
@@ -6431,22 +6786,24 @@ where
 }
 
 /// How long to wait for the ack after each transmission of a membership
-/// request: `attempts` even slices of `budget`, the first one split by an
-/// early repeat.
+/// request: `attempts` even slices of `budget`, the first one split by two
+/// early repeats, 50 and 200 ms after the request.
 ///
 /// Even slices alone put the first retransmit 1.7 s out by default, and the
-/// likeliest loss needs far less: a request sent the moment a session is
-/// replaced reaches the peer before the peer has that session. The later
+/// likeliest losses need far less: a request sent the moment a session is
+/// replaced reaches the peer before the peer has that session, and on a rough
+/// link one datagram goes missing, with a first call waiting for it. The later
 /// transmissions stay where they were, so a longer outage is still outlived.
 /// One attempt means one transmission.
 fn membership_waits(budget: Duration, attempts: u32) -> impl Iterator<Item = Duration> {
-    const EARLY: Duration = Duration::from_millis(200);
+    const EARLY: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(150)];
     let attempts = attempts.max(1);
     let slice = budget / attempts;
-    let early = (attempts > 1 && slice > EARLY * 2).then_some(EARLY);
-    early
-        .into_iter()
-        .chain(std::iter::once(slice - early.unwrap_or_default()))
+    let both = EARLY[0] + EARLY[1];
+    let early = attempts > 1 && slice > both * 2;
+    let rest = if early { slice - both } else { slice };
+    (EARLY.into_iter().filter(move |_| early))
+        .chain(std::iter::once(rest))
         .chain((1..attempts).map(move |_| slice))
 }
 
@@ -6962,7 +7319,17 @@ struct AuthFailureState {
     /// If set, the peer is throttled until this instant and every
     /// subscribe short-circuits with `RateLimited`.
     throttled_until: Option<std::time::Instant>,
+    /// Asks for channels that are not there, as of the instant. They wear off,
+    /// at [`ABSENT_PER_FAILURE`] times the auth-failure limit per window.
+    absent: Option<(f64, std::time::Instant)>,
 }
+
+/// So many asks for a channel that is not there weigh as much as one auth
+/// failure. They are no offence: callers of a node that restarts ask for its
+/// services until they are back. But each tells the peer which names exist, so
+/// it gets that many at once, and then only as fast as they wear off. It is
+/// never locked out for them.
+const ABSENT_PER_FAILURE: f64 = 64.0;
 
 /// A *rejected* membership request, remembered just long enough to
 /// answer the retransmits of the request that produced it.
@@ -7342,7 +7709,13 @@ struct AnnounceGate {
     /// When `burst_tokens` was last brought up to date. `None` = never
     /// spent: the bucket starts full.
     burst_at: Option<std::time::Instant>,
+    /// How long the latest deferred flush was made to wait, and when it was
+    /// scheduled ([`Self::next_deferral`]).
+    deferral: Option<(Duration, std::time::Instant)>,
 }
+
+/// The first wait of an announce past the burst ([`AnnounceGate::next_deferral`]).
+const ANNOUNCE_SETTLE: Duration = Duration::from_millis(10);
 
 /// Default [`MeshNodeConfig::announce_burst`].
 const DEFAULT_ANNOUNCE_BURST: u32 = 4;
@@ -7370,6 +7743,34 @@ impl AnnounceGate {
             self.burst_tokens = tokens;
             false
         }
+    }
+
+    /// How long an in-window announce without a token waits to go out with
+    /// whatever follows it: [`ANNOUNCE_SETTLE`], and twice as long each time,
+    /// up to what is `left` of the window. The waits of a burst add up to about
+    /// the burst itself, so its last announce is out about as long after it as
+    /// it lasted, however many there were. Before, a node that registered more
+    /// services than the bucket holds went quiet for the rest of the window
+    /// with only the first of them announced. Churn that goes on soon waits
+    /// whole windows, and starts over after two quiet ones.
+    fn next_deferral(
+        &mut self,
+        now: std::time::Instant,
+        window: Duration,
+        left: Duration,
+        burst: u32,
+    ) -> Duration {
+        if burst == 0 {
+            return left;
+        }
+        let wait = match self.deferral {
+            Some((wait, at)) if now.saturating_duration_since(at) < window.saturating_mul(2) => {
+                wait.saturating_mul(2).min(window)
+            }
+            _ => ANNOUNCE_SETTLE,
+        };
+        self.deferral = Some((wait, now));
+        wait.min(left)
     }
 }
 
@@ -8208,7 +8609,7 @@ mod local_service_registry_tests {
 /// `Self` exists in `MeshNode::new`; both it and
 /// [`MeshNode::emit_event_pingwave`] share this one implementation.
 ///
-/// Gated by `min_gap` against the shared `gate`: the first event in a
+/// Gated by the `min_gap` of the shared `gate`: the first event in a
 /// window emits immediately (leading edge); events inside the window
 /// are coalesced into ONE trailing-edge emission scheduled for the
 /// window's end, so an absorbed topology change still converges at
@@ -8226,17 +8627,14 @@ mod local_service_registry_tests {
 /// would be pure duplicate traffic. The sends run on a spawned task
 /// so callers — including sync callbacks — never block on socket I/O.
 fn spawn_event_pingwave(
+    short_tasks: &ShortTasks,
     gate: &Arc<parking_lot::Mutex<EventPingwaveGate>>,
-    min_gap: Duration,
     proximity_graph: &Arc<ProximityGraph>,
     sink: &PeerSink,
     peers: &Arc<DashMap<u64, PeerInfo>>,
     partition_filter: &PartitionFilter,
     resend: bool,
 ) {
-    if min_gap == Duration::MAX {
-        return;
-    }
     enum Action {
         EmitNow,
         Defer(Duration),
@@ -8245,6 +8643,10 @@ fn spawn_event_pingwave(
     let now = std::time::Instant::now();
     let action = {
         let mut g = gate.lock();
+        let min_gap = g.min_gap;
+        if min_gap == Duration::MAX {
+            return;
+        }
         match g.last_emit {
             Some(t) if now.saturating_duration_since(t) < min_gap => {
                 if g.deferred_scheduled {
@@ -8265,7 +8667,7 @@ fn spawn_event_pingwave(
         Action::EmitNow => {
             // Leading edge: `resend` callers send two rounds.
             let rounds = if resend { 2 } else { 1 };
-            tokio::spawn(flood_event_pingwave_rounds(
+            short_tasks.spawn(flood_event_pingwave_rounds(
                 rounds,
                 proximity_graph.clone(),
                 sink.clone(),
@@ -8283,7 +8685,7 @@ fn spawn_event_pingwave(
             let sink = sink.clone();
             let peers = peers.clone();
             let filter = partition_filter.clone();
-            tokio::spawn(async move {
+            short_tasks.spawn(async move {
                 tokio::time::sleep(delay).await;
                 {
                     let mut g = gate.lock();
@@ -8323,17 +8725,10 @@ async fn flood_event_pingwave_rounds(
             .to_bytes();
         // Snapshot before awaiting — same shard-guard discipline as
         // the heartbeat loop's send pass.
-        let targets: Vec<PeerAddr> = peers
-            .iter()
-            .filter_map(|e| {
-                let addr = e.value().addr();
-                if filter.contains(&addr) {
-                    None
-                } else {
-                    Some(addr)
-                }
-            })
-            .collect();
+        // One for each address: that of a peer behind a relay is the relay's.
+        let mut targets: std::collections::HashSet<_> =
+            peers.iter().map(|e| e.value().addr()).collect();
+        targets.retain(|addr| !filter.contains(addr));
         for addr in targets {
             // Raw UDP, unencrypted — same as the heartbeat tick's
             // pingwave emission; topology is public.
@@ -8343,8 +8738,9 @@ async fn flood_event_pingwave_rounds(
 }
 
 /// Leading-edge + trailing-edge gate for event pingwaves (RT-4).
-#[derive(Default)]
 struct EventPingwaveGate {
+    /// The shortest time between two emissions. `Duration::MAX` disables them.
+    min_gap: Duration,
     /// When the most recent pingwave actually emitted (leading edge
     /// of the current `event_pingwave_min_gap` window).
     last_emit: Option<std::time::Instant>,
@@ -8582,7 +8978,8 @@ async fn run_route_withdrawal_flood(
         .collect();
     let stream_id = SUBPROTOCOL_ROUTE_WITHDRAW as u64;
     for (addr, session) in targets {
-        for events in events.chunks(MAX_WITHDRAWALS_PER_PACKET) {
+        let most = room_towards(&sink, &session, &addr) / (EventFrame::LEN_SIZE + events[0].len());
+        for events in events.chunks(most.min(MAX_WITHDRAWALS_PER_PACKET)) {
             let debit = outbound_subprotocol_tx_seq(
                 &session,
                 stream_id,
@@ -13416,6 +13813,9 @@ struct NodeSessionRouting {
     /// leader reconciler's session wake (leader plan D-LS13). A `Notify` keeps
     /// one permit, so a burst of transitions coalesces into one reconciliation.
     published_wake: tokio::sync::Notify,
+    /// The same for the loop that keeps this node in its subnet, because a
+    /// `Notify` wakes one waiter.
+    attach_wake: tokio::sync::Notify,
     /// Test-only observation of the sample→revalidate window inside the build.
     build_observer: SessionBuildObserver,
     /// Test-only, one-shot: fires immediately BEFORE a transition takes
@@ -13445,6 +13845,7 @@ impl NodeSessionRouting {
             gate: parking_lot::Mutex::new(SessionIndex::default()),
             publications: AtomicU64::new(0),
             published_wake: tokio::sync::Notify::new(),
+            attach_wake: tokio::sync::Notify::new(),
             build_observer: SessionBuildObserver::default(),
             #[cfg(test)]
             transition_attempt_hook: parking_lot::Mutex::new(None),
@@ -13625,6 +14026,7 @@ impl NodeSessionRouting {
         self.currentness.commit(generation);
         self.publications.fetch_add(1, Ordering::AcqRel);
         self.published_wake.notify_one();
+        self.attach_wake.notify_one();
         Some(generation)
     }
 
@@ -14188,8 +14590,19 @@ enum RtcUpstream {
 }
 
 struct PeerRecipient {
-    addr: PeerAddr,
+    node_id: u64,
+    route: WireRoute,
     session: Arc<NetSession>,
+}
+
+impl PeerRecipient {
+    fn of(peer: &PeerInfo, local_node_id: u64) -> Self {
+        Self {
+            node_id: peer.node_id,
+            route: peer.wire_route(local_node_id),
+            session: peer.session.clone(),
+        }
+    }
 }
 
 /// Whether `peer` is down, as far as the failure detector knows. Such a peer
@@ -14201,7 +14614,12 @@ fn has_failed(detector: &FailureDetector, peer: u64) -> bool {
     detector.status(peer) == NodeStatus::Failed
 }
 
-/// Snapshot every live peer as an OWNED [`PeerRecipient`] list.
+/// Snapshot every live peer that is reached without a relay, as an OWNED
+/// [`PeerRecipient`] list.
+///
+/// What this node passes on for others goes from link to link. A peer behind a
+/// relay gets it from that relay, which is a peer of this node too; one more copy
+/// for each peer behind it would go over the same link.
 ///
 /// THE forwarding primitive: one place iterates the peer map, the iteration
 /// completes before anything awaits, and every fan-out sends from the owned
@@ -14218,16 +14636,32 @@ fn snapshot_peers(
     peers: &DashMap<u64, PeerInfo>,
     exclude: Option<u64>,
     detector: Option<&FailureDetector>,
+    local_node_id: u64,
 ) -> Vec<PeerRecipient> {
     peers
         .iter()
         .filter(|entry| exclude != Some(entry.value().node_id))
+        .filter(|entry| !entry.value().transport.needs_routing_header())
         .filter(|entry| detector.is_none_or(|d| !has_failed(d, entry.value().node_id)))
-        .map(|entry| PeerRecipient {
-            addr: entry.value().addr(),
-            session: entry.value().session.clone(),
-        })
+        .map(|entry| PeerRecipient::of(entry.value(), local_node_id))
         .collect()
+}
+
+/// Take those out of `recipients` that have a direct link to `origin` and so
+/// get its announcements without this node, and count the copies that saves
+/// ([`super::behavior::direct_links`]).
+fn spare_direct_links(
+    recipients: &mut Vec<PeerRecipient>,
+    graph: &ProximityGraph,
+    origin: u64,
+    me: u64,
+    detector: &FailureDetector,
+) {
+    let links = graph.direct_links();
+    let relays = links.relays(origin, me, |peer| !has_failed(detector, peer));
+    let before = recipients.len();
+    recipients.retain(|peer| !relays.spare(peer.node_id));
+    links.note_spared(before - recipients.len());
 }
 
 /// Send one [`ProbeKind`](super::handshake_payload::ProbeKind) message on
@@ -14261,36 +14695,164 @@ async fn send_probe_on(
     }
 }
 
+/// Ask on `session` whether the path takes a datagram of `ask.size` bytes: with
+/// a probe of that size, which IP must not cut up. A peer from before 0.52
+/// answers it too.
+async fn ask_path_size(
+    sink: &PeerSink,
+    route: &WireRoute,
+    session: &Arc<NetSession>,
+    ask: net_wire::path_size::Ask,
+) {
+    use super::handshake_payload::{encode_probe, ProbeKind, SUBPROTOCOL_SESSION_PROBE};
+    // A packet without a routing header is never as large as one with it.
+    let header = route.header.map_or(0, |_| ROUTING_HEADER_SIZE);
+    let packet = (ask.size - header).min(protocol::MAX_PACKET_SIZE);
+    let mut event = encode_probe(ProbeKind::Probe, ask.nonce).to_vec();
+    event.resize(packet - PACKET_WIRE_OVERHEAD - EventFrame::LEN_SIZE, 0);
+    let events = [Bytes::from(event)];
+    let stream_id = u64::from(SUBPROTOCOL_SESSION_PROBE);
+    let debit = outbound_subprotocol_tx_seq(session, stream_id, SUBPROTOCOL_SESSION_PROBE, &events);
+    let packet = session.thread_local_pool().get().build_subprotocol(
+        stream_id,
+        debit.seq(),
+        &events,
+        PacketFlags::NONE,
+        SUBPROTOCOL_SESSION_PROBE,
+    );
+    match sink.try_send_whole(&route.frame(&packet), route.addr) {
+        Ok(_) => debit.commit(),
+        Err(error) if super::whole::never_whole(&error) => {
+            tracing::trace!(size = ask.size, %error, "this host sends no such datagram");
+            session.path_size().refused(ask.nonce);
+        }
+        // Such as a full socket, or a network that is down.
+        Err(error) => {
+            tracing::trace!(size = ask.size, %error, "the probe did not leave");
+            session.path_size().not_sent(ask.nonce);
+        }
+    }
+    if ask.also_small {
+        send_probe_on(sink, route, session, ProbeKind::Probe, ask.small_nonce()).await;
+    }
+}
+
+/// The probe that is due in the search for the largest datagram that `peer` can
+/// be sent, if it goes over UDP. `lost`: packets to it have just been lost.
+fn path_size_ask(sink: &PeerSink, peer: &PeerInfo, lost: bool) -> Option<net_wire::path_size::Ask> {
+    let packer = sink.packer().filter(|packer| packer.find)?;
+    let addr = peer.addr();
+    if !matches!(addr, PeerAddr::Udp(_)) {
+        return None;
+    }
+    let (session, now) = (&peer.session, std::time::Instant::now());
+    let search = session.path_size();
+    if search.get().is_none() {
+        // The far end of a relay may be on another host than the relay.
+        let start = if peer.is_direct() {
+            packer.first_size(&addr)
+        } else {
+            LEAST_MAX_DATAGRAM_BYTES
+        };
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).ok()?;
+        search.begin(start, packer.datagram, u64::from_le_bytes(nonce), now);
+    }
+    if lost {
+        search.doubt(now);
+    }
+    let before = search.get();
+    let ask = search.due(now);
+    if search.get() != before {
+        tracing::debug!(
+            peer = format!("{:#x}", peer.node_id),
+            ?before,
+            "the path takes no datagram of this size any more"
+        );
+    }
+    ask
+}
+
+/// Send on what is for another node. A probe that asks how much the path takes
+/// goes in one piece from here too, or it would find only the first hop.
+fn relay_onwards(sink: &PeerSink, packet: &[u8], next_hop: PeerAddr) -> std::io::Result<usize> {
+    let asks_size = packet.len() > LEAST_MAX_DATAGRAM_BYTES
+        && matches!(next_hop, PeerAddr::Udp(_))
+        && (packet.get(ROUTING_HEADER_SIZE..ROUTING_HEADER_SIZE + protocol::HEADER_SIZE))
+            .and_then(protocol::NetHeader::from_bytes)
+            .is_some_and(|inner| {
+                inner.subprotocol_id == super::handshake_payload::SUBPROTOCOL_SESSION_PROBE
+            });
+    if asks_size {
+        sink.try_send_whole(packet, next_hop)
+    } else {
+        sink.try_send(packet, next_hop)
+    }
+}
+
 /// Send one event on subprotocol `subprotocol_id` — on the stream of the
-/// same id — through `peer`'s session, one packet: the send path of
+/// same id — through `peer`'s session: the send path of
 /// every announcement fan-out (forward, replay, capability-part repair).
-/// `true` when the datagram went out.
+/// `true` when it went out.
 async fn send_subprotocol_event(
     sink: &PeerSink,
     peer: &PeerRecipient,
     subprotocol_id: u16,
     event: Bytes,
 ) -> bool {
-    let session = &peer.session;
+    send_control(sink, peer, subprotocol_id, vec![event])
+        .await
+        .is_ok()
+}
+
+/// Send `events` to `peer` on `subprotocol_id`'s own stream, in as many packets
+/// as they need.
+///
+/// N1: the receiver charges a frame's wire bytes to the stream's credit ledger
+/// when it accounts the subprotocol, so this producer debits them. Pre-fix a
+/// control frame sharing an application stream's id moved the receiver's
+/// cumulative total without moving the sender's watermark, and the next grant
+/// refunded window for application bytes the receiver had never seen.
+///
+/// The debit is scoped to ONE packet. `send_datagram` is bounded transport
+/// admission: it refuses, it can exceed its deadline, and this whole future can
+/// be cancelled while suspended on it. Every one of those leaves the packet
+/// un-admitted, and the `?` / the cancellation drops `debit`, which returns the
+/// bytes and reclaims the sequence. Only an accepted datagram reaches `commit`.
+async fn send_control(
+    sink: &PeerSink,
+    peer: &PeerRecipient,
+    subprotocol_id: u16,
+    events: Vec<Bytes>,
+) -> Result<(), AdapterError> {
+    let (session, route) = (&peer.session, &peer.route);
     let stream_id = u64::from(subprotocol_id);
+    let largest = events.iter().map(Bytes::len).max().unwrap_or(0);
+    let packing = packing_towards(sink, peer.node_id, session, &route.addr, largest);
+    let packets = Packets::pack(events.into_iter(), packing);
     let pool = session.thread_local_pool();
     let mut builder = pool.get();
-    let events = vec![event];
-    let debit = outbound_subprotocol_tx_seq(session, stream_id, subprotocol_id, &events);
-    let packet = builder.build_subprotocol(
-        stream_id,
-        debit.seq(),
-        &events,
-        PacketFlags::NONE,
-        subprotocol_id,
-    );
-    let sent = send_datagram(sink, &packet, peer.addr).await.is_ok();
-    if sent {
+    // The sequence of the first piece of the event at hand. Another sender may
+    // take one in between, so it is not known before.
+    let mut event_from = 0;
+    for (index, (events, _)) in packets.packets.iter().enumerate() {
+        let debit = outbound_subprotocol_tx_seq(session, stream_id, subprotocol_id, events);
+        let seq = debit.seq();
+        let stamp = packets.piece(index).map(|(first, stamp)| {
+            if first == index as u64 {
+                event_from = seq;
+            }
+            stamp_for(stamp, event_from)
+        });
+        set_stamp(&mut builder, stamp);
+        let packet =
+            builder.build_subprotocol(stream_id, seq, events, PacketFlags::NONE, subprotocol_id);
+        send_datagram(sink, &route.frame(&packet), route.addr).await?;
         debit.commit();
     }
     drop(builder);
     session.touch();
-    sent
+    Ok(())
 }
 
 /// A peer's enrollment tenant (P0 slice 2); `None` for native sessions.
@@ -16477,6 +17039,9 @@ pub struct MeshNode {
     /// budget, not one-per-service.
     #[cfg(feature = "cortex")]
     rpc_admission_replay: Arc<super::behavior::org_admission_replay::AdmissionReplayGuard>,
+    /// The org credentials whose signatures have verified on this node.
+    #[cfg(feature = "cortex")]
+    verified_credentials: super::behavior::org_verified::VerifiedCredentials,
     /// §6 — per-peer throttle on the signature work a FAILING caller can compel.
     #[cfg(feature = "cortex")]
     rpc_admission_rate_limit: Arc<super::behavior::org_admission_replay::AdmissionFailureLimiter>,
@@ -16626,6 +17191,8 @@ pub struct MeshNode {
     >,
     /// Bound on concurrently served verifier-side admission legs.
     subnet_admission_permits: Arc<tokio::sync::Semaphore>,
+    /// The subnet this node stays attached to ([`subnet_stay`]).
+    subnet_stay: Arc<subnet_stay::SubnetStay>,
     /// Shared with every `DispatchCtx`: see its field.
     #[cfg(feature = "cortex")]
     rpc_not_found_permits: Arc<tokio::sync::Semaphore>,
@@ -17496,6 +18063,8 @@ pub struct MeshNode {
     /// 2026-11-14 FABI-02). A sync lock, never held across an await; taken
     /// before `tasks` (and the routing slot), never after.
     lifecycle_mu: parking_lot::Mutex<()>,
+    /// Tasks nobody waits for, which end with the node.
+    short_tasks: Arc<ShortTasks>,
     /// Shutdown flag
     shutdown: Arc<AtomicBool>,
     /// Shutdown notifier
@@ -17506,13 +18075,13 @@ pub struct MeshNode {
     /// per-mesh drainer task ([`Self::spawn_stream_grant_drainer_loop`])
     /// pops the map and emits the grants batched per session —
     /// multi-event control frames, one packet per
-    /// [`GRANT_EVENTS_PER_PACKET`] chunk (STREAM_ACK_BATCHING B-1/
+    /// [`grants_in`] chunk (STREAM_ACK_BATCHING B-1/
     /// B-2). Latest-wins overwrite semantics make this safe —
     /// grants are authoritative (each carries the full
     /// `total_consumed`) so a later push subsumes any pending
     /// earlier one for the same stream. T1.1 from
     /// `PERF_AUDIT_2026_05_19_NRPC.md`.
-    pending_stream_grants: Arc<parking_lot::Mutex<HashMap<(u64, u64), PendingStreamGrant>>>,
+    pending_stream_grants: Arc<parking_lot::Mutex<PendingGrants>>,
     /// Wakes the drainer task whenever a new pending grant lands.
     /// The drainer also self-wakes on a short interval timer so a
     /// missed notify (e.g. the drainer was already iterating when
@@ -17528,7 +18097,7 @@ pub struct MeshNode {
     /// Per-peer cache for the ack-ranges capability gate (R-5):
     /// `node_id → (supports, checked_at)`. See
     /// [`peer_supports_ack_ranges`].
-    ack_ranges_peer_cache: Arc<DashMap<u64, (bool, Instant)>>,
+    control_support_cache: Arc<DashMap<u64, (ControlSupport, Instant)>>,
     /// Whether the node has been started
     started: AtomicBool,
     /// Weak self-reference, set by [`Self::start`] when the node is
@@ -17960,6 +18529,14 @@ impl MeshNode {
         #[cfg(feature = "dataforts")]
         let capability_set_cache =
             Arc::new(super::behavior::fold::capability_bridge::CapabilitySetCache::new());
+        let control_support_cache = Arc::new(DashMap::new());
+        let packer = Arc::new(Packer {
+            datagram: (config.max_datagram_bytes)
+                .clamp(LEAST_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAM_BYTES),
+            find: config.find_datagram_size,
+            support: Arc::clone(&control_support_cache),
+            capability_fold: Arc::clone(&capability_fold),
+        });
         let reservation_fold: Arc<
             super::behavior::fold::Fold<super::behavior::fold::ReservationFold>,
         > = Arc::new(super::behavior::fold::Fold::new());
@@ -18079,9 +18656,15 @@ impl MeshNode {
         // can't call `emit_event_pingwave`).
         let partition_filter: PartitionFilter = Arc::new(dashmap::DashSet::new());
         let event_pingwave_gate: Arc<parking_lot::Mutex<EventPingwaveGate>> =
-            Arc::new(parking_lot::Mutex::new(EventPingwaveGate::default()));
-        let event_pingwave_min_gap = config.event_pingwave_min_gap;
+            Arc::new(parking_lot::Mutex::new(EventPingwaveGate {
+                min_gap: config.event_pingwave_min_gap,
+                last_emit: None,
+                deferred_scheduled: false,
+            }));
         let event_pingwave_gate_recovery = event_pingwave_gate.clone();
+        let short_tasks = Arc::new(ShortTasks::default());
+        let short_tasks_recovery = short_tasks.clone();
+        let short_tasks_failure = short_tasks.clone();
         let proximity_graph_recovery = proximity_graph.clone();
         let sink_recovery = sink.clone();
         let peers_recovery = peers.clone();
@@ -18570,6 +19153,7 @@ impl MeshNode {
                 node_id_to_graph_id(local_node_id_failure),
                 node_id_to_graph_id(node_id),
             );
+            proximity_graph_failure.direct_links().changed.notify_one();
             // Drop the dead peer's direct-path upgrade throttle entry,
             // in lockstep with the maps above (see the `upgrade_cache`
             // creation comment).
@@ -18600,7 +19184,7 @@ impl MeshNode {
                 return;
             }
             // On a task of its own: this callback must not wait for sockets.
-            tokio::spawn(run_route_withdrawal_flood(
+            short_tasks_failure.spawn(run_route_withdrawal_flood(
                 route_withdraw_seq_failure.clone(),
                 route_withdraw_damper_failure.clone(),
                 sink_withdraw.clone(),
@@ -18618,14 +19202,15 @@ impl MeshNode {
                 recovery_event.epoch,
                 recovery_event.verdict_seq,
             );
+            proximity_graph_recovery.direct_links().changed.notify_one();
             // RT-4: a healed partition is a topology change — tell
             // the mesh at flood speed instead of waiting for the
             // next heartbeat tick. The recovered peer's OWN
             // pingwaves resume on its heartbeats; this one refreshes
             // routes THROUGH us for third parties.
             spawn_event_pingwave(
+                &short_tasks_recovery,
                 &event_pingwave_gate_recovery,
-                event_pingwave_min_gap,
                 &proximity_graph_recovery,
                 &sink_recovery,
                 &peers_recovery,
@@ -18648,6 +19233,9 @@ impl MeshNode {
             ) {
                 runtime.spawn(async move {
                     node.push_after_recovery(node_id).await;
+                    // Either end's verdict dropped the other's attachment.
+                    node.tell_if_unattached(node_id).await;
+                    node.subnet_stay.ask_again(node_id);
                 });
             }
             // SI-6 review P1: a recovery edge is scheduler-relevant
@@ -18773,7 +19361,7 @@ impl MeshNode {
             .map_err(|e| AdapterError::Fatal(format!("invalid protected-call limits: {e}")))?,
             config,
             socket,
-            sink,
+            sink: sink.with_packer(packer),
             #[cfg(feature = "webrtc")]
             rtc_driver,
             #[cfg(feature = "webrtc")]
@@ -19044,6 +19632,8 @@ impl MeshNode {
                     admission_replay_config,
                 ),
             ),
+            #[cfg(feature = "cortex")]
+            verified_credentials: Default::default(),
             org_install: Arc::new(parking_lot::Mutex::new(())),
             org_install_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             owner_cert_emission_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -19120,6 +19710,7 @@ impl MeshNode {
             pending_identity_proofs: Arc::new(DashMap::new()),
             pending_subnet_admissions: Arc::new(DashMap::new()),
             subnet_admission_permits: Arc::new(tokio::sync::Semaphore::new(64)),
+            subnet_stay: Arc::default(),
             #[cfg(feature = "cortex")]
             rpc_not_found_permits: Arc::new(tokio::sync::Semaphore::new(64)),
             peer_identity_sessions,
@@ -19209,6 +19800,7 @@ impl MeshNode {
                 last_broadcast_exposure_generation: 0,
                 burst_tokens: 0.0,
                 burst_at: None,
+                deferral: None,
             })),
             local_emission: Arc::new(ArcSwapOption::empty()),
             user_caps: Arc::new(parking_lot::RwLock::new(None)),
@@ -19271,13 +19863,14 @@ impl MeshNode {
             auth_failures: Arc::new(DashMap::new()),
             tasks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             lifecycle_mu: parking_lot::Mutex::new(()),
+            short_tasks,
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
-            pending_stream_grants: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            pending_stream_grants: Arc::default(),
             pending_stream_grants_notify: Arc::new(Notify::new()),
             control_stats: Arc::new(ControlPlaneStats::default()),
             tx_progress: Arc::new(TxProgress::default()),
-            ack_ranges_peer_cache: Arc::new(DashMap::new()),
+            control_support_cache,
             started: AtomicBool::new(false),
             self_weak,
             accept_in_flight: std::sync::atomic::AtomicUsize::new(0),
@@ -27971,6 +28564,14 @@ impl MeshNode {
         self.rpc_admission_replay.clone()
     }
 
+    /// The org credentials whose signatures have verified on this node.
+    #[cfg(feature = "cortex")]
+    pub(crate) fn verified_credentials(
+        &self,
+    ) -> &super::behavior::org_verified::VerifiedCredentials {
+        &self.verified_credentials
+    }
+
     /// §6 — the per-peer failed-admission throttle.
     #[cfg(feature = "cortex")]
     pub(crate) fn admission_rate_limiter(
@@ -31108,7 +31709,7 @@ impl MeshNode {
             addr_to_node: Arc::clone(&self.addr_to_node),
             peer_addrs: Arc::clone(&self.peer_addrs),
             session_id_to_node: Arc::clone(&self.session_id_to_node),
-            ack_ranges_peer_cache: Arc::clone(&self.ack_ranges_peer_cache),
+            control_support_cache: Arc::clone(&self.control_support_cache),
             #[cfg(feature = "webrtc")]
             provisional_endpoints: Arc::clone(&self.provisional_endpoints),
             #[cfg(feature = "webrtc")]
@@ -31749,6 +32350,9 @@ impl MeshNode {
                 )
             });
             let published = outcome.owned;
+            if published {
+                self.proximity_graph.direct_links().changed.notify_one();
+            }
             (outcome, published)
         })
     }
@@ -32349,6 +32953,7 @@ impl MeshNode {
         // recorded in a peer store are dialed on the supervisor's first pass.
         if transition == StartTransition::Started {
             self.spawn_redial_supervisor();
+            self.spawn_subnet_stay_loop();
         }
         match transition {
             StartTransition::Started | StartTransition::AlreadyStarted => Ok(()),
@@ -32457,6 +33062,7 @@ impl MeshNode {
         let sensing_emitter_handle = self.spawn_sensing_emitter_loop();
         let token_sweep_handle = self.spawn_token_sweep_loop();
         let pingwave_forward_handle = self.spawn_pingwave_forward_loop();
+        let direct_links_handle = self.spawn_direct_links_loop();
         // Port-mapping task is opt-in — only spawned when the
         // operator set `try_port_mapping(true)`. Real client is
         // the `SequentialMapper` (NAT-PMP first, UPnP fallback
@@ -32568,6 +33174,7 @@ impl MeshNode {
             }
             tasks.push(token_sweep_handle);
             tasks.push(pingwave_forward_handle);
+            tasks.push(direct_links_handle);
             #[cfg(feature = "port-mapping")]
             if let Some(h) = port_mapping_handle {
                 tasks.push(h);
@@ -34140,6 +34747,7 @@ impl MeshNode {
     /// org sensing dispatch operations can obtain one from `&self`.
     fn dispatch_ctx(&self) -> DispatchCtx {
         DispatchCtx {
+            short_tasks: self.short_tasks.clone(),
             local_node_id: self.node_id,
             pingwave_forwards: self.pingwave_forwards.clone(),
             shutdown: self.shutdown.clone(),
@@ -34265,6 +34873,7 @@ impl MeshNode {
             sensing_capability_interests: self.sensing_capability_interests.clone(),
             sensing_observations: self.sensing_observations.clone(),
             sensing_local_projection_mu: self.sensing_local_projection_mu.clone(),
+            shared_datagrams: self.config.enable_shared_datagrams,
             pending_stream_grants: self.pending_stream_grants.clone(),
             pending_stream_grants_notify: self.pending_stream_grants_notify.clone(),
             control_stats: self.control_stats.clone(),
@@ -34284,6 +34893,7 @@ impl MeshNode {
             pending_identity_proofs: self.pending_identity_proofs.clone(),
             pending_subnet_admissions: self.pending_subnet_admissions.clone(),
             subnet_admission_permits: self.subnet_admission_permits.clone(),
+            subnet_stay: self.subnet_stay.clone(),
             #[cfg(feature = "cortex")]
             rpc_not_found_permits: self.rpc_not_found_permits.clone(),
             self_weak: self.self_weak.clone(),
@@ -34306,7 +34916,7 @@ impl MeshNode {
             unregistered_channels: self.config.unregistered_channels,
             unregistered_warned: self.unregistered_warned.clone(),
             capability_fold: self.capability_fold.clone(),
-            ack_ranges_peer_cache: self.ack_ranges_peer_cache.clone(),
+            control_support_cache: self.control_support_cache.clone(),
             #[cfg(feature = "dataforts")]
             capability_set_cache: self.capability_set_cache.clone(),
             seen_announcements: self.seen_announcements.clone(),
@@ -36058,11 +36668,15 @@ impl MeshNode {
     /// between the check and the record. Heartbeats are one frame per
     /// peer per heartbeat interval, so the fence stays off the data
     /// path.
+    ///
+    /// `bare`: it came without a routing header, so `source` is the peer's own
+    /// end of the link.
     fn publish_heartbeat_liveness(
         ctx: &DispatchCtx,
         peer_node_id: u64,
         source: PeerAddr,
         session: &Arc<NetSession>,
+        bare: bool,
     ) {
         let session_id = session.session_id();
         ctx.peer_transitions.with(peer_node_id, || {
@@ -36081,7 +36695,7 @@ impl MeshNode {
                 // Its route lives exactly as long as its liveness record:
                 // an idle neighbour sends nothing but heartbeats, and they
                 // are too few to need a rate limit.
-                if routed {
+                if routed && bare {
                     ctx.router.routing_table().refresh_ordinary_neighbour(
                         peer_node_id,
                         source,
@@ -36247,8 +36861,8 @@ impl MeshNode {
             .retain(|_, (_, read_at)| now.duration_since(*read_at) < PINGWAVE_BATCH_TAKES_TTL);
         let mut chosen: Vec<&[u8; EnhancedPingwave::SIZE]> = Vec::with_capacity(pending.len());
         let mut datagram = Vec::with_capacity(4 + PINGWAVE_BATCH_MAX * EnhancedPingwave::SIZE);
-        for peer in snapshot_peers(&ctx.peers, None, None) {
-            let addr = peer.addr;
+        for peer in snapshot_peers(&ctx.peers, None, None, ctx.local_node_id) {
+            let addr = peer.route.addr;
             chosen.clear();
             chosen.extend(
                 pending
@@ -36331,6 +36945,77 @@ impl MeshNode {
                 Self::flush_pingwave_forwards(&ctx, &mut takes_batches);
             }
         })
+    }
+
+    /// Tell this node's peers whom it has a direct link to, whenever that
+    /// changes ([`super::behavior::direct_links`]).
+    fn spawn_direct_links_loop(&self) -> JoinHandle<()> {
+        use super::behavior::direct_links::{Teller, GATHER, RESEND, SUBPROTOCOL_DIRECT_LINKS};
+        let ctx = self.dispatch_ctx();
+        let interval = self.config.heartbeat_interval;
+        let shutdown = self.shutdown.clone();
+        let shutdown_notify = self.shutdown_notify.clone();
+        tokio::spawn(async move {
+            // Registered before the flag is read, as in the pingwave forwarder.
+            let shutting_down = shutdown_notify.notified();
+            tokio::pin!(shutting_down);
+            shutting_down.as_mut().enable();
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let links = ctx.proximity_graph.direct_links();
+            let mut teller = Teller::default();
+            loop {
+                // A session that is installed, fails or recovers wakes it. The
+                // rest, such as a blocked address, is seen on the next heartbeat.
+                let pause = if teller.owes() { RESEND } else { interval };
+                tokio::select! {
+                    _ = links.changed.notified() => {}
+                    _ = tokio::time::sleep(pause) => {}
+                    _ = &mut shutting_down => return,
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(GATHER) => {}
+                    _ = &mut shutting_down => return,
+                }
+                links.retain(|peer| ctx.peers.contains_key(&peer));
+                let mut peers = Vec::new();
+                let mut recipients = HashMap::new();
+                for entry in ctx.peers.iter().filter(|p| Self::is_direct_link(p, &ctx)) {
+                    peers.push((entry.node_id, entry.session.session_id()));
+                    let recipient = PeerRecipient::of(&entry, ctx.local_node_id);
+                    recipients.insert(entry.node_id, recipient);
+                }
+                let (message, to) = teller.round(links, &peers, std::time::Instant::now());
+                let message = Bytes::from(message);
+                for peer in to.iter().filter_map(|peer| recipients.get(peer)) {
+                    let message = message.clone();
+                    send_subprotocol_event(&ctx.sink, peer, SUBPROTOCOL_DIRECT_LINKS, message)
+                        .await;
+                }
+            }
+        })
+    }
+
+    /// Whether this node and `peer` hear each other with no mesh node between
+    /// them: a native peer, on a session that is up and crosses no relay. One
+    /// opened with [`Self::connect_via`] at the peer's own address is such a
+    /// session too. That goes by an unauthenticated hop count, which is enough
+    /// here: whatever carries the session, its two ends send each other their
+    /// own announcements on it. A browser's session is not one. It may not be
+    /// told of others, nor others of it.
+    fn is_direct_link(peer: &PeerInfo, ctx: &DispatchCtx) -> bool {
+        peer.is_native()
+            && matches!(peer.addr(), PeerAddr::Udp(_))
+            && !peer.transport.needs_routing_header()
+            && !ctx.partition_filter.contains(&peer.addr())
+            && !has_failed(&ctx.failure_detector, peer.node_id)
+    }
+
+    /// Copies of announcements this node did not pass on, because the peer has a
+    /// direct link to their origin.
+    pub fn announcement_copies_spared(&self) -> u64 {
+        self.proximity_graph.direct_links().spared()
     }
 
     /// Accepted pingwaves not forwarded because the forwarder's queue was
@@ -36500,6 +37185,13 @@ impl MeshNode {
             return;
         }
 
+        // An acknowledgement in front of another packet.
+        if let Some((ack, rest)) = is_direct.then(|| split_shared_datagram(&data)).flatten() {
+            Self::dispatch_packet(ack, source, ctx);
+            Self::dispatch_packet(rest, source, ctx);
+            return;
+        }
+
         if is_routed {
             // Routed packet: parse routing header, decide forward or local
             if let Some(routing_header) = RoutingHeader::from_bytes(&data[..ROUTING_HEADER_SIZE]) {
@@ -36513,11 +37205,6 @@ impl MeshNode {
                         Some(p) => p,
                         None => return,
                     };
-                    // Heartbeats are link-local and don't make sense over
-                    // the routing layer — drop.
-                    if parsed.header.flags.is_heartbeat() {
-                        return;
-                    }
                     // Routed handshake arrival. Strip routing header and
                     // hand to the responder/msg2 dispatcher.
                     if parsed.header.flags.is_handshake() {
@@ -36561,6 +37248,22 @@ impl MeshNode {
                         })
                         .filter(|(_, session)| session.session_id() == session_id);
                     if let Some((peer_node_id, session)) = matched {
+                        // It vouches for the far end of the session, not for
+                        // the hop it came by.
+                        if parsed.header.flags.is_heartbeat() {
+                            if !session.is_receive_lifetime_retired()
+                                && session.verify_and_touch_heartbeat(&parsed)
+                            {
+                                Self::publish_heartbeat_liveness(
+                                    ctx,
+                                    peer_node_id,
+                                    source,
+                                    &session,
+                                    false,
+                                );
+                            }
+                            return;
+                        }
                         if Self::process_local_packet(parsed, peer_node_id, &session, ctx) {
                             Self::note_authenticated_liveness(peer_node_id, source, &session, ctx);
                         }
@@ -36699,7 +37402,7 @@ impl MeshNode {
                     // wrong response at the moment this node should be
                     // dropping. Verbatim `send_to` semantics are not
                     // lost — UDP was always allowed to drop this.
-                    if let Err(e) = ctx.sink.try_send(&forwarded, next_hop) {
+                    if let Err(e) = relay_onwards(&ctx.sink, &forwarded, next_hop) {
                         tracing::debug!(
                             dest = format!("{:#x}", routing_header.dest_id),
                             reason = %e,
@@ -36778,7 +37481,7 @@ impl MeshNode {
             if !session.verify_and_touch_heartbeat(&parsed) {
                 return;
             }
-            Self::publish_heartbeat_liveness(ctx, peer_node_id, source, &session);
+            Self::publish_heartbeat_liveness(ctx, peer_node_id, source, &session, true);
             if moved {
                 Self::note_peer_moved(peer_node_id, source, ctx);
             }
@@ -37892,6 +38595,7 @@ impl MeshNode {
             routing_registry: ctx.routing_registry.clone(),
             peer_entity_ids: ctx.peer_entity_ids.clone(),
         };
+        let me = ctx.local_node_id;
         let (relay, replay_parts, replay_peers, replay_sink) = (
             ctx.relay_announcements.clone(),
             ctx.capability_parts.clone(),
@@ -37905,30 +38609,25 @@ impl MeshNode {
         // that keeps the session non-quiescent, which the RTC install fence
         // then refuses for good (natsim `rtc_anchor_direct`, since S6).
         let replay = hop_count == 0;
-        // Only across a BLIND relay (not a mesh member, so nothing floods
-        // between the two ends); a mesh relay floods both announcements.
-        // And to a peer that attached to THIS node (`hop_count == 0`, the
-        // same peers that get the replay): no mesh hop sits between us to
-        // flood it, so without the push such a peer — a restarted node that
-        // redialed us — learned our capabilities only from our next
-        // keep-alive (RECONNECTION_LATENCY_PLAN slice 2). The push waits
-        // out the settle, as the replay does, because it could otherwise
-        // overtake the initiator's install of its end.
+        // This node's own announcement goes to every new peer. One behind a
+        // mesh relay has what is flooded from now on, and the relay's replay of
+        // the public parts, but no relay keeps a private announcement: without
+        // the push, a member that restarts there never learned of the private
+        // services that were announced before.
+        //
+        // Slice 4: the push is owed until the peer's first authenticated packet
+        // proves that its end is installed, because it could overtake that; the
+        // settle is only the fallback. Across a BLIND relay (not a mesh member)
+        // it always waits out the settle.
         let blind = matches!(source, PeerAddr::Relayed { .. });
-        // Slice 4: to a peer that attached to us, the push is owed until its
-        // first authenticated packet proves its end installed; the settle
-        // below is only the fallback.
-        let owed_push = hop_count == 0 && !blind;
+        let owed_push = !blind;
         if owed_push {
             ctx.first_inbound_push
                 .register(peer_node_id, registered_session_id);
         }
-        let this = if blind || owed_push {
-            ctx.self_weak.get().cloned()
-        } else {
-            None
-        };
-        tokio::spawn(async move {
+        let graph = ctx.proximity_graph.clone();
+        let this = ctx.self_weak.get().cloned();
+        ctx.short_tasks.spawn(async move {
             match sink.send(&payload, next_hop).await {
                 Ok(_) => {
                     // `commit` disarms the guard and drops it, so the
@@ -37936,6 +38635,7 @@ impl MeshNode {
                     // place, and the guard's own references are
                     // released.
                     guard.commit();
+                    graph.direct_links().changed.notify_one();
                     // This node's own announcement too, as `accept` pushes
                     // it on a direct session (R2 phase 5: a blind-relayed
                     // peer learns this node's direct hint without waiting
@@ -37959,6 +38659,7 @@ impl MeshNode {
                             replay_parts,
                             replay_peers,
                             replay_sink,
+                            me,
                         )
                         .await;
                     }
@@ -38071,8 +38772,9 @@ impl MeshNode {
                 slot.insert(fresh);
             }
         }
+        let tasks = ctx.short_tasks.clone();
         let ctx = ctx.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let window = ctx.probe_window;
             for _ in 0..PROBES_PER_ROUND {
                 Self::send_session_probe(
@@ -38143,47 +38845,25 @@ impl MeshNode {
         peers: &DashMap<u64, PeerInfo>,
         addr_to_node: &DashMap<PeerAddr, u64>,
         session: &NetSession,
-    ) -> Option<(PeerAddr, Arc<NetSession>)> {
-        session
-            .cached_node_id()
-            .and_then(|nid| {
-                peers.get(&nid).and_then(|p| {
-                    (p.value().session.session_id() == session.session_id())
-                        .then(|| (p.value().addr(), p.value().session.clone()))
-                })
+    ) -> Option<GrantPeer> {
+        let of_session = |peer: &PeerInfo| {
+            (peer.session.session_id() == session.session_id()).then(|| GrantPeer {
+                node_id: peer.node_id,
+                addr: peer.addr(),
+                routed: peer.transport.needs_routing_header(),
+                session: peer.session.clone(),
             })
-            .or_else(|| {
-                let peer_addr = session.peer_addr();
-                let resolved = addr_to_node
-                    .get(&peer_addr)
-                    .and_then(|node_id| {
-                        peers.get(&*node_id).and_then(|p| {
-                            (p.value().session.session_id() == session.session_id()).then(|| {
-                                (
-                                    p.value().node_id,
-                                    p.value().addr(),
-                                    p.value().session.clone(),
-                                )
-                            })
-                        })
-                    })
-                    .or_else(|| {
-                        peers
-                            .iter()
-                            .find(|e| e.value().session.session_id() == session.session_id())
-                            .map(|e| {
-                                (
-                                    e.value().node_id,
-                                    e.value().addr(),
-                                    e.value().session.clone(),
-                                )
-                            })
-                    });
-                resolved.map(|(nid, addr, sess)| {
-                    session.cache_node_id(nid);
-                    (addr, sess)
-                })
-            })
+        };
+        let of_node = |node_id: u64| peers.get(&node_id).and_then(|p| of_session(p.value()));
+        if let Some(peer) = session.cached_node_id().and_then(of_node) {
+            return Some(peer);
+        }
+        let node_id = addr_to_node.get(&session.peer_addr()).map(|id| *id);
+        let peer = node_id
+            .and_then(of_node)
+            .or_else(|| peers.iter().find_map(|e| of_session(e.value())))?;
+        session.cache_node_id(peer.node_id);
+        Some(peer)
     }
 
     /// Decrypt one packet addressed to this node, dispatch it, and
@@ -38409,6 +39089,18 @@ impl MeshNode {
             }
         }
 
+        // An event that was cut goes on once it is whole. The event plane's own
+        // are accounted further down, and put together there.
+        let mut parsed = parsed;
+        let decrypted = if parsed.header.subprotocol_id == 0 {
+            decrypted
+        } else {
+            match Self::take_piece(&mut parsed, decrypted, session) {
+                Some(whole) => whole,
+                None => return,
+            }
+        };
+
         // Check subprotocol — migration messages are sent as single event frames
         if parsed.header.subprotocol_id == SUBPROTOCOL_MIGRATION {
             // **R1-A: migration is a local effect too.** The
@@ -38450,30 +39142,13 @@ impl MeshNode {
                     let dest_session = ctx
                         .peers
                         .get(&from_node)
-                        .map(|e| (e.value().addr(), e.value().session.clone()));
-                    if let Some((dest_addr, dest_sess)) = dest_session {
-                        if !ctx.partition_filter.contains(&dest_addr) {
+                        .map(|e| PeerRecipient::of(e.value(), ctx.local_node_id));
+                    if let Some(dest) = dest_session {
+                        if !ctx.partition_filter.contains(&dest.route.addr) {
                             let sink = ctx.sink.clone();
                             tokio::spawn(async move {
-                                let pool = dest_sess.thread_local_pool();
-                                let mut builder = pool.get();
-                                let events = vec![reply];
-                                let debit = outbound_subprotocol_tx_seq(
-                                    &dest_sess,
-                                    SUBPROTOCOL_MIGRATION as u64,
-                                    SUBPROTOCOL_MIGRATION,
-                                    &events,
-                                );
-                                let packet = builder.build_subprotocol(
-                                    SUBPROTOCOL_MIGRATION as u64,
-                                    debit.seq(),
-                                    &events,
-                                    PacketFlags::NONE,
-                                    SUBPROTOCOL_MIGRATION,
-                                );
-                                if sink.send(&packet, dest_addr).await.is_ok() {
-                                    debit.commit();
-                                }
+                                send_subprotocol_event(&sink, &dest, SUBPROTOCOL_MIGRATION, reply)
+                                    .await;
                             });
                         }
                     }
@@ -38506,6 +39181,25 @@ impl MeshNode {
             for payload in events {
                 let decoded = decode_probe(&payload);
                 if let Some((ProbeKind::Ack, nonce)) = decoded {
+                    let search = session.path_size();
+                    let before = search.get();
+                    let next = search.answered(nonce, std::time::Instant::now());
+                    if search.get() != before {
+                        tracing::debug!(
+                            peer = format!("{from_node:#x}"),
+                            size = search.get(),
+                            "the path takes larger datagrams"
+                        );
+                    }
+                    let peer = (ctx.peers.get(&from_node))
+                        .filter(|p| p.session.session_id() == session.session_id())
+                        .map(|p| (p.wire_route(ctx.local_node_id), Arc::clone(&p.session)));
+                    if let (Some(ask), Some((route, session))) = (next, peer) {
+                        let sink = ctx.sink.clone();
+                        tokio::spawn(async move {
+                            ask_path_size(&sink, &route, &session, ask).await;
+                        });
+                    }
                     let moved = ctx.proximity_graph.direct_rtts.reply(
                         node_id_to_graph_id(from_node),
                         session.session_id(),
@@ -38523,8 +39217,23 @@ impl MeshNode {
                         peer = format!("{from_node:#x}"),
                         "the peer ended this session"
                     );
-                    ctx.membership_enforcer
-                        .drop_session(from_node, session.session_id());
+                    let session_id = session.session_id();
+                    // All that a peer found dead leaves behind: routes
+                    // through it, its sensing, and that others hear of it.
+                    let addr = ctx.peers.get(&from_node).map(|peer| peer.addr());
+                    if let Some(addr) = addr {
+                        ctx.failure_detector
+                            .fail_incarnation(from_node, addr, session_id);
+                    }
+                    ctx.membership_enforcer.drop_session(from_node, session_id);
+                    // The calls it will not answer.
+                    #[cfg(feature = "cortex")]
+                    {
+                        let is_live =
+                            |node, session| Self::holds_live_session(&ctx.peers, node, session);
+                        ctx.rpc_client_pending.retire_unary(is_live);
+                        ctx.rpc_client_pending.fail_lost_sessions(is_live);
+                    }
                     return;
                 }
                 if let Some((ProbeKind::Probe, nonce)) = decoded {
@@ -38935,6 +39644,9 @@ impl MeshNode {
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             let now_secs = super::behavior::org::current_timestamp();
             for payload in events {
+                if ctx.capability_parts.lost_on_the_link() {
+                    continue;
+                }
                 // Slice 11: a repair answer (frame version 2) carries one parts
                 // envelope unicast to this node in answer to its sealed `Want`:
                 // never forwarded, not deduplicated by the relay gate.
@@ -38958,7 +39670,8 @@ impl MeshNode {
                 // hop cap — an authority-less relay forwards even though it can
                 // never open or store the envelope.
                 if let Some(frame) = admit.forward {
-                    Self::forward_scoped_announcement(frame, from_node, ctx);
+                    let origin = admit.envelope.provider().node_id();
+                    Self::forward_scoped_announcement(frame, origin, from_node, ctx);
                 }
                 // Independently attempt the LOCAL audience open/store. A node with
                 // no matching audience (a pure relay, or a wrong-audience
@@ -39026,6 +39739,30 @@ impl MeshNode {
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             for payload in events {
                 Self::handle_route_withdrawal(&payload, from_node, ctx);
+            }
+            return;
+        }
+
+        // Whom the sender has a direct link to. It speaks for nobody else: the
+        // sender is the session peer, never a wire field.
+        if parsed.header.subprotocol_id == super::behavior::direct_links::SUBPROTOCOL_DIRECT_LINKS {
+            // On the session it is said on, and only while that is the peer's:
+            // the last word on an old one would outrank all on the new one.
+            let session = session.session_id();
+            let current = ctx.peers.get(&from_node).is_some_and(|peer| {
+                peer.session.session_id() == session && Self::is_direct_link(&peer, ctx)
+            });
+            if !current {
+                return;
+            }
+            for payload in EventFrame::read_events(decrypted, parsed.header.event_count) {
+                let links = ctx.proximity_graph.direct_links();
+                if !links.hear(from_node, session, &payload) {
+                    tracing::trace!(
+                        from_node = format!("{from_node:#x}"),
+                        "direct links: malformed"
+                    );
+                }
             }
             return;
         }
@@ -39699,6 +40436,9 @@ impl MeshNode {
         // Only reassembly (RTC) reads it.
         #[cfg(not(feature = "webrtc"))]
         let _ = accepted;
+        let Some(decrypted) = Self::take_piece(&mut parsed, decrypted, session) else {
+            return;
+        };
         let events = EventFrame::read_events(decrypted, parsed.header.event_count);
 
         let stream_id = parsed.header.stream_id;
@@ -40244,6 +40984,7 @@ impl MeshNode {
         // outright rather than reading this.
         let mut disposition;
         let ack_seq;
+        let accepted;
         let total_consumed = {
             // Make the receive-side stream reliable when the packet is
             // RELIABLE-flagged, so it tracks SACK and can NACK lost
@@ -40321,7 +41062,6 @@ impl MeshNode {
                 .filter(|next_expected| {
                     seq > *next_expected && !stream.has_reorder_room(payload_bytes as usize)
                 });
-            let accepted;
             (accepted, ack_seq) = match no_room_after {
                 Some(next_expected) => (false, next_expected),
                 None => stream.with_reliability(|r| (r.on_receive(seq), r.rx_grant_seq())),
@@ -40372,11 +41112,15 @@ impl MeshNode {
         // `addr_to_node` second tier, O(peers) scan last resort,
         // and the fallback publishes the cache so subsequent
         // packets take tier 1.
-        let Some((peer_addr, peer_session)) =
-            Self::resolve_grant_peer(&ctx.peers, &ctx.addr_to_node, session)
-        else {
+        let Some(peer) = Self::resolve_grant_peer(&ctx.peers, &ctx.addr_to_node, session) else {
             return disposition;
         };
+        let GrantPeer {
+            node_id: peer_node_id,
+            addr: peer_addr,
+            routed,
+            session: peer_session,
+        } = peer;
         if ctx.partition_filter.contains(&peer_addr) {
             return disposition;
         }
@@ -40395,29 +41139,39 @@ impl MeshNode {
         let total_consumed =
             ctx.inbound
                 .consumed_to_report(&peer_session, stream_id, total_consumed, ack_seq, fed);
-        // Enqueue for the per-mesh drainer
-        // (`spawn_stream_grant_drainer_loop`). Same-key
-        // overwrites — the latest `total_consumed` wins
-        // because grants are authoritative. Single
-        // `Notify::notify_one` after the insert wakes
-        // the drainer if it's currently sleeping;
-        // sticky-permit semantics make a wake during an
-        // in-flight drain safe (drainer will see the
-        // new entry on its next cycle).
-        {
-            let mut guard = ctx.pending_stream_grants.lock();
-            queue_stream_grant(
-                &mut guard,
-                stream_id,
-                PendingStreamGrant {
-                    session: peer_session,
-                    peer_addr,
-                    total_consumed,
-                    ack_seq,
-                },
-            );
+        // The acknowledgement of a small message that leaves no gap may wait
+        // for a packet that goes back to its sender.
+        let in_order = accepted && ack_seq.checked_sub(1) == Some(seq);
+        let wait = (ctx.shared_datagrams
+            && in_order
+            && parsed.header.subprotocol_id == 0
+            && parsed.header.flags.is_reliable()
+            && !routed
+            && matches!(peer_addr, PeerAddr::Udp(_)))
+        .then(|| AckWait::for_packet(Instant::now(), payload_bytes, window))
+        .flatten()
+        .filter(|_| {
+            control_support(
+                &ctx.control_support_cache,
+                &ctx.capability_fold,
+                peer_node_id,
+            )
+            .shared_datagrams
+        });
+        // Enqueue for the per-mesh drainer (`spawn_stream_grant_drainer_loop`).
+        // The latest `total_consumed` of a stream wins, because grants are
+        // authoritative. The permit of `notify_one` lasts, so a wake during
+        // a drain is safe: the drainer sees the new entry in its next cycle.
+        let grant = PendingStreamGrant {
+            session: peer_session,
+            peer_addr,
+            total_consumed,
+            ack_seq,
+            wait,
+        };
+        if ctx.pending_stream_grants.lock().queue(stream_id, grant) {
+            ctx.pending_stream_grants_notify.notify_one();
         }
-        ctx.pending_stream_grants_notify.notify_one();
         disposition
     }
 
@@ -40426,7 +41180,7 @@ impl MeshNode {
         inbound: &InboundQueue,
         peers: &DashMap<u64, PeerInfo>,
         addr_to_node: &DashMap<PeerAddr, u64>,
-        pending: &parking_lot::Mutex<HashMap<(u64, u64), PendingStreamGrant>>,
+        pending: &parking_lot::Mutex<PendingGrants>,
         notify: &Notify,
     ) {
         let due = inbound.credit_to_release(Instant::now());
@@ -40434,23 +41188,20 @@ impl MeshNode {
             return;
         }
         for (session, stream_id, total_consumed, ack_seq) in due {
-            let Some((peer_addr, session)) =
-                Self::resolve_grant_peer(peers, addr_to_node, &session)
-            else {
+            let Some(peer) = Self::resolve_grant_peer(peers, addr_to_node, &session) else {
                 continue;
             };
-            queue_stream_grant(
-                &mut pending.lock(),
-                stream_id,
-                PendingStreamGrant {
-                    session,
-                    peer_addr,
-                    total_consumed,
-                    ack_seq,
-                },
-            );
+            let grant = PendingStreamGrant {
+                session: peer.session,
+                peer_addr: peer.addr,
+                total_consumed,
+                ack_seq,
+                wait: None,
+            };
+            if pending.lock().queue(stream_id, grant) {
+                notify.notify_one();
+            }
         }
-        notify.notify_one();
     }
 
     /// Park one accounted-but-out-of-order arrival on its stream so
@@ -40487,6 +41238,41 @@ impl MeshNode {
                 epoch = lifetime.epoch,
                 "in-order hold not taken: the accepting stream lifetime is gone"
             );
+        }
+    }
+
+    /// The payload to go on with. That of a packet with one piece of a cut event is
+    /// the whole event once the others are there, and `None` before. Pieces from
+    /// a DataChannel are [`Self::reassemble_rtc_fragments`]'s.
+    ///
+    /// The packet has been accounted for: a piece crossed the wire, and its
+    /// sender's window comes back whatever becomes of the event.
+    #[inline]
+    fn take_piece(
+        parsed: &mut ParsedPacket,
+        payload: Bytes,
+        session: &NetSession,
+    ) -> Option<Bytes> {
+        use net_wire::pieces::Outcome;
+        if parsed.header.frag_flags & protocol::FRAG_FRAGMENTED == 0
+            || is_data_channel(&parsed.source)
+        {
+            return Some(payload);
+        }
+        match session.take_piece(&parsed.header, payload) {
+            Outcome::Whole(event) => {
+                parsed.header.frag_flags = 0;
+                Some(event)
+            }
+            Outcome::Waits => None,
+            Outcome::Dropped => {
+                tracing::debug!(
+                    stream_id = format!("{:#x}", parsed.header.stream_id),
+                    seq = parsed.header.sequence,
+                    "a piece of an event that cannot be completed"
+                );
+                None
+            }
         }
     }
 
@@ -40529,6 +41315,7 @@ impl MeshNode {
             super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_PART,
             super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_REPAIR,
             super::behavior::broadcast::SUBPROTOCOL_ROUTE_WITHDRAW,
+            super::behavior::direct_links::SUBPROTOCOL_DIRECT_LINKS,
             super::behavior::broadcast::SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
         ];
         ACCOUNTED.contains(&subprotocol_id)
@@ -40635,7 +41422,7 @@ impl MeshNode {
     /// Drain the per-mesh pending-grant queue and emit the drained
     /// grants **batched per session** (STREAM_ACK_BATCHING B-1/B-2):
     /// one `StreamWindow` packet per session per drain cycle carrying
-    /// up to [`GRANT_EVENTS_PER_PACKET`] grant events (plus payload-
+    /// up to [`grants_in`] grant events (plus payload-
     /// budget spill), and one `StreamNack` packet per session for any
     /// piggybacked NACKs. Replaces the post-T1.1 one-packet-per-
     /// stream shape — with S busy streams to a peer that was up to
@@ -40663,19 +41450,24 @@ impl MeshNode {
         // R-4/R-5 emission gate inputs: config kill-switch + the
         // per-peer capability cache and its resolution maps.
         let ack_ranges_enabled = self.config.enable_stream_ack_ranges;
-        let ack_cache = self.ack_ranges_peer_cache.clone();
+        let ack_cache = self.control_support_cache.clone();
         let session_id_to_node = self.session_id_to_node.clone();
         let capability_fold = self.capability_fold.clone();
 
         tokio::spawn(async move {
+            let mut next_due: Option<Instant> = None;
             while !shutdown.load(Ordering::Acquire) {
-                // Wait for a fresh enqueue. The receive path notifies
-                // after it inserts, so permits that collapse into one
-                // wake still find every entry in the map below. The
-                // interval is for shutdown (see the constant).
+                // Wait for a fresh enqueue, or for the end of the longest
+                // wait. The receive path notifies after it inserts, so
+                // permits that collapse into one wake still find every
+                // entry in the map below. The interval is for shutdown
+                // (see the constant).
+                let idle = next_due.map_or(STREAM_GRANT_DRAIN_INTERVAL, |due| {
+                    due.saturating_duration_since(Instant::now())
+                });
                 tokio::select! {
                     _ = notify.notified() => {}
-                    _ = tokio::time::sleep(STREAM_GRANT_DRAIN_INTERVAL) => {}
+                    _ = tokio::time::sleep(idle) => {}
                     _ = shutdown_notify.notified() => {
                         if shutdown.load(Ordering::Acquire) {
                             break;
@@ -40683,10 +41475,10 @@ impl MeshNode {
                     }
                 }
 
-                // Swap the pending map out under a brief lock. New
-                // enqueues after the swap go into a fresh empty
-                // map; the next drainer cycle picks them up.
-                let drained = std::mem::take(&mut *pending.lock());
+                // Take what is due under a brief lock. What is queued
+                // after that is for the next cycle.
+                let (drained, next) = pending.lock().take_due();
+                next_due = next;
                 if drained.is_empty() {
                     continue;
                 }
@@ -40729,7 +41521,8 @@ impl MeshNode {
                         build_session_control_events(&session, &grants, emit_ack_ranges);
                     let pool = session.thread_local_pool();
                     let mut builder = pool.get();
-                    for chunk in grant_entries.chunks(GRANT_EVENTS_PER_PACKET) {
+                    let most = grants_in(room_towards(&sink, &session, &route.addr));
+                    for chunk in grant_entries.chunks(most) {
                         // `Bytes` clone is a refcount bump — the chunk
                         // carries (stream_id, event) pairs so the
                         // post-send accounting below can find each
@@ -40923,35 +41716,60 @@ impl MeshNode {
         let rpc_client_pending = self.rpc_client_pending.clone();
         // R-4/R-5 proactive SACK-range emission gate inputs.
         let ack_ranges_enabled = self.config.enable_stream_ack_ranges;
-        let ack_cache = self.ack_ranges_peer_cache.clone();
+        let ack_cache = self.control_support_cache.clone();
         let session_id_to_node = self.session_id_to_node.clone();
         let capability_fold = self.capability_fold.clone();
         let inbound = self.inbound.clone();
         let addr_to_node = self.addr_to_node.clone();
         let grants = self.pending_stream_grants.clone();
         let grants_notify = self.pending_stream_grants_notify.clone();
+        let partition_filter = self.partition_filter.clone();
 
         tokio::spawn(async move {
+            let mut last_full = Instant::now();
+            let mut tick = RETRANSMIT_TICK;
+            let mut sends = 0;
             while !shutdown.load(Ordering::Acquire) {
                 tokio::select! {
-                    _ = tokio::time::sleep(RETRANSMIT_TICK) => {}
+                    _ = tokio::time::sleep(tick) => {}
                     _ = shutdown_notify.notified() => {
                         if shutdown.load(Ordering::Acquire) {
                             break;
                         }
                     }
                 }
+
+                let began = Instant::now();
+                let mut probes: Vec<DueResends> = Vec::new();
+                let mut sends_now = 0_u64;
+                for peer in peers.iter() {
+                    let session = &peer.value().session;
+                    sends_now = sends_now.wrapping_add(session.reliable_sends());
+                    let due = session.collect_tail_probes();
+                    if !due.is_empty() {
+                        probes.push((peer.value().wire_route(local_id), session.clone(), due));
+                    }
+                }
+                tick = if sends_now == sends {
+                    RETRANSMIT_TICK
+                } else {
+                    next_tail_probe_look(began.elapsed())
+                };
+                sends = sends_now;
+                resend(&sink, probes, &control_stats.tail_probe_packets_sent).await;
+                if last_full.elapsed() < RETRANSMIT_TICK {
+                    continue;
+                }
+                last_full = Instant::now();
+
                 Self::release_held_credit(&inbound, &peers, &addr_to_node, &grants, &grants_notify);
 
                 // Snapshot the due retransmits per peer WITHOUT holding
                 // the `peers` DashMap guard across the socket awaits
                 // below (that could deadlock against a concurrent peer
                 // insert/remove on the same shard).
-                let mut work: Vec<(
-                    WireRoute,
-                    Arc<NetSession>,
-                    Vec<Arc<super::RetransmitDescriptor>>,
-                )> = Vec::new();
+                let mut work: Vec<DueResends> = Vec::new();
+                let mut asks = Vec::new();
                 for peer in peers.iter() {
                     // Asked each time: the peer may have moved to another
                     // channel, or to a route through a relay.
@@ -40965,6 +41783,12 @@ impl MeshNode {
                         },
                     );
                     let due = peer.value().session.collect_timed_out_retransmits();
+                    if let Some(ask) = path_size_ask(&sink, peer.value(), !due.is_empty()) {
+                        let route = peer.value().wire_route(local_id);
+                        if !partition_filter.contains(&route.addr) {
+                            asks.push((route, peer.value().session.clone(), ask));
+                        }
+                    }
                     if !due.is_empty() {
                         peer.value().session.note_awaiting_answer();
                         work.push((
@@ -40974,21 +41798,9 @@ impl MeshNode {
                         ));
                     }
                 }
-                for (addr, session, due) in work {
-                    let pool = session.thread_local_pool();
-                    let mut builder = pool.get();
-                    for d in due {
-                        let packet = rebuild_packet(&mut builder, &d);
-                        if sink
-                            .send_owed(&addr.frame(&packet), addr.addr)
-                            .await
-                            .is_ok()
-                        {
-                            control_stats
-                                .retransmit_packets_sent
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+                resend(&sink, work, &control_stats.retransmit_packets_sent).await;
+                for (route, session, ask) in asks {
+                    ask_path_size(&sink, &route, &session, ask).await;
                 }
 
                 // H-3: any stream whose reliable layer gave up
@@ -41220,7 +42032,7 @@ impl MeshNode {
         let addr_to_node = self.addr_to_node.clone();
         let peer_addrs = self.peer_addrs.clone();
         let session_id_to_node = self.session_id_to_node.clone();
-        let ack_ranges_peer_cache = self.ack_ranges_peer_cache.clone();
+        let control_support_cache = self.control_support_cache.clone();
         let subnet_challenges_evict = self.subnet_challenges.clone();
         let subnet_contexts_evict = self.subnet_contexts.clone();
         // X10: the failure sweep ends a session's lifetime, so it
@@ -41358,44 +42170,35 @@ impl MeshNode {
                         // loop — which is exactly how they are
                         // emitted, and why a coarser check would
                         // have taken the heartbeat with it.
-                        #[cfg(feature = "webrtc")]
-                        let snapshot: Vec<(PeerAddr, Arc<NetSession>, bool)> = peers
+                        let snapshot: Vec<(WireRoute, Arc<NetSession>, bool)> = peers
                             .iter()
-                            .filter_map(|entry| {
-                                let peer_addr = entry.value().addr();
-                                if partition_filter.contains(&peer_addr) {
-                                    None
-                                } else {
-                                    Some((
-                                        peer_addr,
-                                        entry.value().session.clone(),
-                                        entry.value().admission.is_provisional(),
-                                    ))
-                                }
+                            .filter(|entry| !partition_filter.contains(&entry.value().addr()))
+                            .map(|entry| {
+                                let peer = entry.value();
+                                #[cfg(feature = "webrtc")]
+                                let provisional = peer.admission.is_provisional();
+                                #[cfg(not(feature = "webrtc"))]
+                                let provisional = false;
+                                let route = peer.wire_route(local_node_id);
+                                (route, peer.session.clone(), provisional)
                             })
                             .collect();
-                        #[cfg(not(feature = "webrtc"))]
-                        let snapshot: Vec<(PeerAddr, Arc<NetSession>, bool)> = peers
-                            .iter()
-                            .filter_map(|entry| {
-                                let peer_addr = entry.value().addr();
-                                if partition_filter.contains(&peer_addr) {
-                                    None
-                                } else {
-                                    Some((peer_addr, entry.value().session.clone(), false))
-                                }
-                            })
-                            .collect();
-                        for (peer_addr, session, provisional) in snapshot {
+                        // The address of a peer behind a relay is the relay's.
+                        let mut waved = std::collections::HashSet::with_capacity(snapshot.len());
+                        for (route, session, provisional) in snapshot {
                             let packet = session.build_heartbeat();
-                            let _ = sink.send_unless_stuck(&packet, peer_addr).await;
+                            let _ = sink
+                                .send_unless_stuck(&route.frame(&packet), route.addr)
+                                .await;
                             if provisional {
                                 // No pingwave to an unenrolled peer:
                                 // a topology beacon is participation.
                                 continue;
                             }
                             // Pingwave (raw UDP — not encrypted, topology is public)
-                            let _ = sink.send_unless_stuck(&pw_bytes, peer_addr).await;
+                            if waved.insert(route.addr) {
+                                let _ = sink.send_unless_stuck(&pw_bytes, route.addr).await;
+                            }
                         }
 
                         // Round trips are timed on their own task: a slow
@@ -41933,8 +42736,8 @@ impl MeshNode {
                         // refresh every ACK_RANGES_CAP_CACHE_TTL; a
                         // swept-but-live peer merely pays one fold
                         // lookup on its next gate check.
-                        sweep_ack_ranges_cache(
-                            &ack_ranges_peer_cache,
+                        sweep_control_support_cache(
+                            &control_support_cache,
                             ACK_RANGES_CAP_CACHE_MAX_AGE,
                         );
 
@@ -42111,7 +42914,7 @@ impl MeshNode {
                                 // maps. A reconnect under the same
                                 // node_id re-resolves through the fold
                                 // on its first gate check.
-                                ack_ranges_peer_cache.remove(&node_id);
+                                control_support_cache.remove(&node_id);
                                 // Admission state, same lockstep. The
                                 // context store already refuses to
                                 // serve a context whose session id no
@@ -42227,6 +43030,29 @@ impl MeshNode {
             .ok_or_else(|| AdapterError::Connection("unknown peer".into()))
     }
 
+    /// The largest event that shares no more than a packet of its own towards
+    /// `node_id`, for a sender that may cut its data where it likes.
+    pub(crate) fn event_that_fits(&self, node_id: u64) -> usize {
+        let room = self
+            .peers
+            .get(&node_id)
+            .map_or(protocol::MAX_PAYLOAD_SIZE, |peer| {
+                room_towards(&self.sink, &peer.session, &peer.addr())
+            });
+        room - EventFrame::LEN_SIZE
+    }
+
+    /// The largest UDP datagram that this node fills for `node_id` at present
+    /// ([`MeshNodeConfig::find_datagram_size`]). `None` if it has no session with
+    /// it, or one that does not go over UDP.
+    pub fn datagram_size_towards(&self, node_id: u64) -> Option<usize> {
+        let peer = self.peers.get(&node_id)?;
+        let addr = peer.addr();
+        let over_udp = matches!(addr, PeerAddr::Udp(_));
+        let packer = self.sink.packer().filter(|_| over_udp)?;
+        Some(packer.datagram_towards(&peer.session, &addr))
+    }
+
     /// Send a batch of events to a specific peer by address.
     ///
     /// Reaches DIRECT peers only: the address is resolved through the
@@ -42274,17 +43100,28 @@ impl MeshNode {
         // A peer behind a relay hop gets a routing header on every
         // packet: budget for it (RENV-01).
         let events = batch.events.iter().map(|e| e.raw.clone());
+        let largest = batch.events.iter().map(|e| e.raw.len()).max();
+        let packing = packing_towards(
+            &self.sink,
+            node_id,
+            session,
+            &peer_addr,
+            largest.unwrap_or(0),
+        );
         let packets = if route.header.is_some() {
-            routed_batch_packets(events)?
+            routed_batch_packets(events, packing)?
         } else {
-            batch_packets(events)
+            Packets::pack(events, packing)
         };
-        let mut ticket = admit_batch(session, stream_id, &packets)?;
+        let mut ticket = admit_batch(session, stream_id, &packets.packets)?;
+        let first_seq = ticket.first_seq();
 
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
-        for (events, bytes) in &packets {
+        for (index, (events, bytes)) in packets.packets.iter().enumerate() {
             let (seq, flags) = (ticket.seq(), ticket.flags());
+            let stamp = packets.stamp(index, first_seq);
+            set_stamp(&mut builder, stamp);
             let packet = builder.build(stream_id, seq, events, flags);
             #[cfg(any(test, feature = "fixtures"))]
             let lost_for_test = matches!(
@@ -42297,7 +43134,7 @@ impl MeshNode {
                 send_datagram(&self.sink, &route.frame(&packet), peer_addr).await?;
             }
             ticket.commit(*bytes, || {
-                retransmit_descriptor(stream_id, seq, events, flags, None, None)
+                retransmit_descriptor(stream_id, seq, events, flags, stamp, None)
             });
         }
 
@@ -42339,8 +43176,19 @@ impl MeshNode {
             return Ok(());
         }
         // Every packet here carries the routing header (RENV-01).
-        let packets = routed_batch_packets(batch.events.iter().map(|e| e.raw.clone()))?;
-        let mut ticket = admit_batch(&session, stream_id, &packets)?;
+        let largest = batch.events.iter().map(|e| e.raw.len()).max();
+        let packets = routed_batch_packets(
+            batch.events.iter().map(|e| e.raw.clone()),
+            packing_towards(
+                &self.sink,
+                dest_node_id,
+                &session,
+                &next_hop,
+                largest.unwrap_or(0),
+            ),
+        )?;
+        let mut ticket = admit_batch(&session, stream_id, &packets.packets)?;
+        let first_seq = ticket.first_seq();
 
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
@@ -42349,8 +43197,10 @@ impl MeshNode {
         let routing_header = RoutingHeader::new(dest_node_id, self.node_id as u32, 8);
         let routing_bytes = routing_header.to_bytes();
 
-        for (events, bytes) in &packets {
+        for (index, (events, bytes)) in packets.packets.iter().enumerate() {
             let (seq, flags) = (ticket.seq(), ticket.flags());
+            let stamp = packets.stamp(index, first_seq);
+            set_stamp(&mut builder, stamp);
             // Build encrypted packet, then prepend routing header
             let net_packet = builder.build(stream_id, seq, events, flags);
             let mut routed = bytes::BytesMut::with_capacity(ROUTING_HEADER_SIZE + net_packet.len());
@@ -42363,7 +43213,7 @@ impl MeshNode {
             // Retransmits are rebuilt for the session's own route, which
             // is how every registered packet to this peer is recovered.
             ticket.commit(*bytes, || {
-                retransmit_descriptor(stream_id, seq, events, flags, None, None)
+                retransmit_descriptor(stream_id, seq, events, flags, stamp, None)
             });
         }
 
@@ -43014,8 +43864,8 @@ impl MeshNode {
     /// duplicate mesh-wide flood.
     fn emit_event_pingwave(&self, resend: bool) {
         spawn_event_pingwave(
+            &self.short_tasks,
             &self.event_pingwave_gate,
-            self.config.event_pingwave_min_gap,
             &self.proximity_graph,
             &self.sink,
             &self.peers,
@@ -43960,10 +44810,10 @@ impl MeshNode {
         // that answer rather than a challenge timeout.
         live_session()?;
 
-        // Two exchanges at most, and the documented budget covers both:
-        // each exchange is two legs, so a leg gets a quarter of it.
+        // The documented budget covers every exchange. The first answer has
+        // half of it, so that a verifier that never answers costs no more.
         //
-        // The second exchange exists because the proof leg retransmits.
+        // Another exchange exists because the proof leg retransmits.
         // A challenge is consumed by the attempt that presents it, so if
         // the verifier admitted a proof and its `Verdict` was lost, the
         // retransmit lands on a spent nonce and comes back
@@ -43973,8 +44823,9 @@ impl MeshNode {
         // that was already sent), the prover simply starts a fresh
         // exchange: the re-proof takes the already-pinned-and-matching
         // path and is accepted.
-        const MAX_EXCHANGES: u32 = 2;
-        let per_leg = self.config.identity_proof_timeout / (2 * MAX_EXCHANGES);
+        const MAX_EXCHANGES: u32 = 4;
+        let until = Instant::now() + self.config.identity_proof_timeout;
+        let left = || until.saturating_duration_since(Instant::now());
         let attempts = self.config.identity_proof_max_attempts.max(1);
 
         let mut last_reject = None;
@@ -43983,7 +44834,7 @@ impl MeshNode {
             // memo below is keyed on.
             let session_id = live_session()?;
             let challenge_reply = self
-                .identity_proof_leg(verifier_node_id, per_leg, attempts, |nonce| {
+                .identity_proof_leg(verifier_node_id, left() / 2, attempts, |nonce| {
                     IdentityProofMsg::ChallengeRequest { nonce }
                 })
                 .await?;
@@ -44025,7 +44876,7 @@ impl MeshNode {
             let subject = self.entity_id().clone();
 
             let verdict = self
-                .identity_proof_leg(verifier_node_id, per_leg, attempts, move |nonce| {
+                .identity_proof_leg(verifier_node_id, left(), attempts, move |nonce| {
                     IdentityProofMsg::Proof {
                         nonce,
                         subject: subject.clone(),
@@ -44165,12 +45016,11 @@ impl MeshNode {
         self.pending_identity_proofs
             .insert(nonce, (verifier_node_id, tx));
 
-        let per_attempt = budget / attempts.max(1);
         let mut reply = None;
-        for _ in 0..attempts {
+        for wait in waits_for_answer(budget, attempts) {
             self.send_subprotocol_to_node(verifier_node_id, SUBPROTOCOL_IDENTITY_PROOF, &bytes)
                 .await?;
-            match tokio::time::timeout(per_attempt, &mut rx).await {
+            match tokio::time::timeout(wait, &mut rx).await {
                 Ok(Ok(r)) => {
                     reply = Some(r);
                     break;
@@ -44618,9 +45468,11 @@ impl MeshNode {
                     // rejected subscribe costs one slot of the budget
                     // no matter how many copies packet loss produces.
                     Self::record_membership_rejection(from_node, nonce, reason, ctx);
-                    if !matches!(
+                    if reason == Some(AckReason::UnknownChannel) {
+                        Self::record_absent_channel(from_node, ctx);
+                    } else if !matches!(
                         reason,
-                        Some(AckReason::TooManyChannels) | Some(AckReason::RateLimited)
+                        Some(AckReason::TooManyChannels | AckReason::RateLimited)
                     ) {
                         // Count auth-rule rejections toward the
                         // failure budget. Resource limits
@@ -44628,6 +45480,8 @@ impl MeshNode {
                         // circuits (RateLimited) don't — the former
                         // is orthogonal, the latter is the *result*
                         // of past failures and would double-count.
+                        // Nor does a channel that is not there
+                        // ([`ABSENT_PER_FAILURE`]).
                         Self::record_auth_failure(from_node, ctx);
                     }
                 }
@@ -44710,6 +45564,10 @@ impl MeshNode {
             return;
         };
         match msg {
+            SubnetAdmissionMsg::Verdict {
+                nonce: subnet_stay::UNASKED,
+                refusal: Some(_),
+            } => ctx.subnet_stay.ask_again(from_node),
             SubnetAdmissionMsg::Challenge { .. }
             | SubnetAdmissionMsg::Verdict { .. }
             | SubnetAdmissionMsg::Withdrawn { .. } => {
@@ -44876,25 +45734,27 @@ impl MeshNode {
         use super::subnet::admission_wire::{SubnetAdmissionMsg, SUBPROTOCOL_SUBNET_ADMISSION};
         let reply = match msg {
             SubnetAdmissionMsg::ChallengeRequest { nonce } => {
-                let issued = if self.subnet_authorities.is_empty() {
-                    None
+                if self.subnet_authorities.is_empty() {
+                    SubnetAdmissionMsg::Verdict {
+                        nonce,
+                        refusal: Some(SubnetAuthError::UnknownAuthority),
+                    }
                 } else {
-                    self.peer_session_id(from_node).and_then(|session_id| {
-                        self.issue_subnet_challenge(from_node)
-                            .map(|challenge| (session_id, challenge))
-                    })
-                };
-                match issued {
-                    Some((session_id, challenge)) => SubnetAdmissionMsg::Challenge {
+                    // Without room for another challenge there is no answer,
+                    // as without a permit for this leg: the peer asks again.
+                    // Told that the authority is unknown here, it would not.
+                    let issued = self
+                        .peer_session_id(from_node)
+                        .zip(self.issue_subnet_challenge(from_node));
+                    let Some((session_id, challenge)) = issued else {
+                        return;
+                    };
+                    SubnetAdmissionMsg::Challenge {
                         nonce,
                         verifier: self.entity_id().clone(),
                         session_id,
                         challenge,
-                    },
-                    None => SubnetAdmissionMsg::Verdict {
-                        nonce,
-                        refusal: Some(SubnetAuthError::UnknownAuthority),
-                    },
+                    }
                 }
             }
             SubnetAdmissionMsg::Present {
@@ -44913,14 +45773,19 @@ impl MeshNode {
                 nonce,
                 authority,
                 attachment,
-            } => SubnetAdmissionMsg::Withdrawn {
-                nonce,
-                dropped: self.subnet_contexts.forget_if_at(
-                    from_node,
-                    &authority,
-                    super::subnet::TopologySubnetId::from_raw(attachment),
-                ),
-            },
+            } => {
+                // A presentation that arrives after this was sent before it,
+                // and must not bring the peer back in.
+                self.subnet_challenges.forget_peer(from_node);
+                SubnetAdmissionMsg::Withdrawn {
+                    nonce,
+                    dropped: self.subnet_contexts.forget_if_at(
+                        from_node,
+                        &authority,
+                        super::subnet::TopologySubnetId::from_raw(attachment),
+                    ),
+                }
+            }
             // Prover legs never reach here.
             _ => return,
         };
@@ -44934,7 +45799,36 @@ impl MeshNode {
     /// session-, verifier- and challenge-bound presentation with this
     /// node's entity key, and return the verifier's verdict. The leaf's
     /// subject must be this node's entity.
+    ///
+    /// A challenge answers one presentation, and each message is repeated while
+    /// its answer is outstanding. If the first verdict is lost or overtaken, the
+    /// repeat is refused with `WrongChallenge`, although this node may have been
+    /// admitted. That says nothing about `set`, so the exchange starts over,
+    /// within `timeout`.
     pub async fn present_subnet_credentials(
+        &self,
+        verifier_node: u64,
+        set: &super::subnet::SubnetCredentialSet,
+        target: super::subnet::SubnetRef,
+        rights: super::subnet::SubnetRights,
+        timeout: Duration,
+    ) -> Result<(), super::subnet::admission_wire::SubnetAdmissionError> {
+        use super::subnet::admission_wire::SubnetAdmissionError::Refused;
+        let until = Instant::now() + timeout;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let answer = self
+                .present_subnet_credentials_once(verifier_node, set, target.clone(), rights, left)
+                .await;
+            let start_over = answer == Err(Refused(SubnetAuthError::WrongChallenge));
+            if !start_over || Instant::now() >= until {
+                return answer;
+            }
+        }
+    }
+
+    /// One exchange of [`Self::present_subnet_credentials`].
+    async fn present_subnet_credentials_once(
         &self,
         verifier_node: u64,
         set: &super::subnet::SubnetCredentialSet,
@@ -45062,13 +45956,14 @@ impl MeshNode {
         };
         self.pending_subnet_admissions
             .insert(nonce, (verifier_node, tx));
-        const ATTEMPTS: u32 = 3;
-        let per_attempt = budget / ATTEMPTS;
-        for _ in 0..ATTEMPTS {
+        // No more than the challenges a verifier keeps for one peer: each copy
+        // of a request for one makes it issue another.
+        const COPIES: u32 = super::subnet::admission::MAX_CHALLENGES_PER_PEER as u32;
+        for wait in waits_for_answer(budget, COPIES) {
             self.send_subprotocol_to_node(verifier_node, SUBPROTOCOL_SUBNET_ADMISSION, &bytes)
                 .await
                 .map_err(|e| SubnetAdmissionError::Local(e.to_string()))?;
-            match tokio::time::timeout(per_attempt, &mut rx).await {
+            match tokio::time::timeout(wait, &mut rx).await {
                 Ok(Ok(reply)) => return Ok(reply),
                 Ok(Err(_)) => {
                     return Err(SubnetAdmissionError::Local("reply channel closed".into()))
@@ -48012,8 +48907,9 @@ impl MeshNode {
                     moved |= Self::reconcile_sensing_leader_fold_one(ctx, &capability_id, now);
                 }
                 SensingFoldGateDecision::Defer { remaining, token } => {
+                    let tasks = ctx.short_tasks.clone();
                     let ctx = ctx.clone();
-                    tokio::spawn(async move {
+                    tasks.spawn(async move {
                         tokio::time::sleep(remaining).await;
                         // Exactly one boundary run per window: reclaim
                         // with the token THIS window minted, so a
@@ -51928,7 +52824,7 @@ impl MeshNode {
         // the peer just dropped (downgrade/re-handshake). Keyed on the
         // announcement origin — for a direct ann that is `from_node`,
         // for a forwarded one the origin whose caps we just folded.
-        ctx.ack_ranges_peer_cache.remove(&ann.node_id);
+        ctx.control_support_cache.remove(&ann.node_id);
     }
 
     /// Whether `caps` carries more than `MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE`
@@ -51989,8 +52885,9 @@ impl MeshNode {
     /// [`SUBPROTOCOL_SCOPED_CAPABILITY_ANN`] and with NO split-horizon: the
     /// bounded relay dedup gate (not route-based suppression) terminates loops,
     /// and a relay generally has no route to the provider anyway. The frame bytes
-    /// ship verbatim — a relay never opens, stores, or re-signs them.
-    fn forward_scoped_announcement(frame: Vec<u8>, from_node: u64, ctx: &DispatchCtx) {
+    /// ship verbatim — a relay never opens, stores, or re-signs them. Peers that
+    /// hear `origin` themselves are left out ([`super::behavior::direct_links`]).
+    fn forward_scoped_announcement(frame: Vec<u8>, origin: u64, from_node: u64, ctx: &DispatchCtx) {
         // §12 F5, scoped half. Same rule; `0x0C04` itself is out of
         // v1 browser scope, but the forwarding gate is not selective
         // about which announcement kind it refuses to carry.
@@ -52016,38 +52913,23 @@ impl MeshNode {
         let failure_detector = ctx.failure_detector.clone();
         let sink = ctx.sink.clone();
         let partition_filter = ctx.partition_filter.clone();
+        let (graph, me) = (ctx.proximity_graph.clone(), ctx.local_node_id);
 
+        let frame = Bytes::from(frame);
         tokio::spawn(async move {
             // Snapshot FIRST (HOLD-2 item 2): this path used the borrowed
             // session AFTER awaiting, so the shard stayed wedged for the whole
             // fan-out rather than for one send.
-            for peer in snapshot_peers(&peers, Some(from_node), Some(&failure_detector)) {
-                if partition_filter.contains(&peer.addr) {
+            let mut recipients =
+                snapshot_peers(&peers, Some(from_node), Some(&failure_detector), me);
+            spare_direct_links(&mut recipients, &graph, origin, me, &failure_detector);
+            for peer in recipients {
+                if partition_filter.contains(&peer.route.addr) {
                     continue;
                 }
-                let session = &peer.session;
-                let stream_id = SUBPROTOCOL_SCOPED_CAPABILITY_ANN as u64;
-                let pool = session.thread_local_pool();
-                let mut builder = pool.get();
-                let events = vec![Bytes::copy_from_slice(&frame)];
-                let debit = outbound_subprotocol_tx_seq(
-                    session,
-                    stream_id,
-                    SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
-                    &events,
-                );
-                let packet = builder.build_subprotocol(
-                    stream_id,
-                    debit.seq(),
-                    &events,
-                    PacketFlags::NONE,
-                    SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
-                );
-                if send_datagram(&sink, &packet, peer.addr).await.is_ok() {
-                    debit.commit();
-                }
-                drop(builder);
-                session.touch();
+                let frame = frame.clone();
+                send_subprotocol_event(&sink, &peer, SUBPROTOCOL_SCOPED_CAPABILITY_ANN, frame)
+                    .await;
             }
         });
     }
@@ -52106,6 +52988,7 @@ impl MeshNode {
         let sink = ctx.sink.clone();
         let partition_filter = ctx.partition_filter.clone();
         let router = ctx.router.clone();
+        let (graph, me) = (ctx.proximity_graph.clone(), ctx.local_node_id);
         // P0 slice 2: an announcement from a session enrolled for one
         // tenant (game) is not flooded to sessions enrolled for another —
         // discovery is how one game's players would otherwise find, and
@@ -52124,9 +53007,11 @@ impl MeshNode {
 
             // Snapshot FIRST (HOLD-2 item 2), same as the scoped path above.
             #[cfg(feature = "webrtc")]
-            let recipients: Vec<PeerRecipient> = peers
+            let mut recipients: Vec<PeerRecipient> = peers
                 .iter()
                 .filter(|entry| entry.value().node_id != sender_node_id)
+                // As in `snapshot_peers`.
+                .filter(|entry| !entry.value().transport.needs_routing_header())
                 .filter(|entry| !has_failed(&failure_detector, entry.value().node_id))
                 .filter(|entry| {
                     // Not to another tenant's session, and not to one
@@ -52142,18 +53027,23 @@ impl MeshNode {
                     }
                     meets
                 })
-                .map(|entry| PeerRecipient {
-                    addr: entry.value().addr(),
-                    session: entry.value().session.clone(),
-                })
+                .map(|entry| PeerRecipient::of(entry.value(), me))
                 .collect();
             #[cfg(not(feature = "webrtc"))]
-            let recipients = snapshot_peers(&peers, Some(sender_node_id), Some(&failure_detector));
+            let mut recipients =
+                snapshot_peers(&peers, Some(sender_node_id), Some(&failure_detector), me);
+            spare_direct_links(
+                &mut recipients,
+                &graph,
+                origin_node_id,
+                me,
+                &failure_detector,
+            );
             for peer in recipients {
-                if Some(peer.addr) == next_hop_addr {
+                if Some(peer.route.addr) == next_hop_addr {
                     continue; // split horizon: that's our path to the origin
                 }
-                if partition_filter.contains(&peer.addr) {
+                if partition_filter.contains(&peer.route.addr) {
                     continue;
                 }
 
@@ -52190,16 +53080,24 @@ impl MeshNode {
         parts: Arc<capability_parts::CapabilityParts>,
         peers: Arc<DashMap<u64, PeerInfo>>,
         sink: PeerSink,
+        me: u64,
     ) {
         // The peer installs the session only once it has processed the
         // handshake reply; frames that overtake that are dropped. Replay
         // after a short settle, and once more later — the receiver dedups
         // on (origin, version), so the second pass costs it nothing.
+        parts.owe_beacons(peer);
+        // A peer behind a relay has them from the relay, as in `snapshot_peers`.
+        let relayed = |p: &PeerInfo| p.transport.needs_routing_header();
+        if peers.get(&peer).is_none_or(|p| relayed(&p)) {
+            return;
+        }
         for (pass, settle) in REPLAY_SETTLE.into_iter().enumerate() {
             tokio::time::sleep(settle).await;
             let first = pass == 0;
-            Self::replay_relay_announcements_once(peer, &relay, &parts, &peers, &sink, first).await;
-            Self::replay_capability_parts(peer, &parts, &peers, &sink, first).await;
+            Self::replay_relay_announcements_once(peer, me, &relay, &parts, &peers, &sink, first)
+                .await;
+            Self::replay_capability_parts(peer, me, &parts, &peers, &sink, first).await;
         }
     }
 
@@ -52213,6 +53111,7 @@ impl MeshNode {
     /// whatever the first pass lost.
     async fn replay_relay_announcements_once(
         peer: u64,
+        me: u64,
         relay: &relay_announcements::RelayAnnouncements,
         parts: &capability_parts::CapabilityParts,
         peers: &DashMap<u64, PeerInfo>,
@@ -52250,43 +53149,18 @@ impl MeshNode {
         if held.is_empty() {
             return;
         }
-        let Some(recipient) = peers.get(&peer).map(|p| PeerRecipient {
-            addr: p.addr(),
-            session: p.session.clone(),
-        }) else {
+        let Some(to) = peers.get(&peer).map(|p| PeerRecipient::of(&p, me)) else {
             return;
         };
-        let session = &recipient.session;
-        let stream_id = SUBPROTOCOL_CAPABILITY_ANN as u64;
         let mut pacer = capability_parts::Pacer::new();
         for payload in held {
             pacer.before_send().await;
             // A paced run can outlive the session it was for; a new one
             // gets its own replay.
-            if peers.get(&peer).map(|p| p.session.session_id()) != Some(session.session_id()) {
+            if peers.get(&peer).map(|p| p.session.session_id()) != Some(to.session.session_id()) {
                 return;
             }
-            let pool = session.thread_local_pool();
-            let mut builder = pool.get();
-            let events = vec![payload];
-            let debit = outbound_subprotocol_tx_seq(
-                session,
-                stream_id,
-                SUBPROTOCOL_CAPABILITY_ANN,
-                &events,
-            );
-            let packet = builder.build_subprotocol(
-                stream_id,
-                debit.seq(),
-                &events,
-                PacketFlags::NONE,
-                SUBPROTOCOL_CAPABILITY_ANN,
-            );
-            if send_datagram(sink, &packet, recipient.addr).await.is_ok() {
-                debit.commit();
-            }
-            drop(builder);
-            session.touch();
+            send_subprotocol_event(sink, &to, SUBPROTOCOL_CAPABILITY_ANN, payload).await;
         }
     }
 
@@ -53113,7 +53987,7 @@ impl MeshNode {
         // failure counter increments only on actual auth-rule
         // rejections below (not on `TooManyChannels`, which is a
         // resource-limit failure, not an auth failure).
-        if Self::is_auth_throttled(from_node, ctx) {
+        if Self::is_auth_throttled(from_node, ctx) || Self::asks_too_much(from_node, ctx) {
             return (false, Some(AckReason::RateLimited));
         }
         // Idempotent re-subscribe handling. Pre-fix a peer sitting
@@ -53655,7 +54529,57 @@ impl MeshNode {
     /// subscribe so honest peers that occasionally fail (stale
     /// token, renewal race) don't accumulate toward the throttle.
     fn clear_auth_failures(from_node: u64, ctx: &DispatchCtx) {
-        ctx.auth_failures.remove(&from_node);
+        // A channel it may have is no licence to look for others.
+        if let Some(mut entry) = ctx.auth_failures.get_mut(&from_node) {
+            let absent = entry.absent;
+            *entry = AuthFailureState {
+                absent,
+                ..AuthFailureState::default()
+            };
+        }
+        (ctx.auth_failures).remove_if(&from_node, |_, entry| entry.absent.is_none());
+    }
+
+    /// Count an ask for a channel that is not there.
+    fn record_absent_channel(from_node: u64, ctx: &DispatchCtx) {
+        if ctx.max_auth_failures_per_window == u16::MAX {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut entry = ctx.auth_failures.entry(from_node).or_default();
+        let before = Self::absent_channels(&entry, now, ctx);
+        entry.absent = Some((before + 1.0, now));
+    }
+
+    /// Whether `from_node` has asked for so many channels that are not there
+    /// that it has to wait until some of it wore off.
+    fn asks_too_much(from_node: u64, ctx: &DispatchCtx) -> bool {
+        let entry = ctx.auth_failures.get(&from_node);
+        entry.is_some_and(|entry| {
+            let limit = f64::from(ctx.max_auth_failures_per_window) * ABSENT_PER_FAILURE;
+            Self::absent_channels(&entry, std::time::Instant::now(), ctx) > limit - 1.0
+        })
+    }
+
+    /// What is left at `now` of the asks for channels that are not there.
+    fn absent_channels(
+        entry: &AuthFailureState,
+        now: std::time::Instant,
+        ctx: &DispatchCtx,
+    ) -> f64 {
+        let Some((count, at)) = entry.absent else {
+            return 0.0;
+        };
+        let limit = f64::from(ctx.max_auth_failures_per_window) * ABSENT_PER_FAILURE;
+        let window = ctx.auth_failure_window.as_secs_f64();
+        let passed = now.saturating_duration_since(at).as_secs_f64();
+        // Without a window, everything has worn off (and not NaN).
+        let worn_off = if window > 0.0 {
+            limit * passed / window
+        } else {
+            count
+        };
+        (count - worn_off).max(0.0)
     }
 
     /// `true` if a packet with `visibility` originating in `source`
@@ -54957,6 +55881,39 @@ impl MeshNode {
         .await
     }
 
+    /// One packet with the grants that ride in front of the next one. If that
+    /// is lost they are lost with it, as a grant on its own can be: the peer
+    /// sends again what it did not hear of, and that is acknowledged again.
+    fn build_riding_grants(
+        &self,
+        session: &Arc<NetSession>,
+        builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
+        riding: GrantsByStream,
+    ) -> Option<Bytes> {
+        let (_, _, grants) = group_grants_by_session(riding).into_values().next()?;
+        // A gap since then has queued a grant of its own, with its NACK.
+        let (entries, _, _) = build_session_control_events(session, &grants, false);
+        let events: Vec<Bytes> = entries.iter().map(|(_, event)| event.clone()).collect();
+        let packet = builder.build_subprotocol(
+            CONTROL_STREAM_ID,
+            session.next_control_tx_seq(),
+            &events,
+            PacketFlags::NONE,
+            SUBPROTOCOL_STREAM_WINDOW,
+        );
+        for (stream_id, _) in &entries {
+            if let Some(state) = session.try_stream(*stream_id) {
+                state.note_grant_sent();
+            }
+        }
+        ControlPlaneStats::record_packet(
+            &self.control_stats.grant_packets_shared,
+            &self.control_stats.grant_events_sent,
+            events.len(),
+        );
+        Some(packet)
+    }
+
     /// Fragment sends may wait for credit, but must stay on the request's session.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn try_publish_to_peer_bound(
@@ -54977,8 +55934,8 @@ impl MeshNode {
             None => return PeerPublishOutcome::NoSession,
         };
 
-        // This path builds ONE packet, unlike the batching/fragmenting stream
-        // sender. Refuse before opening a stream or charging credit: otherwise
+        // This path takes no more than fits ONE packet of the full size, unlike the
+        // batching/fragmenting stream sender. Refuse before opening a stream or charging credit: otherwise
         // the socket can report success for a datagram the peer cannot receive.
         let payload_bytes: usize = events.iter().map(|e| EventFrame::LEN_SIZE + e.len()).sum();
         if payload_bytes > protocol::MAX_PAYLOAD_SIZE {
@@ -55016,7 +55973,15 @@ impl MeshNode {
         // an unacknowledged publish to make room (RPC-06): a full window
         // refuses as backpressure, and so does the session's congestion
         // window.
-        let needed = wire_bytes_for_payload(payload_bytes);
+        //
+        // What does not fit a packet of the size for this peer goes in several, of
+        // which the admission takes the sequences, the credit and the room in the
+        // congestion window together. So nothing is refused after the first packet,
+        // and none of them waits while the caller holds up other subscribers.
+        let largest = events.iter().map(Bytes::len).max().unwrap_or(0);
+        let packing = packing_towards(&self.sink, peer_node_id, &session, &dest_addr, largest);
+        let packets = Packets::pack(events.iter().cloned(), packing);
+        let needed = packets.bytes();
         let credit_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         // Bounded exponential backoff between credit attempts (review
         // finding 9): per fragment, a 1 ms fixed poll was up to 1 s of
@@ -55040,12 +56005,13 @@ impl MeshNode {
             match session.admit_tx(TxRequest {
                 stream_id,
                 lifetime: None,
-                positions: 1,
+                positions: packets.packets.len() as u32,
                 bytes: needed,
                 requested_reliable: reliable,
                 lossy: false,
                 credit: CreditMode::Windowed,
-                congestion: true,
+                // A caller that is told of backpressure sends all of it again.
+                congestion: Congestion::AllPackets,
                 reservation: None,
             }) {
                 TxAdmission::Admitted(ticket) => break ticket,
@@ -55095,95 +56061,110 @@ impl MeshNode {
                 }
             }
         };
-        let seq = ticket.seq();
+        let first_seq = ticket.first_seq();
 
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
-        // Stamp `channel_hash` on the outbound packet header so the
-        // receiver can route per-channel. The mesh's pub/sub
-        // historically routed entirely via the subscriber roster
-        // and the wire-level `channel_hash` rode at 0, so per-
-        // channel inbound dispatchers (e.g. nRPC's
-        // `register_rpc_inbound`) couldn't differentiate. Stamping
-        // it makes the wire carry the channel identity the receiver
-        // needs; the roster path is unaffected (the receiver's
-        // shard-inbound queue still gets the event when no per-
-        // channel dispatcher is registered).
-        //
-        // The wire `NetHeader::channel_hash` is a `u16` fast-path hint
-        // — narrow the canonical [`ChannelHash`] (u64) to 16 bits for
-        // the wire. Wire-side collisions are benign (the receiver
-        // disambiguates via `ChannelConfigRegistry::get_by_wire_hash`
-        // (Option, None on collision — collision-safe policy) /
-        // `ChannelRegistry::get_all_by_wire_hash` (Vec, full collision
-        // set — used by receive-side dispatch fan-out) and re-keys on
-        // the canonical 64-bit hash for ACL / storage decisions).
-        builder.set_channel_hash(channel_hash as u16);
-        // Stamp our identity's origin_hash so the receiver can
-        // route per-chain logic (greedy cache, gravity heat
-        // counters, RYW tokens) against a real chain identifier
-        // rather than the protocol-level default of zero. The
-        // packet header carries a `u32` view of the `u64` keypair
-        // origin_hash; routing-hash collisions in the lower 32
-        // bits are benign for the chain-routing use case (the
-        // receiver compares full hashes when it matters).
-        builder.set_origin_hash(self.identity.origin_hash());
-        // The ticket's flags: the stream's effective mode, and the boundary
-        // statement if this sequence holds it.
-        let flags = ticket.flags();
-        let packet = builder.build_subprotocol(
-            stream_id, seq, events, flags, 0, /* subprotocol_id 0 = event-plane */
-        );
+        let header = net_wire::reliability::HeaderStamp {
+            // Stamp `channel_hash` on the outbound packet header so the
+            // receiver can route per-channel. The mesh's pub/sub
+            // historically routed entirely via the subscriber roster
+            // and the wire-level `channel_hash` rode at 0, so per-
+            // channel inbound dispatchers (e.g. nRPC's
+            // `register_rpc_inbound`) couldn't differentiate. Stamping
+            // it makes the wire carry the channel identity the receiver
+            // needs; the roster path is unaffected (the receiver's
+            // shard-inbound queue still gets the event when no per-
+            // channel dispatcher is registered).
+            //
+            // The wire `NetHeader::channel_hash` is a `u16` fast-path hint
+            // — narrow the canonical [`ChannelHash`] (u64) to 16 bits for
+            // the wire. Wire-side collisions are benign (the receiver
+            // disambiguates via `ChannelConfigRegistry::get_by_wire_hash`
+            // (Option, None on collision — collision-safe policy) /
+            // `ChannelRegistry::get_all_by_wire_hash` (Vec, full collision
+            // set — used by receive-side dispatch fan-out) and re-keys on
+            // the canonical 64-bit hash for ACL / storage decisions).
+            channel_hash: channel_hash as u16,
+            // Stamp our identity's origin_hash so the receiver can
+            // route per-chain logic (greedy cache, gravity heat
+            // counters, RYW tokens) against a real chain identifier
+            // rather than the protocol-level default of zero. The
+            // packet header carries a `u32` view of the `u64` keypair
+            // origin_hash; routing-hash collisions in the lower 32
+            // bits are benign for the chain-routing use case (the
+            // receiver compares full hashes when it matters).
+            origin_hash: self.identity.origin_hash(),
+            subprotocol_id: 0,
+        };
+        let mut dropped_for_test = false;
+        for (index, (events, wire_bytes)) in packets.packets.iter().enumerate() {
+            // Acknowledgements that waited for a packet to this peer go in front.
+            let shares =
+                index == 0 && route.header.is_none() && matches!(dest_addr, PeerAddr::Udp(_));
+            let ack = shares.then(|| {
+                let riding = (self.pending_stream_grants.lock())
+                    .take_for_a_ride(session.session_id(), *wire_bytes as usize);
+                self.build_riding_grants(&session, &mut builder, riding)
+            });
+            // The ticket's flags: the stream's effective mode, and the boundary
+            // statement if this sequence holds it.
+            let (seq, flags) = (ticket.seq(), ticket.flags());
+            let stamp = packets.stamp(index, first_seq);
+            builder.set_channel_hash(header.channel_hash);
+            builder.set_origin_hash(header.origin_hash);
+            set_stamp(&mut builder, stamp);
+            // Subprotocol 0 is the event plane.
+            let packet = builder.build_subprotocol(stream_id, seq, events, flags, 0);
 
-        // Where every per-peer sender sends: the session's own wire route
-        // (a routing header to its relay when it crosses one). The RTO and
-        // NACK paths resend registered packets to that same route, so the
-        // first copy must go there too. This used to fall back to the
-        // routing table's next hop when there was no header: a stale or
-        // different entry there sent the first copy one way and its
-        // retransmits another (CODE_REVIEW_2026_10_28 AIB-4).
-        let (wire, next_hop) = (route.frame(&packet), route.addr);
+            // Where every per-peer sender sends: the session's own wire route
+            // (a routing header to its relay when it crosses one). The RTO and
+            // NACK paths resend registered packets to that same route, so the
+            // first copy must go there too. This used to fall back to the
+            // routing table's next hop when there was no header: a stale or
+            // different entry there sent the first copy one way and its
+            // retransmits another (CODE_REVIEW_2026_10_28 AIB-4).
+            let wire = match ack.flatten() {
+                Some(ack) => [&ack[..], &packet[..]].concat().into(),
+                None => route.frame(&packet),
+            };
 
-        #[cfg(any(test, feature = "fixtures"))]
-        let dropped_for_test = (reliable && self.publish_test_should_drop())
-            || match self.stream_deliver_test_verdict(&packet).await {
-                StreamDeliverVerdict::Deliver => false,
-                StreamDeliverVerdict::Lose => true,
-                StreamDeliverVerdict::Refuse => {
+            #[cfg(any(test, feature = "fixtures"))]
+            let lost = (reliable && self.publish_test_should_drop())
+                || match self.stream_deliver_test_verdict(&packet).await {
+                    StreamDeliverVerdict::Deliver => false,
+                    StreamDeliverVerdict::Lose => true,
+                    StreamDeliverVerdict::Refuse => {
+                        // Only what was refused whole may be sent again.
+                        let how = if index == 0 {
+                            PUBLISH_BACKPRESSURED
+                        } else {
+                            "refused after its first packet"
+                        };
+                        return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
+                            "publish: stream {stream_id:#x} {how}"
+                        )));
+                    }
+                };
+            #[cfg(not(any(test, feature = "fixtures")))]
+            let lost = false;
+            dropped_for_test |= lost;
+            if !lost {
+                if let Err(e) = self.sink.send(&wire, route.addr).await {
                     return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
-                        "publish: stream {:#x} {PUBLISH_BACKPRESSURED}",
-                        stream_id
+                        "publish send failed: {}",
+                        e
                     )));
                 }
-            };
-        #[cfg(not(any(test, feature = "fixtures")))]
-        let dropped_for_test = false;
-        if !dropped_for_test {
-            if let Err(e) = self.sink.send(&wire, next_hop).await {
-                return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
-                    "publish send failed: {}",
-                    e
-                )));
             }
+            // Wire-accepted: the bytes belong to the receiver, and a RELIABLE
+            // packet is kept so the peer's NACK (or the RTO) can rebuild it —
+            // with the header stamps this path sets, or the rebuild lands on
+            // the wrong channel and chain (APP_INTEGRATION_BLOCKERS_PLAN 3c).
+            ticket.commit(*wire_bytes, || {
+                retransmit_descriptor(stream_id, seq, events, flags, stamp, Some(header))
+            });
         }
-        // Wire-accepted: the bytes belong to the receiver, and a RELIABLE
-        // packet is kept so the peer's NACK (or the RTO) can rebuild it —
-        // with the header stamps this path sets, or the rebuild lands on
-        // the wrong channel and chain (APP_INTEGRATION_BLOCKERS_PLAN 3c).
-        ticket.commit(needed, || {
-            Arc::new(super::RetransmitDescriptor {
-                seq,
-                stream_id,
-                events: events.to_vec(),
-                flags,
-                fragment: None,
-                header: Some(net_wire::reliability::HeaderStamp {
-                    channel_hash: channel_hash as u16,
-                    origin_hash: self.identity.origin_hash(),
-                    subprotocol_id: 0,
-                }),
-            })
-        });
 
         drop(builder);
         // The packets this stream is still waiting out a timeout backoff
@@ -55562,15 +56543,11 @@ impl MeshNode {
         // and on the FFI announce path (`net_mesh_announce_capabilities`,
         // which `block_on`s this fan-out) it wedges the calling C / cgo
         // thread with it.
-        let (route, session) = {
-            let peer = self
-                .peers
-                .get(&node_id)
-                .ok_or_else(|| AdapterError::Connection("unknown peer".into()))?;
-            (peer.wire_route(self.node_id), Arc::clone(&peer.session))
-        };
-        let peer_addr = route.addr;
-        if self.partition_filter.contains(&peer_addr) {
+        let peer = (self.peers)
+            .get(&node_id)
+            .map(|peer| PeerRecipient::of(&peer, self.node_id))
+            .ok_or_else(|| AdapterError::Connection("unknown peer".into()))?;
+        if self.partition_filter.contains(&peer.route.addr) {
             return Ok(());
         }
 
@@ -55583,42 +56560,7 @@ impl MeshNode {
                 hook();
             }
         }
-        let stream_id = subprotocol_id as u64;
-
-        let pool = session.thread_local_pool();
-        let mut builder = pool.get();
-
-        // N1: the receiver charges this frame's wire bytes to the
-        // stream's credit ledger when it accounts the subprotocol, so
-        // this producer debits them. Pre-fix a control frame sharing
-        // an application stream's id moved the receiver's cumulative
-        // total without moving the sender's watermark, and the next
-        // grant refunded window for application bytes the receiver
-        // had never seen.
-        //
-        // The debit is scoped to THIS send. `send_datagram` below is
-        // bounded transport admission: it refuses, it can exceed its
-        // deadline, and this whole future can be cancelled while
-        // suspended on it. Every one of those leaves the packet
-        // un-admitted, and the `?` / the cancellation drops `debit`,
-        // which returns the bytes and reclaims the sequence. Only an
-        // accepted datagram reaches `commit`.
-        let debit = outbound_subprotocol_tx_seq(&session, stream_id, subprotocol_id, &events);
-
-        let packet = builder.build_subprotocol(
-            stream_id,
-            debit.seq(),
-            &events,
-            PacketFlags::NONE,
-            subprotocol_id,
-        );
-
-        send_datagram(&self.sink, &route.frame(&packet), peer_addr).await?;
-        debit.commit();
-
-        drop(builder);
-        session.touch();
-        Ok(())
+        send_control(&self.sink, &peer, subprotocol_id, events).await
     }
 
     // ── Capability announcements ──────────────────────────────────────
@@ -56072,10 +57014,16 @@ impl MeshNode {
         } else {
             caps
         };
+        let caps = if self.config.enable_shared_datagrams {
+            caps.add_tag(SHARED_DATAGRAM_CAPABILITY_TAG.to_string())
+        } else {
+            caps
+        };
         let caps = caps
             .add_tag(migration::MIGRATION_STREAM_TAG.to_string())
             .add_tag(crate::adapter::net::compute::large_moves::SNAPSHOT_REF_TAG.to_string())
             .add_tag(REORDER_POOL_CAPABILITY_TAG.to_string())
+            .add_tag(EVENT_PIECES_CAPABILITY_TAG.to_string())
             .add_tag(PINGWAVE_BATCH_CAPABILITY_TAG.to_string());
         let limits = self.migration_limit_tags();
         let caps = limits.into_iter().fold(caps, |caps, tag| caps.add_tag(tag));
@@ -56782,7 +57730,10 @@ impl MeshNode {
                         // a task orphaned by a rate-limit-floor reset
                         // can't fire against this claim (Finding 12).
                         gate.deferral_generation = gate.deferral_generation.wrapping_add(1);
-                        let (delay, generation) = (min_interval - e, gate.deferral_generation);
+                        let generation = gate.deferral_generation;
+                        let burst = self.config.announce_burst;
+                        let left = min_interval - e;
+                        let delay = gate.next_deferral(now, min_interval, left, burst);
                         // Never spawn under the gate lock (unchanged ordering).
                         drop(gate);
                         self.spawn_deferred_announce(delay, generation);
@@ -60139,12 +61090,13 @@ impl MeshNode {
             self.peers.clone(),
             self.sink.clone(),
         );
-        tokio::spawn(Self::replay_relay_announcements(
+        (self.short_tasks).spawn(Self::replay_relay_announcements(
             peer_node_id,
             relay,
             parts,
             peers,
             sink,
+            self.node_id,
         ));
     }
 
@@ -60165,6 +61117,7 @@ impl MeshNode {
             tokio::time::sleep(REPLAY_SETTLE[0]).await;
             if let Some(node) = weak.upgrade() {
                 if node.first_inbound_push.take(peer_node_id, session_id) {
+                    node.subnet_stay.peer_is_ready();
                     node.push_local_announcement(peer_node_id).await;
                 }
             }
@@ -60189,6 +61142,7 @@ impl MeshNode {
         if !ctx.first_inbound_push.take(peer, session_id) {
             return;
         }
+        ctx.subnet_stay.peer_is_ready();
         if let Some(node) = ctx.self_weak.get().and_then(std::sync::Weak::upgrade) {
             tokio::spawn(async move {
                 node.push_local_announcement(peer).await;
@@ -60229,7 +61183,7 @@ impl MeshNode {
             return;
         };
         // Capability parts (slice 5): a new session gets this node's whole
-        // current era (the replay passes follow with a beacon of it), and is
+        // current era (a beacon of it follows, `OwedBeacons`), and is
         // marked as having it, so the next broadcast sends only what changes.
         let session = self
             .peers
@@ -60672,7 +61626,7 @@ impl MeshNode {
             .peers
             .get(&stream.peer_node_id())
             .ok_or(StreamError::NotConnected)?;
-        let peer_addr = peer.addr();
+        let route = peer.wire_route(self.node_id);
         // R12: the incarnation check and the `Arc` clone happen under
         // the same `peers` lookup. Everything after this point — the
         // epoch check, the credit admission, every flush — runs
@@ -60686,7 +61640,7 @@ impl MeshNode {
         let session = peer.session.clone();
         drop(peer);
 
-        if self.partition_filter.contains(&peer_addr) {
+        if self.partition_filter.contains(&route.addr) {
             return Ok(()); // matches send_to_peer's silent drop
         }
 
@@ -60719,7 +61673,47 @@ impl MeshNode {
         // message, or it is refused typed with nothing on the wire.
         // Reserved, not checked: two concurrent calls each saw the same
         // free slots (RPC-06).
-        let packets = Self::stream_call_packets(events, fragmenting);
+        let mut packing = if fragmenting {
+            Packing {
+                room: protocol::MAX_PAYLOAD_SIZE,
+                piece: Some(protocol::MAX_EVENT_SIZE),
+            }
+        } else {
+            let largest = events.iter().map(Bytes::len).max().unwrap_or(0);
+            packing_towards(
+                &self.sink,
+                stream.peer_node_id(),
+                &session,
+                &route.addr,
+                largest,
+            )
+        };
+        // The receiver of a blob orders its events by the sequences of their packets,
+        // and waits for those that hold only a part of one.
+        #[cfg(feature = "dataforts")]
+        if !fragmenting && super::dataforts::blob::is_transfer_stream_id(stream_id) {
+            packing.piece = None;
+        }
+        // Cut, an event takes a little more credit than one full packet, and a
+        // window without room for that would never let it go. Whoever opened the
+        // stream first has set that, and it need not be this handle.
+        if !fragmenting && packing.piece.is_some() {
+            let window = session.try_stream(stream_id).map_or(0, |s| s.tx_window()) as usize;
+            if window != 0 && window < net_wire::pieces::MOST_EVENT_WIRE_BYTES {
+                packing.piece = None;
+            }
+        }
+        let packets = Self::stream_call_packets(events, packing);
+        if requested_reliable
+            && packets > net_wire::reliability::ReliableStream::DEFAULT_MAX_PENDING
+        {
+            // It could wait for so many free slots for good.
+            let window = session.try_stream(stream_id).map_or(0, |s| s.tx_window());
+            let slots = net_wire::reliability::ReliableStream::max_pending_for_window(window);
+            if packets > slots {
+                return self.send_in_parts(stream, events, packing, slots / 2).await;
+            }
+        }
 
         // Refuses a stream that isn't open, or whose live state is a
         // different lifetime than the handle's (a close + reopen under the
@@ -60786,18 +61780,18 @@ impl MeshNode {
         let mut emitted = 0usize;
 
         for event in events {
-            // An over-cap event is its own message and its own
+            // An event that is cut is its own message and its own
             // group: it never shares a packet with a neighbour, so
             // whatever is pending flushes first and ordering within
             // the call is preserved.
-            if fragmenting && event.len() > protocol::MAX_EVENT_SIZE {
+            if let Some(piece) = packing.piece.filter(|piece| event.len() > *piece) {
                 if !current_batch.is_empty() {
                     self.flush_stream_batch(
                         &session,
                         &mut builder,
                         stream,
                         stream_id,
-                        peer_addr,
+                        route,
                         scheduled,
                         &current_batch,
                         current_size,
@@ -60814,24 +61808,25 @@ impl MeshNode {
                     &mut builder,
                     stream,
                     stream_id,
-                    peer_addr,
+                    route,
                     scheduled,
                     event,
+                    piece,
                     &mut reservation,
                     &mut committed_any,
                 )
                 .await?;
-                emitted += event.len().div_ceil(protocol::MAX_EVENT_SIZE);
+                emitted += event.len().div_ceil(piece);
                 continue;
             }
             let frame_size = EventFrame::LEN_SIZE + event.len();
-            if current_size + frame_size > protocol::MAX_PAYLOAD_SIZE && !current_batch.is_empty() {
+            if current_size + frame_size > packing.room && !current_batch.is_empty() {
                 self.flush_stream_batch(
                     &session,
                     &mut builder,
                     stream,
                     stream_id,
-                    peer_addr,
+                    route,
                     scheduled,
                     &current_batch,
                     current_size,
@@ -60853,7 +61848,7 @@ impl MeshNode {
                 &mut builder,
                 stream,
                 stream_id,
-                peer_addr,
+                route,
                 scheduled,
                 &current_batch,
                 current_size,
@@ -60879,36 +61874,75 @@ impl MeshNode {
     /// for `events` (**R5-N2**).
     ///
     /// The batching rule of the flush loop, as arithmetic: an event
-    /// past the single-packet cap is its own group of
-    /// `ceil(len / MAX_EVENT_SIZE)` pieces and flushes whatever was
+    /// that is cut is its own group of
+    /// `ceil(len / piece)` pieces and flushes whatever was
     /// pending first, and everything else accumulates until the next
-    /// event would overflow `MAX_PAYLOAD_SIZE`. It exists so the
+    /// event would overflow the packet. It exists so the
     /// descriptor window can be asked to own the WHOLE call before
     /// any piece of it commits; the loop counts what it emits and
     /// debug-asserts the two agree.
-    fn stream_call_packets(events: &[Bytes], fragmenting: bool) -> usize {
+    fn stream_call_packets(events: &[Bytes], packing: Packing) -> usize {
+        Self::packets_up_to(events, packing, usize::MAX).0
+    }
+
+    /// How many of `events` go in up to `most` packets, but at least one, and the
+    /// number of those packets, which comes first.
+    fn packets_up_to(events: &[Bytes], packing: Packing, most: usize) -> (usize, usize) {
         let mut packets = 0usize;
+        // What the events in the last packet take, if it has room for more.
         let mut pending = 0usize;
-        for event in events {
-            if fragmenting && event.len() > protocol::MAX_EVENT_SIZE {
-                if pending > 0 {
-                    packets += 1;
-                    pending = 0;
-                }
-                packets += event.len().div_ceil(protocol::MAX_EVENT_SIZE);
-                continue;
-            }
+        for (index, event) in events.iter().enumerate() {
             let frame_size = EventFrame::LEN_SIZE + event.len();
-            if pending + frame_size > protocol::MAX_PAYLOAD_SIZE && pending > 0 {
-                packets += 1;
-                pending = 0;
+            let (more, left) = match packing.piece.filter(|piece| event.len() > *piece) {
+                Some(piece) => (event.len().div_ceil(piece), 0),
+                None if pending > 0 && pending + frame_size <= packing.room => {
+                    (0, pending + frame_size)
+                }
+                None => (1, frame_size),
+            };
+            if index > 0 && packets + more > most {
+                return (packets, index);
             }
-            pending += frame_size;
+            packets += more;
+            pending = left;
         }
-        if pending > 0 {
-            packets += 1;
-        }
-        packets
+        (packets, events.len())
+    }
+
+    /// [`Self::send_on_stream`] for more packets than the stream's retransmit
+    /// window holds: `events` in parts of up to `most` packets, one after the
+    /// other. Only the first can be refused for backpressure, as nothing has been
+    /// sent by then; the others wait, as long as any flush after the first
+    /// ([`COMMITTED_FLUSH_STALL_BUDGET`]). A concurrent send can come between two
+    /// parts, as it can between two events.
+    fn send_in_parts<'a>(
+        &'a self,
+        stream: &'a Stream,
+        mut events: &'a [Bytes],
+        packing: Packing,
+        most: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StreamError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let mut first = true;
+            while !events.is_empty() {
+                let (_, end) = Self::packets_up_to(events, packing, most);
+                let (part, rest) = events.split_at(end);
+                let mut pacer = RetryPacer::new(STREAM_RETRY_BACKOFF, STREAM_RETRY_BACKOFF_CAP);
+                let stall_deadline = tokio::time::Instant::now() + COMMITTED_FLUSH_STALL_BUDGET;
+                loop {
+                    match self.send_on_stream(stream, part).await {
+                        Err(StreamError::Backpressure) if !first => {}
+                        sent => break sent?,
+                    }
+                    let watch = || self.watch_stream(stream);
+                    await_credit_or_stall(&mut pacer, watch, stall_deadline).await?;
+                }
+                first = false;
+                events = rest;
+            }
+            Ok(())
+        })
     }
 
     /// Flush one built batch of a [`Self::send_on_stream`] call: acquire
@@ -60946,7 +61980,7 @@ impl MeshNode {
         builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
         stream: &Stream,
         stream_id: u64,
-        peer_addr: PeerAddr,
+        route: WireRoute,
         scheduled: bool,
         batch: &[Bytes],
         batch_size: usize,
@@ -60983,7 +62017,7 @@ impl MeshNode {
                 requested_reliable: stream.config().reliability.is_reliable(),
                 lossy: stream.config().lossy,
                 credit: CreditMode::Windowed,
-                congestion: true,
+                congestion: Congestion::EachPacket,
                 reservation: reservation.as_mut(),
             }) {
                 TxAdmission::Admitted(ticket) => ticket,
@@ -61017,7 +62051,7 @@ impl MeshNode {
             });
             let packet = builder.build_subprotocol(stream_id, seq, batch, flags, subprotocol_id);
             match self
-                .deliver_stream_packet(scheduled, &packet, peer_addr, stream_id)
+                .deliver_stream_packet(scheduled, &packet, route, stream_id)
                 .await
             {
                 Ok(()) => {
@@ -61050,8 +62084,9 @@ impl MeshNode {
         }
     }
 
-    /// Emit one over-cap stream event as a fragment group
-    /// (`S5_R5_BRIEF.md` §4). **The new seam this round adds.**
+    /// Emit one stream event as a fragment group of pieces of `piece_size`:
+    /// [`protocol::MAX_EVENT_SIZE`] over a DataChannel (`S5_R5_BRIEF.md` §4), and what
+    /// fits the path over UDP, where [`net_wire::pieces`] puts it together.
     ///
     /// It is a new function rather than a call into
     /// `rtc/fragment.rs` because that module is the RECEIVER: it
@@ -61103,25 +62138,28 @@ impl MeshNode {
         builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
         stream: &Stream,
         stream_id: u64,
-        peer_addr: PeerAddr,
+        route: WireRoute,
         scheduled: bool,
         event: &Bytes,
+        piece_size: usize,
         reservation: &mut Option<TxCallReservation>,
         committed_any: &mut bool,
     ) -> Result<(), StreamError> {
         debug_assert!(
-            event.len() > protocol::MAX_EVENT_SIZE
-                && event.len() <= protocol::MAX_FRAGMENTED_EVENT_SIZE,
+            event.len() > piece_size && event.len() <= protocol::MAX_FRAGMENTED_EVENT_SIZE,
             "send_on_stream decided the size disposition before any piece \
              existed; reaching here outside the fragmentable band means that \
              decision was bypassed"
         );
-        let fragment_id = self.next_fragment_id();
-        let pieces = event.len().div_ceil(protocol::MAX_EVENT_SIZE);
+        let pieces = event.len().div_ceil(piece_size);
         // The group's wire bytes, charged once: the same per-packet
         // overhead each piece would have been charged separately.
         let group_bytes = (0..pieces)
-            .map(|index| net_wire::session::fragment_piece(event, 0, index).0.len())
+            .map(|index| {
+                net_wire::session::fragment_piece(event, piece_size, 0, index)
+                    .0
+                    .len()
+            })
             .fold(0u32, |sum, len| {
                 sum.saturating_add(wire_bytes_for_payload(EventFrame::LEN_SIZE + len))
             });
@@ -61140,7 +62178,7 @@ impl MeshNode {
                 requested_reliable: stream.config().reliability.is_reliable(),
                 lossy: stream.config().lossy,
                 credit: CreditMode::Windowed,
-                congestion: true,
+                congestion: Congestion::EachPacket,
                 reservation: reservation.as_mut(),
             }) {
                 TxAdmission::Admitted(ticket) => break ticket,
@@ -61164,11 +62202,30 @@ impl MeshNode {
             }
         };
 
-        ticket.set_fragment_group(event.clone(), fragment_id);
+        // A browser's half knows only the event plane, and tells events apart by a
+        // number that is new for each.
+        let over_rtc = is_data_channel(&route.addr);
+        let subprotocol_id = if over_rtc {
+            0
+        } else {
+            stream.config().subprotocol_id
+        };
+        let fragment_id = if over_rtc {
+            self.next_fragment_id()
+        } else {
+            net_wire::pieces::fragment_id_of(ticket.first_seq())
+        };
+        let header = (subprotocol_id != 0).then(|| net_wire::reliability::HeaderStamp {
+            channel_hash: 0,
+            origin_hash: self.identity.origin_hash(),
+            subprotocol_id,
+        });
+        ticket.set_fragment_group(event.clone(), piece_size, fragment_id, header);
         for index in 0..pieces {
             let seq = ticket.seq();
             let flags = ticket.flags();
-            let (piece, stamp) = net_wire::session::fragment_piece(event, fragment_id, index);
+            let (piece, stamp) =
+                net_wire::session::fragment_piece(event, piece_size, fragment_id, index);
             let batch = std::slice::from_ref(&piece);
             let piece_bytes = wire_bytes_for_payload(EventFrame::LEN_SIZE + piece.len());
             loop {
@@ -61183,14 +62240,15 @@ impl MeshNode {
                 // The stamp is one-shot: `build` consumes it, so it
                 // is set on every attempt.
                 builder.set_fragment(stamp.fragment_id, stamp.fragment_offset, stamp.frag_flags);
-                let packet = builder.build(stream_id, seq, batch, flags);
+                let packet =
+                    builder.build_subprotocol(stream_id, seq, batch, flags, subprotocol_id);
                 match self
-                    .deliver_stream_packet(scheduled, &packet, peer_addr, stream_id)
+                    .deliver_stream_packet(scheduled, &packet, route, stream_id)
                     .await
                 {
                     Ok(()) => {
                         ticket.commit(piece_bytes, || {
-                            retransmit_descriptor(stream_id, seq, batch, flags, Some(stamp), None)
+                            retransmit_descriptor(stream_id, seq, batch, flags, Some(stamp), header)
                         });
                         *committed_any = true;
                         break;
@@ -61253,7 +62311,7 @@ impl MeshNode {
         &self,
         scheduled: bool,
         packet: &[u8],
-        peer_addr: PeerAddr,
+        route: WireRoute,
         stream_id: u64,
     ) -> Result<(), StreamError> {
         #[cfg(any(test, feature = "fixtures"))]
@@ -61264,10 +62322,11 @@ impl MeshNode {
             StreamDeliverVerdict::Refuse => return Err(StreamError::Backpressure),
         }
         let _ = stream_id;
+        let framed = route.frame(packet);
         if scheduled {
             let queued = super::router::QueuedPacket {
-                data: Bytes::copy_from_slice(packet),
-                dest: peer_addr,
+                data: framed.into_owned().into(),
+                dest: route.addr,
                 stream_id,
                 // Bulk data rides non-priority; the scheduler's
                 // priority lane is reserved for control/interactive.
@@ -61281,10 +62340,10 @@ impl MeshNode {
             }
         } else {
             self.sink
-                .send(packet, peer_addr)
+                .send(&framed, route.addr)
                 .await
                 .map(|_| ())
-                .map_err(|e| Self::stream_send_error(peer_addr, e))
+                .map_err(|e| Self::stream_send_error(route.addr, e))
         }
     }
 
@@ -61729,23 +62788,17 @@ impl MeshNode {
                 },
             );
         }
-        // A peer behind a BLIND relay learns this node's own announcement
-        // (its direct hint included) now rather than at the next
-        // re-announce: the relay is not a mesh member, so nothing floods
-        // between the two ends. A mesh relay floods it already, and pushing
-        // there too was found to stall the RTC upgrade dialog
-        // (`rtc_classifier::an_ice_pair_schedules_the_upgrade_attempt`).
+        // The far end gets this node's own announcement now, not at the next
+        // re-announce, as `connect` sends it. Behind a mesh relay too: nobody
+        // keeps the private part of it for the far end, and gives it what was
+        // announced before this session.
+        //
+        // No settle is needed on this side: the responder installed its end
+        // before it sent the msg2 we just read. Across a BLIND relay the push
+        // still waits one out.
         if matches!(via, PeerAddr::Relayed { .. }) {
             self.spawn_routed_announcement_push(dest_node_id);
-        } else if hops == 0 {
-            // A single-hop routed handshake (the relay IS the destination:
-            // a remote attach, or a restarted node redialing its
-            // neighbour) is an adjacency, and no mesh hop floods our
-            // announcement to the far end: push it, as `connect` does.
-            // No settle is needed on this side: the responder installed
-            // its end before it sent the msg2 we just read. Without this
-            // the far end learned a restarted node's capabilities only
-            // from its next keep-alive (RECONNECTION_LATENCY_PLAN slice 2).
+        } else {
             self.push_local_announcement(dest_node_id).await;
         }
 
@@ -62761,7 +63814,7 @@ impl MeshNode {
             let outcome = tokio::time::timeout(timeout, async {
                 // One buffer for the whole wait — see the matching
                 // note in `try_handshake_responder`.
-                let mut recv_buf = vec![0u8; protocol::MAX_PACKET_SIZE];
+                let mut recv_buf = vec![0u8; protocol::MAX_DATAGRAM_SIZE];
                 loop {
                     // Both arms are cancel-safe, so losing the race
                     // costs nothing.
@@ -63003,7 +64056,7 @@ impl MeshNode {
         // happens before the pacer and so is not bounded by it. Copy
         // out only the `n` bytes that actually arrived instead; a
         // `msg1` is ~64 of them.
-        let mut recv_buf = vec![0u8; protocol::MAX_PACKET_SIZE];
+        let mut recv_buf = vec![0u8; protocol::MAX_DATAGRAM_SIZE];
 
         // Wait for the initiator's handshake. `read_message` runs
         // INSIDE the wait (see the doc above): a datagram that isn't
@@ -64015,6 +65068,19 @@ impl Adapter for MeshNode {
             egress.close_and_join().await;
         }
 
+        // Tell the peers, while the sessions still seal: a call to a node that
+        // left on purpose fails at once, and does not wait for its deadline.
+        // Once, and best effort: whoever misses it finds out as from a crash.
+        let route = |peer: &PeerInfo| (peer.wire_route(self.node_id), peer.session.clone());
+        let peers: Vec<_> = (self.peers.iter())
+            .filter(|peer| !self.partition_filter.contains(&peer.addr()))
+            .map(|peer| route(peer.value()))
+            .collect();
+        let ended = super::handshake_payload::ProbeKind::Ended;
+        let told = (peers.iter())
+            .map(|(route, session)| send_probe_on(&self.sink, route, session, ended, 0));
+        let _ = tokio::time::timeout(TELL_PEERS_WITHIN, futures::future::join_all(told)).await;
+
         // Retire every session's receive lifetime, and mark it not
         // live. NR3: the retirement is also what refuses every frame
         // still in flight past its session lookup — a frame captured
@@ -64072,6 +65138,13 @@ impl Adapter for MeshNode {
         // tidy-up detail — it holds whatever it was holding while the
         // node it belongs to is being torn down — so it is named at
         // `warn`, not swallowed.
+        let short = tokio::time::timeout(SHUTDOWN_TASK_JOIN, self.short_tasks.end());
+        if short.await.is_err() {
+            tracing::warn!(
+                node = format!("{:#x}", self.node_id()),
+                "shutdown: a short task could not be cancelled; proceeding without it"
+            );
+        }
         let tasks = { std::mem::take(&mut *self.tasks.lock()) };
         for mut handle in tasks {
             if tokio::time::timeout(SHUTDOWN_TASK_JOIN, &mut handle)
@@ -67731,8 +68804,8 @@ mod heartbeat_aead_tests {
         let e2 = node.peers.get(&peer_id).unwrap().session.clone();
 
         let ctx = node.dispatch_ctx();
-        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e2);
-        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e1);
+        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e2, true);
+        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e1, true);
 
         // The detector still names E2: an incarnation-exact removal for
         // E2 finds its record.
@@ -68239,11 +69312,11 @@ mod heartbeat_aead_tests {
 
         // First resolution: tier 1 misses, the fallback resolves via
         // addr_to_node AND publishes the node id.
-        let (resolved_addr, resolved_session) =
-            MeshNode::resolve_grant_peer(&node.peers, &node.addr_to_node, &session)
-                .expect("fallback chain resolves the installed peer");
-        assert_eq!(resolved_addr, peer_addr);
-        assert_eq!(resolved_session.session_id(), session.session_id());
+        let peer = MeshNode::resolve_grant_peer(&node.peers, &node.addr_to_node, &session)
+            .expect("fallback chain resolves the installed peer");
+        assert_eq!((peer.node_id, peer.addr), (peer_id, peer_addr));
+        assert!(!peer.routed);
+        assert_eq!(peer.session.session_id(), session.session_id());
         assert_eq!(
             session.cached_node_id(),
             Some(peer_id),
@@ -68254,9 +69327,9 @@ mod heartbeat_aead_tests {
         // addr_to_node entry to prove the fallback chain is no
         // longer needed for this session.
         node.addr_to_node.remove(&peer_addr);
-        let (addr2, _) = MeshNode::resolve_grant_peer(&node.peers, &node.addr_to_node, &session)
+        let peer = MeshNode::resolve_grant_peer(&node.peers, &node.addr_to_node, &session)
             .expect("tier-1 cached resolution");
-        assert_eq!(addr2, peer_addr);
+        assert_eq!(peer.addr, peer_addr);
 
         // Stale-cache safety: a re-handshake replaces the session
         // under the same node id. The OLD session's cached id now
@@ -68958,6 +70031,13 @@ mod heartbeat_aead_tests {
             crate::adapter::net::subprotocol::SUBPROTOCOL_NEGOTIATION,
             super::super::handshake_payload::SUBPROTOCOL_SESSION_PROBE,
         ] {
+            assert!(is_control_stream_id(u64::from(id)), "{id:#06x} missing");
+        }
+        // And every other one this node handles. Those that carry a stream's own
+        // credit and acknowledgements have no stream of their own.
+        for id in (0..=u16::MAX).filter(|id| {
+            MeshNode::accounts_inbound_subprotocol(*id) && MeshNode::charges_inbound_bytes(*id)
+        }) {
             assert!(is_control_stream_id(u64::from(id)), "{id:#06x} missing");
         }
         assert!(!is_control_stream_id(0xABCD));
@@ -71374,6 +72454,7 @@ mod stream_ack_batching_tests {
             peer_addr: PeerAddr::Udp(addr.parse().unwrap()),
             total_consumed: consumed,
             ack_seq: 0,
+            wait: None,
         }
     }
 
@@ -71413,6 +72494,33 @@ mod stream_ack_batching_tests {
         }
     }
 
+    /// Two packets in a datagram come apart where the first one ends, and only
+    /// a `StreamWindow` may have another behind it: anything else with bytes
+    /// after it stays the malformed packet it was, and so do three in one.
+    #[test]
+    fn only_an_acknowledgement_shares_a_datagram() {
+        let s = session_at("127.0.0.1:7011");
+        let pool = s.thread_local_pool();
+        let packet = |subprotocol: u16, len: usize| {
+            let events = [Bytes::from(vec![7u8; len])];
+            (pool.get()).build_subprotocol(1, 0, &events, PacketFlags::NONE, subprotocol)
+        };
+        let (ack, data) = (packet(SUBPROTOCOL_STREAM_WINDOW, 24), packet(0, 300));
+        let split = |parts: &[&Bytes]| {
+            let whole: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+            split_shared_datagram(&Bytes::from(whole))
+        };
+        assert_eq!(split(&[&ack, &data]), Some((ack.clone(), data.clone())));
+        for alone in [&[&ack][..], &[&data], &[&data, &ack], &[&data, &data]] {
+            assert_eq!(split(alone), None);
+        }
+        assert_eq!(split(&[&ack, &ack, &data]), None);
+        let junk = Bytes::from(vec![0u8; 200]);
+        assert_eq!(split(&[&ack, &junk]), None);
+        let cut = data.slice(..HEADER_SIZE / 2);
+        assert_eq!(split(&[&ack, &cut]), None);
+    }
+
     /// B-1 grouping-key contract: two DIFFERENT sessions behind the
     /// SAME peer address (e.g. a rotation mid-drain) must not share a
     /// batch — each owns its own AEAD cipher + control-seq counter.
@@ -71421,7 +72529,7 @@ mod stream_ack_batching_tests {
         let addr = "127.0.0.1:7001";
         let s1 = session_at(addr);
         let s2 = session_at(addr);
-        let mut drained = HashMap::new();
+        let mut drained = GrantsByStream::new();
         drained.insert((s1.session_id(), 10u64), pending(&s1, addr, 100));
         drained.insert((s2.session_id(), 10u64), pending(&s2, addr, 200));
         let grouped = group_grants_by_session(drained);
@@ -71434,7 +72542,7 @@ mod stream_ack_batching_tests {
     fn grouping_collects_all_streams_of_one_session() {
         let addr = "127.0.0.1:7002";
         let s = session_at(addr);
-        let mut drained = HashMap::new();
+        let mut drained = GrantsByStream::new();
         for stream_id in 0..100u64 {
             drained.insert(
                 (s.session_id(), stream_id),
@@ -71562,13 +72670,13 @@ mod stream_ack_batching_tests {
     fn a_late_duplicate_does_not_take_back_an_ack() {
         let addr = "127.0.0.1:7009";
         let s = session_at(addr);
-        let mut queue = HashMap::new();
+        let mut queue = GrantsByStream::new();
         for (consumed, ack_seq) in [(500, 5), (100, 0)] {
             let grant = PendingStreamGrant {
                 ack_seq,
                 ..pending(&s, addr, consumed)
             };
-            queue_stream_grant(&mut queue, 1, grant);
+            super::super::stream_grants::queue_stream_grant(&mut queue, 1, grant);
         }
         s.get_or_create_stream_for_packet(1, true, None)
             .with_reliability(|r| r.on_receive(4));
@@ -71588,13 +72696,13 @@ mod stream_ack_batching_tests {
         let addr = "127.0.0.1:7010";
         let s = session_at(addr);
         let sent = |queued: &[u64]| {
-            let mut queue = HashMap::new();
+            let mut queue = GrantsByStream::new();
             for &ack_seq in queued {
                 let grant = PendingStreamGrant {
                     ack_seq,
                     ..pending(&s, addr, 100)
                 };
-                queue_stream_grant(&mut queue, 1, grant);
+                super::super::stream_grants::queue_stream_grant(&mut queue, 1, grant);
             }
             let (_, _, grants) = &group_grants_by_session(queue)[&s.session_id()];
             let (entries, ..) = build_session_control_events(&s, grants, true);
@@ -71665,13 +72773,18 @@ mod stream_ack_batching_tests {
     /// insert-on-lookup cache bounded under peer churn (review P2).
     #[test]
     fn ack_ranges_cache_sweep_drops_only_stale_entries() {
-        let cache: DashMap<u64, (bool, Instant)> = DashMap::new();
+        let cache: DashMap<u64, (ControlSupport, Instant)> = DashMap::new();
         let stale_at = Instant::now() - ACK_RANGES_CAP_CACHE_MAX_AGE - Duration::from_secs(1);
-        cache.insert(1, (true, stale_at));
-        cache.insert(2, (false, stale_at));
-        cache.insert(3, (true, Instant::now()));
+        let all = ControlSupport {
+            ack_ranges: true,
+            shared_datagrams: true,
+            event_pieces: true,
+        };
+        cache.insert(1, (all, stale_at));
+        cache.insert(2, (ControlSupport::default(), stale_at));
+        cache.insert(3, (all, Instant::now()));
 
-        sweep_ack_ranges_cache(&cache, ACK_RANGES_CAP_CACHE_MAX_AGE);
+        sweep_control_support_cache(&cache, ACK_RANGES_CAP_CACHE_MAX_AGE);
 
         assert!(!cache.contains_key(&1), "stale positive entry swept");
         assert!(!cache.contains_key(&2), "stale negative entry swept");
@@ -71696,7 +72809,7 @@ mod stream_ack_batching_tests {
         use crate::adapter::net::behavior::fold::capability_bridge::translate_announcement;
         use crate::adapter::net::behavior::fold::Fold;
 
-        let cache: DashMap<u64, (bool, Instant)> = DashMap::new();
+        let cache: DashMap<u64, (ControlSupport, Instant)> = DashMap::new();
         let session_id_to_node: DashMap<u64, u64> = DashMap::new();
         let fold: Fold<CapabilityFold> = Fold::new();
 
@@ -71712,7 +72825,10 @@ mod stream_ack_batching_tests {
             &fold,
             session_id
         ));
-        assert_eq!(cache.get(&node_id).map(|e| e.value().0), Some(false));
+        assert_eq!(
+            cache.get(&node_id).map(|e| e.value().0),
+            Some(ControlSupport::default())
+        );
 
         // Peer now advertises the tag; fold updated (as the dispatch
         // handler does before invalidating the cache).
@@ -71748,7 +72864,7 @@ mod stream_ack_batching_tests {
         use crate::adapter::net::behavior::fold::capability::CapabilityFold;
         use crate::adapter::net::behavior::fold::Fold;
 
-        let cache: DashMap<u64, (bool, Instant)> = DashMap::new();
+        let cache: DashMap<u64, (ControlSupport, Instant)> = DashMap::new();
         let session_id_to_node: DashMap<u64, u64> = DashMap::new();
         let fold: Fold<CapabilityFold> = Fold::new();
 
@@ -71792,7 +72908,7 @@ mod stream_ack_batching_tests {
         let a2 = "127.0.0.1:7004";
         let s1 = session_at(a1);
         let s2 = session_at(a2);
-        let mut drained = HashMap::new();
+        let mut drained = GrantsByStream::new();
         drained.insert((s1.session_id(), 1u64), pending(&s1, a1, 11));
         drained.insert((s2.session_id(), 1u64), pending(&s2, a2, 22));
         let grouped = group_grants_by_session(drained);
@@ -71957,7 +73073,7 @@ mod stream_ack_batching_tests {
             })
             .collect();
 
-        let ranges = pack_control_events(&events);
+        let ranges = pack_control_events(&events, protocol::MAX_PAYLOAD_SIZE);
 
         // Every event covered exactly once, in order, no gaps/overlap.
         let covered: usize = ranges.iter().map(|r| r.len()).sum();
@@ -71994,7 +73110,7 @@ mod stream_ack_batching_tests {
         let big = Bytes::from(vec![0u8; protocol::MAX_PAYLOAD_SIZE + 10]);
         let small = Bytes::from_static(b"x");
         let events = vec![small.clone(), big, small];
-        let ranges = pack_control_events(&events);
+        let ranges = pack_control_events(&events, protocol::MAX_PAYLOAD_SIZE);
         // small | big-alone | small — three chunks, none empty.
         assert_eq!(ranges.len(), 3);
         assert!(ranges.iter().all(|r| !r.is_empty()));
@@ -83272,8 +84388,10 @@ mod routed_batch_tests {
     #[test]
     fn routed_packets_fit_a_receive_buffer_with_their_routing_header() {
         let events: Vec<Bytes> = (0..40).map(|i| Bytes::from(vec![i as u8; 700])).collect();
-        let packets = routed_batch_packets(events.into_iter()).expect("all fit");
-        for (events, _) in &packets {
+        let room = protocol::MAX_PAYLOAD_SIZE;
+        let full = Packing { room, piece: None };
+        let packets = routed_batch_packets(events.into_iter(), full).expect("all fit");
+        for (events, _) in &packets.packets {
             let inner =
                 protocol::HEADER_SIZE + EventFrame::calculate_size(events) + protocol::TAG_SIZE;
             assert!(
@@ -83288,12 +84406,62 @@ mod routed_batch_tests {
         // routing header: refused, not sent to be truncated.
         let largest_direct = protocol::MAX_PAYLOAD_SIZE - EventFrame::LEN_SIZE;
         assert_eq!(
-            batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).len(),
+            batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct])), room).len(),
             1
         );
         assert!(
-            routed_batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).is_err()
+            routed_batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct])), full)
+                .is_err()
         );
+    }
+
+    /// Whatever the size, no packet of small events is over it, behind a
+    /// routing header or not, nothing is lost, and none could have taken the
+    /// next event too.
+    #[test]
+    fn batches_keep_to_the_largest_datagram() {
+        let events: Vec<Bytes> = (0..400)
+            .map(|i| Bytes::from(vec![i as u8; i * 7 % 300]))
+            .collect();
+        for most in [LEAST_MAX_DATAGRAM_BYTES, 1_472, DEFAULT_MAX_DATAGRAM_BYTES] {
+            let packets = batch_packets(events.iter().cloned(), room_for_events(most));
+            let datagram = |wire: u32| wire as usize + ROUTING_HEADER_SIZE;
+            for pair in packets.windows(2) {
+                let next = EventFrame::LEN_SIZE + pair[1].0[0].len();
+                assert!(datagram(pair[0].1) <= most);
+                assert!(datagram(pair[0].1) + next > most, "room was left");
+            }
+            assert!(datagram(packets.last().unwrap().1) <= most);
+            assert_eq!(
+                packets.into_iter().flat_map(|(e, _)| e).collect::<Vec<_>>(),
+                events
+            );
+        }
+        // One that does not fit has a packet to itself, as it always had.
+        let mixed = [vec![0; 10], vec![0; 5_000], vec![0; 10]].map(Bytes::from);
+        let packets = batch_packets(mixed.into_iter(), room_for_events(LEAST_MAX_DATAGRAM_BYTES));
+        assert_eq!(packets.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod tail_probe_tick_tests {
+    use super::{next_tail_probe_look, RETRANSMIT_TICK, TAIL_PROBE_TICK};
+    use std::time::Duration;
+
+    /// RED without the upper limit: a look that took 50 ms put the next, and
+    /// every retransmit timeout with it, off by a second.
+    #[test]
+    fn a_slow_look_does_not_put_off_the_retransmits() {
+        let us = Duration::from_micros;
+        for (took, next) in [
+            (us(10), TAIL_PROBE_TICK),
+            (us(500), Duration::from_millis(10)),
+            (us(50_000), RETRANSMIT_TICK),
+            (Duration::MAX, RETRANSMIT_TICK),
+        ] {
+            assert_eq!(next_tail_probe_look(took), next, "after {took:?}");
+        }
     }
 }
 
@@ -83311,7 +84479,72 @@ mod announce_burst_tests {
             last_broadcast_exposure_generation: 0,
             burst_tokens: 0.0,
             burst_at: None,
+            deferral: None,
         }
+    }
+
+    /// However many announces a burst has, the last goes out about as long
+    /// after it as the burst lasted, and not at the end of the window.
+    #[test]
+    fn a_burst_waits_about_as_long_as_it_lasted() {
+        let window = Duration::from_secs(10);
+        for lasts in [5, 50, 500, 2_000].map(Duration::from_millis) {
+            let mut gate = gate();
+            let start = Instant::now();
+            let (mut now, mut flushes) = (start, 0);
+            // An announce follows every flush at once, until the burst is over.
+            while now < start + lasts {
+                now += gate.next_deferral(now, window, window, 4);
+                flushes += 1;
+            }
+            let late = now - (start + lasts);
+            assert!(
+                late <= lasts + Duration::from_millis(10),
+                "{late:?} after a burst of {lasts:?}"
+            );
+            assert!(flushes <= 9, "{flushes} flushes for {lasts:?}");
+        }
+    }
+
+    /// Churn that does not stop ends up at one broadcast per window, and two
+    /// quiet windows make the next burst quick again.
+    #[test]
+    fn churn_waits_whole_windows_until_it_stops() {
+        let mut gate = gate();
+        let window = Duration::from_secs(10);
+        let mut now = Instant::now();
+        for _ in 0..12 {
+            now += gate.next_deferral(now, window, window, 4);
+        }
+        assert_eq!(gate.next_deferral(now, window, window, 4), window);
+        now += window * 2;
+        let wait = gate.next_deferral(now, window, window, 4);
+        assert_eq!(wait, super::ANNOUNCE_SETTLE);
+    }
+
+    /// An interval that means "never again" is a window like any other. RED
+    /// against `window * 2`, which panics on overflow.
+    #[test]
+    fn the_longest_interval_there_is_does_not_overflow() {
+        let (mut gate, now) = (gate(), Instant::now());
+        let window = Duration::MAX;
+        let waits = [10, 20, 40].map(Duration::from_millis);
+        assert_eq!(
+            [(); 3].map(|()| gate.next_deferral(now, window, window, 4)),
+            waits
+        );
+    }
+
+    /// Never past the end of the window, and `announce_burst = 0` waits for it.
+    #[test]
+    fn a_deferral_ends_with_the_window() {
+        let mut gate = gate();
+        let window = Duration::from_secs(10);
+        let left = Duration::from_millis(3);
+        let now = Instant::now();
+        assert_eq!(gate.next_deferral(now, window, left, 4), left);
+        let left = Duration::from_secs(7);
+        assert_eq!(gate.next_deferral(now, window, left, 0), left);
     }
 
     /// A full bucket sends exactly `burst` in-window announces at once, then

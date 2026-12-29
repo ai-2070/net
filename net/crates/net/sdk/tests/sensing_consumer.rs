@@ -2612,7 +2612,9 @@ async fn a_departed_provider_ages_out_rather_than_being_replaced() {
     );
 
     // The provider's PROCESS goes away with its readiness registration still
-    // installed, so nothing withdraws and nothing replaces the last value.
+    // installed, so nothing withdraws and nothing replaces the last value. It
+    // dies without a word: one that says it leaves is no longer reported on.
+    provider.node.block_peer(consumer.node.local_addr());
     let Member {
         mesh,
         dir: p_dir,

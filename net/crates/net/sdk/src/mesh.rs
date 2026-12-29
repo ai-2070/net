@@ -271,6 +271,8 @@ pub struct MeshBuilder {
     /// `None` keeps the core's default.
     capability_parts: Option<bool>,
     inbound_queue_bytes: Option<usize>,
+    max_datagram_bytes: Option<usize>,
+    find_datagram_size: Option<bool>,
     proximity_limits: Option<(usize, usize)>,
     island_voters: Vec<u64>,
     #[cfg(feature = "nat-traversal")]
@@ -317,6 +319,8 @@ impl MeshBuilder {
             announce_noise_key: false,
             capability_parts: None,
             inbound_queue_bytes: None,
+            max_datagram_bytes: None,
+            find_datagram_size: None,
             proximity_limits: None,
             island_voters: Vec::new(),
             #[cfg(feature = "nat-traversal")]
@@ -607,6 +611,27 @@ impl MeshBuilder {
         self
     }
 
+    /// The largest UDP datagram to send. Set it to 1,472 on Ethernet with IPv4, or to 1,232 where the
+    /// path is not known, if the network loses packets: a larger datagram is cut
+    /// up by IP, and one lost piece loses all of it. The default is about 8 KB.
+    /// Events that do not fit are cut for peers that put them together; one from
+    /// before 0.52 gets them in a larger datagram. See
+    /// `MeshNodeConfig::max_datagram_bytes`.
+    pub fn max_datagram_bytes(mut self, bytes: usize) -> Self {
+        self.max_datagram_bytes = Some(bytes);
+        self
+    }
+
+    /// Whether to find out how large a datagram the path to each peer takes, and
+    /// send none that is larger. The default is `true`. Turn it off to send
+    /// `max_datagram_bytes` to every peer, which costs less processor time for
+    /// bulk data over a network that loses nothing. See
+    /// `MeshNodeConfig::find_datagram_size`.
+    pub fn find_datagram_size(mut self, enable: bool) -> Self {
+        self.find_datagram_size = Some(enable);
+        self
+    }
+
     /// The most other nodes, and edges between them, that the node keeps track
     /// of to find routes. Raise them on a mesh of more than 10,000 nodes, or
     /// a densely connected one. See `MeshNodeConfig::proximity_max_nodes`.
@@ -788,6 +813,12 @@ impl MeshBuilder {
         }
         if let Some(bytes) = self.inbound_queue_bytes {
             config = config.with_inbound_queue_bytes(bytes);
+        }
+        if let Some(bytes) = self.max_datagram_bytes {
+            config = config.with_max_datagram_bytes(bytes);
+        }
+        if let Some(enable) = self.find_datagram_size {
+            config = config.with_find_datagram_size(enable);
         }
         if let Some((nodes, edges)) = self.proximity_limits {
             config = config.with_proximity_limits(nodes, edges);
@@ -1252,6 +1283,13 @@ impl Mesh {
         self.node.peer_session_heard_within(peer_node_id, window)
     }
 
+    /// The largest UDP datagram that this node fills for `peer_node_id` at
+    /// present ([`MeshBuilder::find_datagram_size`]). `None` when there is no
+    /// session with it, or one that does not go over UDP.
+    pub fn datagram_size_towards(&self, peer_node_id: u64) -> Option<usize> {
+        self.node.datagram_size_towards(peer_node_id)
+    }
+
     // ---- Sending ----
 
     /// Send a serializable event to a direct peer.
@@ -1680,6 +1718,23 @@ impl Mesh {
     pub fn close_stream_handle(&self, stream: &Stream) -> Result<()> {
         self.node
             .close_stream_handle(stream)
+            .map_err(SdkError::from)
+    }
+
+    /// [`Self::close_stream_handle`] once the peer has acknowledged everything
+    /// sent on a reliable stream, or after `timeout`.
+    ///
+    /// Closing sooner drops what may still have to be sent again, so the end
+    /// of the data can be lost, and refuses the stream's id for the rest of
+    /// the session ([`SdkError::StreamFailed`]).
+    pub async fn close_stream_gracefully(
+        &self,
+        stream: &Stream,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        self.node
+            .close_stream_graceful_handle(stream, timeout)
+            .await
             .map_err(SdkError::from)
     }
 

@@ -73,6 +73,7 @@ use super::org_revocation::{
     open_regular_nofollow, write_atomic, OrgRevocationError, OrgRevocationState,
     OrgRevocationStore, ProvisioningExpectation,
 };
+use super::org_verified::{CredentialKey, VerifiedCredentials};
 use crate::adapter::net::identity::EntityId;
 
 /// File name of the membership config inside the authority dir.
@@ -153,6 +154,14 @@ impl NodeAuthorityConfig {
     /// WHO owns the node, and renewal after expiry / after a floor
     /// raise is the standard recovery ceremony.
     pub fn verify_binding(&self, local_entity: &EntityId) -> Result<(), OrgAuthorityError> {
+        self.verify_names(local_entity)?;
+        self.owner_cert
+            .verify()
+            .map_err(OrgAuthorityError::CertInvalid)
+    }
+
+    /// [`Self::verify_binding`] without the certificate's signature.
+    fn verify_names(&self, local_entity: &EntityId) -> Result<(), OrgAuthorityError> {
         if self.version != NODE_AUTHORITY_CONFIG_VERSION {
             return Err(OrgAuthorityError::UnsupportedVersion {
                 path: OWNER_MEMBERSHIP_FILE.to_string(),
@@ -171,9 +180,7 @@ impl NodeAuthorityConfig {
                 local_entity: local_entity.clone(),
             });
         }
-        self.owner_cert
-            .verify()
-            .map_err(OrgAuthorityError::CertInvalid)
+        Ok(())
     }
 
     /// Self-verify this config for the local node, in the locked
@@ -211,8 +218,38 @@ impl NodeAuthorityConfig {
         now_secs: u64,
     ) -> Result<(), OrgAuthorityError> {
         self.verify_binding(local_entity)?;
+        self.verify_standing_at(floors, now_secs)
+    }
+
+    /// [`Self::self_verify_at`] for a node that does it on every call: the
+    /// certificate's signature is not checked again once `verified` knows it.
+    /// Everything else is.
+    pub(crate) fn self_verify_known_at(
+        &self,
+        local_entity: &EntityId,
+        floors: &OrgRevocationState,
+        now_secs: u64,
+        verified: &VerifiedCredentials,
+    ) -> Result<(), OrgAuthorityError> {
+        let key = CredentialKey::of_certificate(&self.owner_cert);
+        if verified.knows(&key) {
+            self.verify_names(local_entity)?;
+        } else {
+            self.verify_binding(local_entity)?;
+            verified.remember(key);
+        }
+        self.verify_standing_at(floors, now_secs)
+    }
+
+    /// The owner certificate's window and revocation floor, once its signature
+    /// has verified.
+    fn verify_standing_at(
+        &self,
+        floors: &OrgRevocationState,
+        now_secs: u64,
+    ) -> Result<(), OrgAuthorityError> {
         self.owner_cert
-            .is_valid_at_with_skew(now_secs, self.verification_skew_secs)
+            .window_is_current_at_with_skew(now_secs, self.verification_skew_secs)
             .map_err(OrgAuthorityError::CertInvalid)?;
         let floor = floors.floor_for(&self.owner_cert.org_id, &self.owner_cert.member);
         if self.owner_cert.generation < floor {
@@ -2921,6 +2958,47 @@ mod tests {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
             Err(e) => panic!("create scratch dir {}: {e}", dir.display()),
         }
+    }
+
+    /// A node that has verified its own certificate before still finds it
+    /// expired, below the floor or another node's, and a forged one is never
+    /// taken for known.
+    #[test]
+    fn a_known_owner_certificate_is_still_held_to_its_standing() {
+        let org = OrgKeypair::from_bytes([0x42u8; 32]);
+        let me = EntityKeypair::generate().entity_id().clone();
+        let cert = OrgMembershipCert::try_issue(&org, me.clone(), 1, 3600).expect("cert");
+        let until = cert.not_after;
+        let config = NodeAuthorityConfig::new(cert, 0);
+        let verified = VerifiedCredentials::default();
+        let floors = OrgRevocationState::empty();
+        let now = current_timestamp();
+        let check = |config: &NodeAuthorityConfig, who: &EntityId, floors: &_, now| {
+            config.self_verify_known_at(who, floors, now, &verified)
+        };
+        let mut forged = config.clone();
+        forged.owner_cert.generation = 9;
+        for _ in 0..2 {
+            check(&config, &me, &floors, now).expect("stands");
+            let refused = check(&forged, &me, &floors, now);
+            assert!(matches!(refused, Err(OrgAuthorityError::CertInvalid(_))));
+        }
+        let refused = check(&config, &me, &floors, until);
+        assert!(matches!(refused, Err(OrgAuthorityError::CertInvalid(_))));
+        let other = EntityKeypair::generate().entity_id().clone();
+        let refused = check(&config, &other, &floors, now);
+        assert!(matches!(
+            refused,
+            Err(OrgAuthorityError::CertNotForThisNode { .. })
+        ));
+        let mut raised = OrgRevocationState::empty();
+        let floor = OrgRevocationBundle::try_issue(&org, &BTreeMap::from([(me.clone(), 2)]));
+        raised.merge_bundle(&floor.expect("bundle"));
+        let refused = check(&config, &me, &raised, now);
+        assert!(matches!(
+            refused,
+            Err(OrgAuthorityError::CertBelowFloor { .. })
+        ));
     }
 
     struct Scratch(PathBuf);
