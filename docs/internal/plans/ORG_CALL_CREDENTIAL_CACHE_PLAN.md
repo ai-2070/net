@@ -24,7 +24,7 @@ plan was read. It is `behavior/org_verified.rs`. What a reviewer needs to know:
   CC0's benchmark are still missing. The leaf verifies everything, so that is safe.
 
 **2026-12-30: reviewed after the merge, at `10be7a9b2`, by an AI agent that had not
-written it.** Whether that is the review D8 asks for is the owner's decision. It
+written it.** The owner accepted it the same day as the review D8 asks for. It
 found no call that is admitted now and was refused before. I1, I3, I4, I5 and I6
 hold; I2 and I7 are about CC2 and CC3, which do not exist. What it found missing:
 
