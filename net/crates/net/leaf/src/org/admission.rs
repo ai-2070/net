@@ -22,7 +22,9 @@ use crate::org::proof::{OrgCallProof, OrgStreamCallProof, RpcCallShape, MAX_ORG_
 use crate::org::replay::{AdmissionReplayGuard, ReplayOutcome, ReplayPrincipal};
 use crate::org::revocation::RevocationFacts;
 use crate::org::window::retain_until_ms;
-use crate::org::{OrgCapabilityGrant, OrgDispatcherGrant, OrgMembershipCert};
+use crate::org::{
+    OrgCapabilityGrant, OrgDispatcherGrant, OrgMembershipCert, MAX_TOKEN_CLOCK_SKEW_SECS,
+};
 
 /// The admission mode a provider registered for one capability
 /// (Locked #6). Bound at registration (§2.4a); resolved BEFORE gate
@@ -350,9 +352,19 @@ pub struct AdmissionContext<'a> {
     pub floors: &'a RevocationFacts,
     /// Clock-skew tolerance for every wall-clock check.
     pub skew_secs: u64,
+    /// When the first packet of a request larger than one packet came, in unix
+    /// nanoseconds. Its proof has to be good at that moment, not once the rest
+    /// is here. `None` for a request that came in one packet.
+    pub request_began_ns: Option<u64>,
 }
 
 impl<'a> AdmissionContext<'a> {
+    /// Hold the proof's expiry against the moment the request began to arrive.
+    pub fn with_request_began(mut self, began_unix_ns: Option<u64>) -> Self {
+        self.request_began_ns = began_unix_ns;
+        self
+    }
+
     /// The stable external constructor (C3). `client_streaming` /
     /// `streaming_response` are the two nRPC streaming-flag bits of
     /// the REQUEST payload, resolved to plain bools at the caller;
@@ -388,6 +400,7 @@ impl<'a> AdmissionContext<'a> {
             session_binding,
             floors,
             skew_secs,
+            request_began_ns: None,
         }
     }
 }
@@ -607,11 +620,23 @@ fn verify_credentials(
             return Err(AdmissionDenied::CapabilityGrantRevoked);
         }
     }
+    // Held against the moment the request began to arrive, as in core. But the
+    // replay guard forgets a call `MAX_TOKEN_CLOCK_SKEW_SECS` after its proof
+    // expired, and nothing is admitted from then on: every proof admitted here
+    // is one that the widest skew would accept now.
+    let began_ns = ctx
+        .request_began_ns
+        .map_or(now_unix_ns, |began| began.min(now_unix_ns));
     match &proof {
-        DecodedProof::Unary(p) => p.check_expiry_at(now_unix_ns, ctx.skew_secs),
-        DecodedProof::Stream(p) => p.check_expiry_at(now_unix_ns, ctx.skew_secs),
+        DecodedProof::Unary(p) => p.check_expiry_at(began_ns, ctx.skew_secs),
+        DecodedProof::Stream(p) => p.check_expiry_at(began_ns, ctx.skew_secs),
     }
     .map_err(|_| AdmissionDenied::ProofExpired)?;
+    let (_, _, _, expires_ns, _) = proof.parts();
+    let forgotten_ns = MAX_TOKEN_CLOCK_SKEW_SECS.saturating_mul(1_000_000_000);
+    if now_unix_ns >= expires_ns.saturating_add(forgotten_ns) {
+        return Err(AdmissionDenied::ProofExpired);
+    }
     Ok(proof)
 }
 

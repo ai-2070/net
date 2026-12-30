@@ -2785,7 +2785,8 @@ impl LeafNode {
 
     /// Put an nRPC frame that arrives in fragments together. Returns the frame
     /// to dispatch: `payload` itself if it is not a fragment, or the whole
-    /// frame with its last one. `None` while more is to come.
+    /// frame with its last one, and when its first one came. `None` while more
+    /// is to come.
     ///
     /// A frame that cannot be completed ends its call: this leaf's own as if
     /// refused by the peer, and one it serves with a refusal sent to the
@@ -2797,16 +2798,16 @@ impl LeafNode {
         stream_id: u64,
         replies: bool,
         payload: Bytes,
-    ) -> Option<Bytes> {
+    ) -> Option<(Bytes, Option<Instant>)> {
         let Some(meta) = EventMeta::from_bytes(&payload) else {
-            return Some(payload);
+            return Some((payload, None));
         };
         let key = (incarnation, stream_id, meta.seq_or_ts);
         if meta.dispatch == rpc_wire::DISPATCH_RPC_CANCEL {
             self.rpc_arriving.drop_call(key);
         }
         if meta.dispatch != net_wire::rpc_fragment::DISPATCH_RPC_FRAGMENT {
-            return Some(payload);
+            return Some((payload, None));
         }
         let route = rpc_wire::decode_route(&payload).filter(|r| route_stream_id(*r) == stream_id);
         let known = route.is_some_and(|reply_route| {
@@ -2830,14 +2831,15 @@ impl LeafNode {
             .accept(peer, key, replies, &payload, clock::now())
         {
             Arrival::Wait => return None,
-            Arrival::Head(head) => {
-                if !self.may_send_body(peer, incarnation, stream_id, meta.seq_or_ts, &head) {
+            Arrival::Head(head, began) => {
+                let call = (stream_id, meta.seq_or_ts);
+                if !self.may_send_body(peer, incarnation, call, &head, began) {
                     self.rpc_arriving.drop_call(key);
                     self.pump_org_frames();
                 }
                 return None;
             }
-            Arrival::Whole(frame) => return Some(frame),
+            Arrival::Whole(frame, began) => return Some((frame, Some(began))),
             Arrival::Refused { busy } => busy,
         };
         let refusal = RpcResponsePayload {
@@ -2861,7 +2863,7 @@ impl LeafNode {
                 &refusal,
             )
             .ok()
-            .map(Bytes::from);
+            .map(|frame| (Bytes::from(frame), None));
         }
         let caller = self.peer_entity_id(peer)?;
         let service = self.served_carriers.get(&(peer, stream_id))?.clone();
@@ -2876,7 +2878,7 @@ impl LeafNode {
         .ok()?;
         self.send_rpc_frame_later(peer, reply_route, &frame);
         // A handler that is running would wait for the item.
-        Some(rpc_large::cancel_like(&payload))
+        Some((rpc_large::cancel_like(&payload), None))
     }
 
     /// Whether a request whose headers are here may go on to send its body. A
@@ -2885,9 +2887,9 @@ impl LeafNode {
         &mut self,
         peer: NodeId,
         incarnation: u64,
-        stream_id: u64,
-        call_id: u64,
+        (stream_id, call_id): (u64, u64),
         head: &rpc_wire::RpcRequestPayload,
+        began: Instant,
     ) -> bool {
         let from = self.serve_peer(peer, incarnation);
         let service = self.served_carriers.get(&(peer, stream_id)).cloned();
@@ -2902,7 +2904,15 @@ impl LeafNode {
         };
         let now = clock::now_unix_nanos();
         self.org_serves
-            .on_request_head(&from, &service, call_id, head, now, &admission)
+            .on_request_head(
+                &from,
+                &service,
+                call_id,
+                head,
+                now,
+                unix_nanos_of(began, now),
+                &admission,
+            )
             .is_none()
     }
 
@@ -3421,7 +3431,7 @@ impl LeafNode {
         record: &StreamRecord,
         payload: Bytes,
     ) {
-        let Some(payload) =
+        let Some((payload, began)) =
             self.assemble_rpc_frame(peer, incarnation, record.stream_id, false, payload)
         else {
             return;
@@ -3453,12 +3463,14 @@ impl LeafNode {
         };
         match frame {
             RpcFrame::Request(req) => {
-                let _outcome = self.org_serves.on_request(
+                let now = clock::now_unix_nanos();
+                let _outcome = self.org_serves.on_request_that_began(
                     &from,
                     &service,
                     meta.seq_or_ts,
                     req,
-                    clock::now_unix_nanos(),
+                    now,
+                    began.map(|began| unix_nanos_of(began, now)),
                     &ServeAdmission {
                         provider: &self.org_entity,
                         facts: &self.org_revocation,
@@ -4886,7 +4898,7 @@ impl LeafNode {
             }
             dispatch::Plane::CallerRpc => {}
         }
-        let Some(payload) =
+        let Some((payload, _)) =
             self.assemble_rpc_frame(peer, incarnation, record.stream_id, true, payload)
         else {
             return;
@@ -5140,6 +5152,12 @@ impl LeafNode {
             clock::now_unix_secs() + signal::MAX_SIGNAL_LIFETIME_SECS / 2,
         )
     }
+}
+
+/// What the wall clock showed at `at`, given what it shows now.
+fn unix_nanos_of(at: Instant, now_unix_ns: u64) -> u64 {
+    let ago = clock::now().saturating_duration_since(at).as_nanos();
+    now_unix_ns.saturating_sub(u64::try_from(ago).unwrap_or(u64::MAX))
 }
 
 /// The stream id an nRPC frame for `route` rides.
@@ -6692,7 +6710,7 @@ mod tests {
                 };
                 if payload[0] != net_wire::rpc_fragment::DISPATCH_RPC_FRAGMENT {
                     got.push(payload);
-                } else if let Arrival::Whole(frame) =
+                } else if let Arrival::Whole(frame, _) =
                     arriving.accept(aid, (1, 1, 1), false, &payload, clock::now())
                 {
                     got.push(frame);
