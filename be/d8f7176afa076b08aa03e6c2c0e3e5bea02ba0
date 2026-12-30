@@ -1,0 +1,29 @@
+net/crates/net/leaf/src/org/admission.rs
+  s_ef0c606e391453::t_0d8b1d95cb35ac 25-27,355-358,362-367,403,623-629,631-632,635-639
+net/crates/net/leaf/src/rpc_serve.rs
+  s_ef0c606e391453::t_0d8b1d95cb35ac 666-669,677,697-698,719-742,787-788
+net/crates/net/leaf/src/node.rs
+  s_ef0c606e391453::t_0d8b1d95cb35ac 2788-2789,2801,2803,2810,2834-2836,2842,2866,2881,2890,2892,2907-2915,3434,3466-3467,3472-3473,4901,5157-5162,6713
+net/crates/net/leaf/tests/org_authority.rs
+  s_ef0c606e391453::t_0d8b1d95cb35ac 30-31,48,993-1031
+  s_ef0c606e391453::t_c2358d9c407ceb 1032-1033
+net/crates/net/leaf/src/rpc_large.rs
+  s_ef0c606e391453::t_397c70f119059d 123-124,126
+  s_ef0c606e391453::t_0d8b1d95cb35ac 110-111,125,127,200,211,222,287
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bed8f7176afa076b08aa03e6c2c0e3e5bea02ba0",
+  "prompts": {},
+  "sessions": {
+    "s_ef0c606e391453": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "672c580e-6e4a-471a-8f9f-60b3d8b5b936",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
