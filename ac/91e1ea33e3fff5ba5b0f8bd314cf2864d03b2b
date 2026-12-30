@@ -1,0 +1,21 @@
+net/crates/net/src/adapter/net/subnet_stay.rs
+  s_ef0c606e391453::t_784e2c7d9553b2 265
+  s_ef0c606e391453::t_c54861fd1873dc 84-86,100,110-116,223-225,262,287-297,387-388,391,427-428,434-435,440-446,454,467,750-785
+  s_ef0c606e391453::t_72785547e3046d 786
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ac91e1ea33e3fff5ba5b0f8bd314cf2864d03b2b",
+  "prompts": {},
+  "sessions": {
+    "s_ef0c606e391453": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "672c580e-6e4a-471a-8f9f-60b3d8b5b936",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
