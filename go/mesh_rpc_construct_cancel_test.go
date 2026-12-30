@@ -45,7 +45,7 @@ func TestMeshRpc_CtxCancelAbortsABlockedStreamingConstruction(t *testing.T) {
 	}
 	for name, ctor := range ctors {
 		t.Run(name, func(t *testing.T) {
-			a, b, cleanup := meshHandshakePair(t)
+			a, b, cut, cleanup := meshHandshakePairWithLink(t)
 			defer cleanup()
 			rpcA, err := NewMeshRpc(a)
 			if err != nil {
@@ -55,7 +55,7 @@ func TestMeshRpc_CtxCancelAbortsABlockedStreamingConstruction(t *testing.T) {
 			target := b.NodeID()
 			// The peer goes silent: the session stays in A's table, but the
 			// initial frame is never ACKed.
-			_ = b.Shutdown()
+			cut()
 
 			ctx, cancel := context.WithCancel(context.Background()) // no deadline
 			defer cancel()

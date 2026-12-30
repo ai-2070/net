@@ -9,8 +9,8 @@ pytest.importorskip("net._net")
 SID = 0x4000_0000_0000_00E7
 
 
-def test_a_failed_send_is_reported_once(mesh_pair) -> None:
-    client, host = mesh_pair
+def test_a_failed_send_is_reported_once(mesh_pair_with_link) -> None:
+    client, host, link = mesh_pair_with_link
     with client.open_stream_terminals(SID) as terminals:
         assert terminals.stream_id == SID
         with pytest.raises(RuntimeError, match="watched already"):
@@ -19,7 +19,7 @@ def test_a_failed_send_is_reported_once(mesh_pair) -> None:
         stream = client.open_stream(peer, SID, reliability="reliable")
         assert terminals.recv(timeout_ms=20) is None
         # Nobody acknowledges this, so closing leaves it unacknowledged.
-        host.shutdown()
+        link.cut()
         client.send_on_stream(stream, [b"never acknowledged"])
         client.close_stream(peer, SID)
 

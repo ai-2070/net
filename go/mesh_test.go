@@ -35,7 +35,64 @@ func reserveLocalUDPPort(t *testing.T) string {
 	return addr
 }
 
+// startLink relays between `server` and the one node that dials the returned
+// address, until `cut`. From then on nothing gets through either way, which is
+// what a crash looks like. Shutdown does not: a node that shuts down tells its
+// peers, and they end its sessions.
+func startLink(t *testing.T, server string) (addr string, cut func()) {
+	t.Helper()
+	to, err := net.ResolveUDPAddr("udp", server)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", server, err)
+	}
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	var isCut atomic.Bool
+	go func() {
+		var client *net.UDPAddr
+		packet := make([]byte, 65536)
+		for {
+			n, from, err := conn.ReadFromUDP(packet)
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if err != nil || isCut.Load() {
+				continue
+			}
+			next := to
+			if from.Port == to.Port {
+				next = client
+			} else {
+				client = from
+			}
+			if next != nil {
+				_, _ = conn.WriteToUDP(packet[:n], next)
+			}
+		}
+	}()
+	return conn.LocalAddr().String(), func() { isCut.Store(true) }
+}
+
 func meshHandshakePair(t *testing.T) (*MeshNode, *MeshNode, func()) {
+	t.Helper()
+	return meshHandshakePairVia(t, func(b string) string { return b })
+}
+
+// meshHandshakePairWithLink is a pair whose link the test can cut.
+func meshHandshakePairWithLink(t *testing.T) (a, b *MeshNode, cut, cleanup func()) {
+	t.Helper()
+	a, b, cleanup = meshHandshakePairVia(t, func(b string) (addr string) {
+		addr, cut = startLink(t, b)
+		return addr
+	})
+	return a, b, cut, cleanup
+}
+
+// meshHandshakePairVia dials b at the address that `via` gives for its own.
+func meshHandshakePairVia(t *testing.T, via func(string) string) (*MeshNode, *MeshNode, func()) {
 	t.Helper()
 	aAddr, bAddr := allocPortPair(t)
 	a, err := NewMeshNode(MeshConfig{BindAddr: aAddr, PskHex: meshPsk})
@@ -68,7 +125,7 @@ func meshHandshakePair(t *testing.T) (*MeshNode, *MeshNode, func()) {
 	// `handshake_responder` in adapter/net/mesh.rs), so a Connect
 	// that races ahead of Accept is absorbed by the first retry
 	// rather than failing the test deterministically.
-	if err := a.Connect(bAddr, bPub, bID); err != nil {
+	if err := a.Connect(via(bAddr), bPub, bID); err != nil {
 		a.Shutdown()
 		b.Shutdown()
 		t.Fatalf("connect: %v", err)

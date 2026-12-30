@@ -47,7 +47,7 @@ func TestStreamTerminalPrototypes(t *testing.T) {
 // A reliable send that nobody acknowledges, and then a close: the send half
 // has failed, and the watcher hears of it once.
 func TestStreamTerminalsReportAFailedSend(t *testing.T) {
-	a, b, cleanup := meshHandshakePair(t)
+	a, b, cut, cleanup := meshHandshakePairWithLink(t)
 	defer cleanup()
 	const id = 0x4000_0000_0000_00E7
 	terminals, err := a.OpenStreamTerminals(id)
@@ -66,9 +66,7 @@ func TestStreamTerminalsReportAFailedSend(t *testing.T) {
 	if none, err := terminals.Recv(20 * time.Millisecond); none != nil || err != nil {
 		t.Fatalf("an open stream: %v, %v", none, err)
 	}
-	if err := b.Shutdown(); err != nil {
-		t.Fatal(err)
-	}
+	cut()
 	if err := stream.Send([][]byte{[]byte("never acknowledged")}); err != nil {
 		t.Fatal(err)
 	}

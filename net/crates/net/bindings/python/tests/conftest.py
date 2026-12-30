@@ -11,6 +11,8 @@ opportunistically.
 
 from __future__ import annotations
 
+import contextlib
+import socket
 import threading
 import time
 
@@ -48,6 +50,50 @@ def next_port() -> "function":  # type: ignore[name-defined]
     return _allocator
 
 
+class Link:
+    """Relays between a node and the one that dials ``addr``, until ``cut``.
+
+    From then on nothing gets through either way, which is what a crash looks
+    like. ``shutdown`` does not: a node that shuts down tells its peers, and
+    they end its sessions.
+    """
+
+    def __init__(self, server: str) -> None:
+        host, port = server.rsplit(":", 1)
+        self._server = (host, int(port))
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._socket.bind(("127.0.0.1", 0))
+        self._socket.settimeout(0.05)
+        self._cut = threading.Event()
+        self._closed = threading.Event()
+        self.addr = "127.0.0.1:%d" % self._socket.getsockname()[1]
+        self._thread = threading.Thread(target=self._relay, daemon=True)
+        self._thread.start()
+
+    def _relay(self) -> None:
+        client = None
+        while not self._closed.is_set():
+            try:
+                packet, sender = self._socket.recvfrom(65536)
+                if self._cut.is_set():
+                    continue
+                if sender != self._server:
+                    client = sender
+                to = client if sender == self._server else self._server
+                if to is not None:
+                    self._socket.sendto(packet, to)
+            except OSError:  # a timeout too
+                continue
+
+    def cut(self) -> None:
+        self._cut.set()
+
+    def close(self) -> None:
+        self._closed.set()
+        self._thread.join()
+        self._socket.close()
+
+
 @pytest.fixture
 def mesh_pair(next_port):
     """Build two connected NetMesh instances and yield ``(a, b)``.
@@ -65,6 +111,30 @@ def mesh_pair(next_port):
     this fixture should also `pytest.importorskip("net._net")` if
     they care about gracefully skipping on a thin wheel.
     """
+    with _connected_pair(next_port, lambda addr: addr) as pair:
+        yield pair
+
+
+@pytest.fixture
+def mesh_pair_with_link(next_port):
+    """``(a, b, link)``: a pair whose link the test can ``cut``."""
+    links: list[Link] = []
+
+    def via(addr: str) -> str:
+        links.append(Link(addr))
+        return links[0].addr
+
+    try:
+        with _connected_pair(next_port, via) as (a, b):
+            yield a, b, links[0]
+    finally:
+        for link in links:
+            link.close()
+
+
+@contextlib.contextmanager
+def _connected_pair(next_port, via):
+    """``a`` dials ``b`` at the address that ``via`` gives for its own."""
     from net import NetMesh
 
     a_addr = next_port()
@@ -106,7 +176,7 @@ def mesh_pair(next_port):
     time.sleep(0.05)
     # `b_addr` is `127.0.0.1:0`; the port the kernel actually chose is
     # only knowable after construction.
-    a.connect(b.local_addr, b.public_key, b.node_id)
+    a.connect(via(b.local_addr), b.public_key, b.node_id)
     t.join(timeout=5)
     if t.is_alive():
         raise RuntimeError(

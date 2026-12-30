@@ -6,6 +6,9 @@
 // modules are self-contained TypeScript (no wasm, no DOM), and this
 // package's CI job does not build the browser package's `dist`.
 
+import { createSocket, type RemoteInfo, type Socket } from 'node:dgram';
+import { once } from 'node:events';
+
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { MeshNode, type StreamTerminal } from '../src/mesh';
@@ -17,6 +20,7 @@ import { joinStore } from '../../browser-ts/src/store/join';
 
 const PSK = '42'.repeat(32);
 const nodes: MeshNode[] = [];
+const links: Socket[] = [];
 
 async function node(): Promise<MeshNode> {
   const mesh = await MeshNode.create({ bindAddr: '127.0.0.1:0', psk: PSK });
@@ -35,6 +39,29 @@ async function connect(client: MeshNode, server: MeshNode, serverAddr: string): 
   ]);
 }
 
+/**
+ * Relays between `server` and the one node that dials `addr`, until `cut`. From
+ * then on nothing gets through either way, which is what a crash looks like.
+ * `shutdown` does not: a node that shuts down tells its peers, and they end its
+ * sessions.
+ */
+async function link(server: string): Promise<{ addr: string; cut: () => void }> {
+  const serverPort = Number(server.slice(server.lastIndexOf(':') + 1));
+  const socket = createSocket('udp4');
+  links.push(socket);
+  let client: RemoteInfo | undefined;
+  let isCut = false;
+  socket.on('message', (packet, from) => {
+    if (isCut) return;
+    if (from.port !== serverPort) client = from;
+    const to = from.port === serverPort ? client?.port : serverPort;
+    if (to !== undefined) socket.send(packet, to, '127.0.0.1');
+  });
+  socket.bind(0, '127.0.0.1');
+  await once(socket, 'listening');
+  return { addr: `127.0.0.1:${socket.address().port}`, cut: () => void (isCut = true) };
+}
+
 async function until(check: () => boolean, what: string): Promise<void> {
   for (let i = 0; i < 300; i += 1) {
     if (check()) return;
@@ -45,6 +72,7 @@ async function until(check: () => boolean, what: string): Promise<void> {
 
 afterEach(async () => {
   for (const mesh of nodes.splice(0)) await mesh.shutdown().catch(() => {});
+  for (const socket of links.splice(0)) socket.close();
 });
 
 /** A host and two players, connected and started. */
@@ -91,7 +119,11 @@ describe('onStreamData', () => {
   });
 
   it('is told once when a stream fails for good', async () => {
-    const { alice, host } = await trio();
+    const host = await node();
+    const alice = await node();
+    const { addr, cut } = await link(host.localAddr());
+    await connect(alice, host, addr);
+    for (const mesh of [host, alice]) await mesh.start();
     const id = streamIdFromLabel('test/on-stream-terminal');
     const ends: StreamTerminal[] = [];
     const subscription = alice.onStreamTerminal(id, end => void ends.push(end));
@@ -99,7 +131,7 @@ describe('onStreamData', () => {
     const peerNodeId = host.nodeId();
     const stream = alice.openStream(peerNodeId, { streamId: id, reliability: 'reliable' });
     // Nobody acknowledges this, so closing leaves it unacknowledged.
-    await host.shutdown();
+    cut();
     await alice.sendOnStream(stream, [Buffer.from('never acknowledged')]);
     alice.closeStream(peerNodeId, id);
     await until(() => ends.length > 0, 'the failed stream');
