@@ -1,0 +1,87 @@
+web/src/content/docs/start/join-a-mesh.md
+  s_778d92749f7a73::t_df6f115dd920ae 134-161
+net/crates/net/src/adapter/net/carriage.rs
+  s_778d92749f7a73::t_9f0311d50af48c 235-237
+  s_778d92749f7a73::t_4b2e54690ad9a6 185-199,224
+  s_778d92749f7a73::t_01a1687ce922f3 11-12,27-28,90-93,104,110-111,126-142,200-212,220-223
+  s_778d92749f7a73::t_2eb3798a62d816 225
+net/crates/net/src/adapter/net/hubs.rs
+  s_778d92749f7a73::t_00766fb8f8cfd5 23,75,91
+  s_778d92749f7a73::t_01a1687ce922f3 1-22,24-74,76-90,92-101
+net/crates/net/sdk/src/enrollment/attach.rs
+  s_778d92749f7a73::t_1d9f2f9de0513b 314,339-341,345
+  s_778d92749f7a73::t_9e79a7ccc14c75 358
+  s_778d92749f7a73::t_e641a652114755 16,174,177-189,197-199,215-222,234-238,241-243,246-247,251-258,262-271,273-276,293,296-297,302-304,315-338,342-344,346-357,359-401,405-412,414-439,442
+net/crates/net/sdk/src/enrollment/open_mesh.rs
+  s_778d92749f7a73::t_9e79a7ccc14c75 255-256
+  s_778d92749f7a73::t_e641a652114755 23,29-31,41-42,71,119-124,133-138,215-222,226-237,239-241,251-254,257,263-264,268-269
+  s_778d92749f7a73::t_1d9f2f9de0513b 238
+net/crates/net/src/adapter/net/capability_parts.rs
+  s_778d92749f7a73::t_01a1687ce922f3 2603-2611,2643-2648
+  s_778d92749f7a73::t_016a750d90e76a 2649
+net/crates/net/sdk/src/enrollment/hub_book.rs
+  s_778d92749f7a73::t_e641a652114755 1-33,36-58,61-76,79-151,154-164,166-191,193-215,218-219,222,224-306
+  s_778d92749f7a73::t_ffabfafa5be3df 34-35,59-60,77-78,152-153,165,192,216-217,220-221,223
+net/crates/net/src/adapter/net/mod.rs
+  s_778d92749f7a73::t_00766fb8f8cfd5 264-265
+  s_778d92749f7a73::t_9f0311d50af48c 258
+docs/internal/plans/PUBLIC_MESH_JOIN_PLAN.md
+  s_778d92749f7a73::t_df6f115dd920ae 470,478-479,481-485
+net/crates/net/cli/src/commands/lifecycle.rs
+  s_778d92749f7a73::t_00766fb8f8cfd5 1572-1577,1583-1588,3390-3392,3433-3435
+  s_778d92749f7a73::t_d29ed0ee4d4903 1566-1571,1578-1582,1589,3389,3393,3399-3403,3437,3563-3565,3648-3652,3770
+  s_778d92749f7a73::t_a995d40ceb52ea 3436
+  s_778d92749f7a73::t_78e9f1505bdd52 3471
+net/crates/net/sdk/src/enrollment.rs
+  s_778d92749f7a73::t_e641a652114755 100-101
+net/crates/net/tests/public_hub.rs
+  s_778d92749f7a73::t_afb913f6319cef 638-701
+  s_778d92749f7a73::t_1d9f2f9de0513b 180-181
+net/crates/net/sdk/src/mesh.rs
+  s_778d92749f7a73::t_917b53d96de6b4 288,338,893
+  s_778d92749f7a73::t_e641a652114755 733-739
+net/crates/net/sdk/tests/enrollment_open_mesh.rs
+  s_778d92749f7a73::t_c0db2f49c986bc 229
+  s_778d92749f7a73::t_4a443bcd186bea 242-273
+  s_778d92749f7a73::t_65e7b72b0519ed 296-298
+  s_778d92749f7a73::t_55477f4b3f28b2 216-228,230-241,274-295,299-302
+net/crates/net/cli/src/commands/enrollment.rs
+  s_778d92749f7a73::t_d29ed0ee4d4903 1814-1818,1841-1843
+net/crates/net/cli/src/commands/joined.rs
+  s_778d92749f7a73::t_d29ed0ee4d4903 71-76
+net/crates/net/cli/src/commands/open_mesh.rs
+  s_778d92749f7a73::t_00766fb8f8cfd5 22-23
+  s_778d92749f7a73::t_d29ed0ee4d4903 263-276,288,292,339,341-343,409-410,416-429,443,450-452,470-478,494-496
+net/crates/net/src/adapter/net/seats.rs
+  s_778d92749f7a73::t_01a1687ce922f3 35-37,40-43,45-52,101,157-164
+  s_778d92749f7a73::t_df71c0d0f328b3 165
+net/crates/net/cli/src/commands/mesh.rs
+  s_778d92749f7a73::t_d29ed0ee4d4903 271,278,292,295
+net/crates/net/src/adapter/net/publishers.rs
+  s_778d92749f7a73::t_9f0311d50af48c 107
+  s_778d92749f7a73::t_b3b5c8c70546ae 108-109
+  s_778d92749f7a73::t_01a1687ce922f3 9-11,32-34,125-126,147-164,201-211
+  s_778d92749f7a73::t_1c99bbbb5bf386 212
+web/src/content/docs/reference/cli.md
+  s_778d92749f7a73::t_df6f115dd920ae 597-606
+net/crates/net/src/adapter/net/mesh.rs
+  s_778d92749f7a73::t_3f1500a0c801c6 1587-1588,1591,5330-5332,5555,5871-5876,19473,19478,19783,26958-26961,26976-27015,36961-36970,38118-38124,38130,38386-38387,38407,40089,46989-46990,52786-52803,52880-52886,54027-54028,57289-57296,57346-57360,57546-57549
+net/crates/net/cli/tests/open_mesh.rs
+  s_778d92749f7a73::t_7da3497e478d05 137-149,994-1063
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ec61b6e25374b5180e9b76cc7511fcfd6438c603",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
