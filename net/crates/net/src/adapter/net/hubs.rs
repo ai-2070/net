@@ -19,7 +19,7 @@ use super::super::identity::EntityId;
 /// Hubs a node names at most, and that are read from one announcement.
 pub(super) const MOST_NAMED: usize = 4;
 /// Longest address of a hub: the tag has to fit
-/// [`MAX_CAPABILITY_TAG_LEN`](super::super::behavior::MAX_CAPABILITY_TAG_LEN).
+/// [`MAX_CAPABILITY_TAG_LEN`](super::super::behavior::fold::MAX_CAPABILITY_TAG_LEN).
 pub const MAX_HUB_ADDR: usize = 160;
 
 const VIA: &str = "net.via:";
