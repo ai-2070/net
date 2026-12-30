@@ -112,7 +112,9 @@ net = ["net/net", "dep:hex"]
 # default — the routed-handshake path reaches every peer
 # regardless of this feature. Framing (plan §5): traversal is
 # an optimization, not a connectivity requirement.
-nat-traversal = ["net", "net/nat-traversal"]
+# `net-sdk?/`: joining an open mesh is SDK code, and it reaches a hub behind a
+# relay only with this on.
+nat-traversal = ["net", "net/nat-traversal", "net-sdk?/nat-traversal"]
 # Port mapping — opportunistic UPnP / NAT-PMP / PCP. Exposes
 # `try_port_mapping=None` as a `NetMesh.__init__` kwarg. Builds
 # on `nat-traversal`.

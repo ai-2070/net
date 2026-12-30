@@ -10084,6 +10084,15 @@ impl MeshNode {
         reply_channel: ChannelName,
         reply_hash: ChannelHash,
     ) -> Result<(), RpcError> {
+        // Every call comes through here before it sends anything.
+        if !self.may_call_over_session(target_node_id) {
+            return Err(RpcError::NoRoute {
+                target: target_node_id,
+                reason: "the peer has not proven that it is this node; \
+                         `ensure_session` opens a session that does"
+                    .into(),
+            });
+        }
         let registry = self.rpc_reply_subscriptions_arc();
         let service_hash = xxhash_rust::xxh3::xxh3_64(service.as_bytes());
         if reply_subscription_covers(&registry, target_node_id, service_hash, service) {

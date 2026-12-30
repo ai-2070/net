@@ -19,10 +19,13 @@ use crate::bootstrap_credential::Psk;
 use crate::identity::Identity;
 use crate::mesh::{Mesh, MeshBuilder};
 
-/// How long a direct attach may take before the relay fallback, when the
+/// The longest a direct attach may take before the relay fallback, when the
 /// contact also names a relay. Without a relay the direct path has the whole
 /// wait.
 const DIRECT_ATTACH_WAIT: Duration = Duration::from_secs(5);
+/// What each hub gets at least, once a round over all of them found none.
+/// Nobody waits for the later rounds.
+const HUB_WAIT: Duration = Duration::from_secs(10);
 /// Pause between direct handshake attempts inside one attach budget.
 const DIRECT_RETRY_PAUSE: Duration = Duration::from_millis(500);
 
@@ -78,7 +81,8 @@ pub async fn attach_contact(
     let mut direct_failure = None;
     if let Some(addr) = contact.addr {
         let budget = if contact.relay.is_some() {
-            DIRECT_ATTACH_WAIT.min(wait)
+            // Never all of it: with several hubs the wait of one is short.
+            DIRECT_ATTACH_WAIT.min(wait / 2)
         } else {
             wait
         };
@@ -345,7 +349,11 @@ impl Keeper {
         let hubs = named.into_iter().chain(self.listed.iter().cloned());
         let hubs: Vec<_> = hubs.chain(others).collect();
         let tried = |hub: &HubContact, ok| self.book.lock().tried(hub, ok, unix_now());
-        let attempt = attach_first(node, &hubs, self.wait, tried).await;
+        let wait = match (round, u32::try_from(hubs.len())) {
+            (1.., Ok(hubs)) => self.wait.max(HUB_WAIT * hubs),
+            _ => self.wait,
+        };
+        let attempt = attach_first(node, &hubs, wait, tried).await;
         let attached = attempt.as_ref().ok().copied().flatten();
         for hub in remembered {
             if attached.is_none_or(|a| a.node_id != hub) {
@@ -452,6 +460,7 @@ async fn attach_hub(
     let relay = hub.relay_locator();
     let addr = match &hub.endpoint {
         Some(endpoint) => {
+            let wait = if relay.is_some() { wait / 4 } else { wait };
             match tokio::time::timeout(wait, resolve(endpoint, node.local_addr())).await {
                 Ok(Ok(addr)) => Some(addr),
                 // A name that does not resolve still leaves the relay.

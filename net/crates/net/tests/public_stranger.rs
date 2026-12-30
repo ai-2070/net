@@ -17,6 +17,7 @@ use net::adapter::net::cortex::{
 use net::adapter::net::mesh_rpc::CallOptions;
 use net::adapter::net::{
     ChannelConfigRegistry, ChannelName, EntityId, EntityKeypair, MeshNode, MeshNodeConfig,
+    SessionPath,
 };
 use net::adapter::Adapter;
 use parking_lot::Mutex;
@@ -355,4 +356,94 @@ async fn a_node_that_reads_no_events_keeps_none() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     knock(&stranger, &target).await;
+}
+
+/// `accept` takes the peer's word for who it is, before the node starts. That is
+/// no reason to send it what was meant for the node it names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_does_not_go_to_a_peer_that_only_says_who_it_is() {
+    let accepted = async |keys: EntityKeypair| {
+        let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), PSK)
+            .with_handshake(3, Duration::from_secs(2))
+            .with_announce_noise_key(true)
+            .with_public_psk(true);
+        let caller = MeshNode::new(EntityKeypair::generate(), config.clone()).await;
+        let peer = MeshNode::new(keys, config).await;
+        let (caller, peer) = (Arc::new(caller.unwrap()), Arc::new(peer.unwrap()));
+        let (from, to) = (peer.clone(), caller.clone());
+        let dialed = tokio::spawn(async move {
+            let (addr, key) = (to.local_addr(), *to.public_key());
+            from.connect(addr, &key, to.node_id()).await
+        });
+        caller.accept(peer.node_id()).await.expect("accepted");
+        dialed.await.unwrap().expect("connected");
+        caller.start();
+        peer.start();
+        (caller, peer)
+    };
+    let owner = EntityKeypair::generate();
+    let impostor = EntityKeypair::public_only(owner.entity_id().clone());
+    let (caller, peer) = accepted(impostor).await;
+    let id = peer.node_id();
+    assert_eq!(id, owner.entity_id().node_id());
+    assert!(caller.peer_session_id(id).is_some());
+    let call = caller.call(id, DOOR, Bytes::new(), CallOptions::default());
+    let refused = call.await.expect_err("sent to an impostor").to_string();
+    assert!(refused.contains("has not proven"), "{refused}");
+    let opened = caller.call_streaming(id, DOOR, Bytes::new(), CallOptions::default());
+    let refused = opened.await.err().expect("sent to an impostor").to_string();
+    assert!(refused.contains("has not proven"), "{refused}");
+
+    // Its owner says so with a signature, and is called.
+    let (caller, peer) = accepted(owner).await;
+    let seen = Seen::default();
+    let _door = peer.serve_rpc(DOOR, Arc::new(Door(seen.clone())));
+    peer.prove_identity_to(caller.node_id())
+        .await
+        .expect("proof");
+    knock(&caller, &peer).await;
+    assert_eq!(seen.lock().len(), 1);
+}
+
+/// Two nodes that want to talk to each other use the one session they have,
+/// whoever opened it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_ends_of_a_session_are_content_with_it() {
+    let a = node(EntityKeypair::generate()).await;
+    let b = node(EntityKeypair::generate()).await;
+    dial(&a, &b).await;
+    for node in [&a, &b] {
+        let announced = node.announce_capabilities(CapabilitySet::new()).await;
+        announced.expect("announce");
+    }
+    let heard =
+        |of: &MeshNode, at: &MeshNode| at.peer_announced_noise_pubkey(of.node_id()).is_some();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(heard(&a, &b) && heard(&b, &a)) {
+        assert!(Instant::now() < deadline, "not announced");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let session = a.peer_session_id(b.node_id());
+    let wait = Duration::from_secs(5);
+    for _ in 0..3 {
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            let path = from.ensure_session(to.node_id(), wait).await;
+            assert_eq!(path.expect("a session"), SessionPath::Existing);
+        }
+    }
+    assert_eq!(a.peer_session_id(b.node_id()), session);
+    assert_eq!(b.peer_session_id(a.node_id()), session);
+}
+
+/// Proving it again on the same session asks the other end nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_identity_is_proven_once_for_each_session() {
+    let caller = private_node(EntityKeypair::generate()).await;
+    let provider = private_node(EntityKeypair::generate()).await;
+    dial(&caller, &provider).await;
+    let id = provider.node_id();
+    caller.prove_identity_to(id).await.expect("proof");
+    // Nothing the provider says arrives any more.
+    caller.block_peer(provider.local_addr());
+    caller.prove_identity_to(id).await.expect("known already");
 }

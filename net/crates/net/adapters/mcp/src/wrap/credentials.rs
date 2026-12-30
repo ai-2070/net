@@ -163,13 +163,17 @@ pub fn classify(
     Ok(CredentialStatus::Unknown)
 }
 
+/// Whether an environment variable called `key` looks like it holds a secret.
+fn is_secret_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    SECRET_KEY_MARKERS.iter().any(|m| upper.contains(m))
+}
+
 /// The first env-addition key that looks secret-shaped.
 fn secret_env(envs: &[(String, String)]) -> Option<&str> {
-    let secret = |k: &str| {
-        let upper = k.to_ascii_uppercase();
-        SECRET_KEY_MARKERS.iter().any(|m| upper.contains(m))
-    };
-    envs.iter().map(|(k, _)| k.as_str()).find(|k| secret(k))
+    envs.iter()
+        .map(|(k, _)| k.as_str())
+        .find(|k| is_secret_key(k))
 }
 
 /// Whether the server may be opened to strangers.
@@ -200,8 +204,8 @@ pub fn check_public(
     }
 }
 
-/// What option names end with whose value is a secret. `--max-tokens` is not
-/// one.
+/// What the names of options, parameters and headers end with whose value is a
+/// secret. `--max-tokens` is not one.
 const SECRET_OPTION_ENDINGS: &[&str] = &[
     "token",
     "secret",
@@ -215,22 +219,82 @@ const SECRET_OPTION_ENDINGS: &[&str] = &[
     "private-key",
 ];
 
-/// The first argument that carries a secret: an option named for one, or an
-/// address with a password in it. Never repeats the secret itself.
+/// Headers that carry a credential, beside those named like a secret option.
+const SECRET_HEADERS: &[&str] = &["authorization", "proxy-authorization", "cookie"];
+
+/// Whether an option, a parameter or a header called `name` has a secret for its
+/// value. One written like an environment variable is judged as one.
+fn is_secret_name(name: &str) -> bool {
+    let variable = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_';
+    // `docker run -eNAME=value`
+    let name = match name.strip_prefix('e') {
+        Some(rest) if !rest.is_empty() && rest.bytes().all(variable) => rest,
+        _ => name,
+    };
+    if !name.is_empty() && name.bytes().all(variable) {
+        return is_secret_key(name);
+    }
+    let plain = name.to_ascii_lowercase().replace('_', "-");
+    SECRET_OPTION_ENDINGS.iter().any(|end| plain.ends_with(end))
+}
+
+/// The first argument that carries a secret. Never repeats the secret itself.
 fn secret_arg(args: &[String]) -> Option<String> {
     args.iter().find_map(|arg| {
-        if let Some(option) = arg.strip_prefix('-') {
-            let name = option.split('=').next().unwrap_or(option);
-            let plain = name.to_ascii_lowercase().replace('_', "-");
-            if SECRET_OPTION_ENDINGS.iter().any(|end| plain.ends_with(end)) {
-                return Some(format!("the option -{name}"));
-            }
-        }
-        let (_, address) = arg.split_once("://")?;
-        let authority = address.split(['/', '?', '#']).next()?;
-        let (user, _) = authority.rsplit_once('@')?;
-        user.contains(':')
-            .then(|| "an address with a password in it".to_string())
+        secret_option(arg)
+            .or_else(|| secret_address(arg))
+            .or_else(|| secret_header(arg))
+            .or_else(|| secret_assignment(arg))
+    })
+}
+
+/// An option named for a secret, whose value may be the next argument.
+fn secret_option(arg: &str) -> Option<String> {
+    let option = arg.strip_prefix('-')?;
+    let name = option.split(['=', ' ']).next().unwrap_or(option);
+    is_secret_name(name.trim_start_matches('-')).then(|| format!("the option -{name}"))
+}
+
+/// An address with a password in it.
+fn secret_address(arg: &str) -> Option<String> {
+    let (_, address) = arg.split_once("://")?;
+    let authority = address.split(['/', '?', '#']).next()?;
+    let (user, _) = authority.rsplit_once('@')?;
+    let has_password = user.contains(':');
+    has_password.then(|| "an address with a password in it".to_string())
+}
+
+/// `Authorization: ...`, on its own or in a longer argument.
+fn secret_header(arg: &str) -> Option<String> {
+    let named = arg.match_indices(':').find_map(|(at, _)| {
+        let before = arg[..at].trim_end();
+        let part = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+        let name = before.rsplit(|c| !part(c)).next().unwrap_or(before);
+        let name = name.trim_start_matches('-');
+        let secret =
+            SECRET_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h)) || is_secret_name(name);
+        let value = !arg[at + 1..].trim().is_empty();
+        (secret && value).then(|| format!("a value for `{name}`"))
+    });
+    let bearer = || {
+        let words = arg.to_ascii_lowercase();
+        let mut words = words.split_whitespace();
+        let bearer = words.any(|word| word.trim_start_matches(['"', '\'']) == "bearer");
+        (bearer && words.next().is_some()).then(|| "a bearer token".to_string())
+    };
+    named.or_else(bearer)
+}
+
+/// `NAME=value` for a secret, wherever it is: `env NAME=value server`,
+/// `--env=NAME=value`, a parameter of an address, or a line for a shell.
+fn secret_assignment(arg: &str) -> Option<String> {
+    let ends = |c: char| c.is_whitespace() || "=&?;,\"'".contains(c);
+    arg.match_indices('=').find_map(|(at, _)| {
+        let before = &arg[..at];
+        let name = before.rsplit(ends).next().unwrap_or(before);
+        let name = name.trim_start_matches('-');
+        let value = !arg[at + 1..].is_empty();
+        (value && is_secret_name(name)).then(|| format!("a value for `{name}`"))
     })
 }
 
@@ -400,8 +464,40 @@ mod tests {
         assert!(check(&[], &[], NoCredentials, false).is_err());
         assert!(check(&[], &[], Credentialed, true).is_err());
         assert!(check(&[], &[("DB_PASSWORD", "x")], NoCredentials, true).is_err());
-        for arg in ["--token", "--API_KEY=x", "-password", "pg://me:x@db/main"] {
-            assert!(ok(&[arg]).is_err(), "{arg}");
+        let secret = "hunter2";
+        for args in [
+            &["--token"][..],
+            &["--API_KEY=hunter2"],
+            &["-password"],
+            &["pg://me:hunter2@db/main"],
+            &["run", "-e", "DB_PASSWORD=hunter2", "image"],
+            &["run", "-eGITHUB_AUTH=hunter2", "image"],
+            &["run", "--env=API_KEY=hunter2", "image"],
+            &["API_KEY=hunter2", "server"],
+            &["-c", "CITY=Oslo API_KEY='hunter2' exec server"],
+            &["https://api.example/mcp?city=Oslo&access_token=hunter2"],
+            &["--header", "Authorization: Bearer hunter2"],
+            &["--header=Authorization:hunter2"],
+            &["-H", "X-Api-Key: hunter2"],
+            &["-H", "Cookie: id=hunter2"],
+            &["--auth", "Bearer hunter2"],
+            &["é: ü", "Tökén-é: x", "api-key: hunter2"],
+        ] {
+            let refused = ok(args).expect_err(&args.join(" ")).to_string();
+            assert!(!refused.contains(secret), "{refused}");
+        }
+        for args in [
+            &["run", "-e", "CITY=Oslo", "-p", "8080:80", "image"][..],
+            &["--header", "Accept: application/json"],
+            &[
+                "--endpoint=http://localhost:8080/?q=a:b",
+                "C:\\data",
+                "12:30",
+            ],
+            &["--sort-key=name", "--max-tokens=5", "--bearer-free-text"],
+            &["Authorization:", "a = b", "=", ":", "é:"],
+        ] {
+            assert_eq!(ok(args), Ok(()), "{args:?}");
         }
     }
 }

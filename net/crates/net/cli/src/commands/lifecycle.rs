@@ -3376,8 +3376,13 @@ pub async fn run_up(
     let profile = crate::context::resolve_profile(config_path, profile_name).await?;
     let fresh_revocations = parse_fresh_revocations(&args.require_fresh_revocations)?;
     let session_membership = args.session_membership()?;
+    // A state directory that is on an open mesh says which of the two is meant.
+    let holds_open = (args.state_dir.as_ref())
+        .is_some_and(|dir| dir.join(super::open_mesh::OPEN_SUBDIR).exists());
     let own_private = match &args.mesh {
-        Some(name) if !args.private => super::open_mesh::find_private(profile_name, name)?,
+        Some(name) if !args.private && !holds_open => {
+            super::open_mesh::find_private(profile_name, name)?
+        }
         _ => None,
     };
     let mesh_ref = match &args.mesh {
@@ -3415,7 +3420,18 @@ pub async fn run_up(
                 (Some(name), None) => {
                     super::open_mesh::private_state(name, args.state_dir, profile_name)?
                 }
-                (_, Some(found)) => args.state_dir.unwrap_or(found),
+                (_, Some(found)) => match args.state_dir {
+                    // Without the mark it would start as a node of the profile,
+                    // with the identity and the relay that `--private` keeps out.
+                    Some(dir) if !super::open_mesh::is_private(&dir) => {
+                        return Err(invalid_args(format!(
+                            "{} is not the state of a private mesh; leave out --state-dir to use \
+                             the one there is, or add --private to start another there",
+                            dir.display()
+                        )))
+                    }
+                    dir => dir.unwrap_or(found),
+                },
                 (None, None) => state_dir(args.state_dir, profile_name)?,
             };
             let held = state.join(super::open_mesh::OPEN_SUBDIR).exists();

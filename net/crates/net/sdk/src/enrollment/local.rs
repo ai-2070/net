@@ -46,6 +46,8 @@ pub const DEVICE_SUBDIR: &str = "join";
 /// The descriptor last seen, in the directory of a mesh. Public, and read by
 /// name without taking the join's lock.
 const DESCRIPTOR_FILE: &str = "descriptor";
+/// The address it was last had from, beside it.
+const SOURCE_FILE: &str = "descriptor.source";
 const ROLES_SUBDIR: &str = "roles";
 /// Marks the state of a mesh started as a private one, so that it stays one
 /// however it is started later.
@@ -169,6 +171,43 @@ pub struct Selected {
     /// directory has it.
     descriptor: Option<MeshDescriptor>,
     source: Option<String>,
+    wanted: Wanted,
+}
+
+/// What a join that is already in the state directory has to be. A directory
+/// that was named by hand may hold that of another mesh.
+#[derive(Clone, Debug, Default)]
+struct Wanted {
+    name: Option<String>,
+    root: Option<EntityId>,
+    source: Option<String>,
+}
+
+impl Wanted {
+    fn check(&self, join: &OpenMeshJoin, state: &Path) -> Result<()> {
+        let held = join.descriptor();
+        let other = |asked: &str| {
+            refused(format!(
+                "{} is on the mesh `{}`, not on {asked}, which needs its own state directory",
+                state.display(),
+                held.name(),
+            ))
+        };
+        if let Some(name) = self.name.as_deref().filter(|name| *name != held.name()) {
+            return Err(other(&format!("`{name}`")));
+        }
+        if self.root.as_ref().is_some_and(|root| root != held.root()) {
+            return Err(other("one of that root key"));
+        }
+        match self.source.as_deref() {
+            Some(source) if join.source() != Some(source) => Err(refused(format!(
+                "{} did not join the mesh `{}` from {source}, so that may be another one",
+                state.display(),
+                held.name(),
+            ))),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Selected {
@@ -178,13 +217,26 @@ impl Selected {
             state,
             descriptor: None,
             source: None,
+            wanted: Wanted::default(),
         }
+    }
+
+    /// The name of the mesh, unless only the state directory has it.
+    pub fn name(&self) -> Option<&str> {
+        self.descriptor.as_ref().map(MeshDescriptor::name)
     }
 
     /// The mesh called `name` that was joined on this machine.
     pub fn named(name: &str, place: Place<'_>) -> Result<Self> {
+        let wanted = Wanted {
+            name: Some(name.to_string()),
+            ..Wanted::default()
+        };
         if let Some(state) = place.state_dir.filter(|s| s.join(OPEN_SUBDIR).exists()) {
-            return Ok(Self::held(state.to_path_buf()));
+            return Ok(Self {
+                wanted,
+                ..Self::held(state.to_path_buf())
+            });
         }
         let private = find_private(place.profile, name)?.is_some();
         let (dir, descriptor) = find(place.profile, |d| d.name() == name)?.ok_or_else(|| {
@@ -203,30 +255,68 @@ impl Selected {
             state: place.on(dir),
             descriptor: Some(descriptor),
             source: None,
+            wanted,
         })
     }
 
-    /// The mesh already joined here whose root key is `root`, for when a
-    /// newer descriptor cannot be had from `source`.
+    /// The mesh that was joined here from `source` under the root key `root`,
+    /// for when that has no usable descriptor now. The key alone does not tell:
+    /// one root may sign several meshes.
     pub fn known(root: &EntityId, source: &str, place: Place<'_>) -> Result<Option<Self>> {
-        let known = find(place.profile, |d| d.root() == root)?;
-        Ok(known.map(|(dir, descriptor)| Self {
-            state: place.on(dir),
-            descriptor: Some(descriptor),
+        let wanted = Wanted {
+            name: None,
+            root: Some(root.clone()),
             source: Some(source.to_string()),
-        }))
+        };
+        if let Some(state) = place.state_dir.filter(|s| s.join(OPEN_SUBDIR).exists()) {
+            return Ok(Some(Self {
+                wanted,
+                ..Self::held(state.to_path_buf())
+            }));
+        }
+        let mut found = None;
+        for (dir, descriptor) in meshes(place.profile)? {
+            let came_from = std::fs::read_to_string(dir.join(SOURCE_FILE));
+            let Some(descriptor) = descriptor
+                .filter(|d| d.root() == root && came_from.is_ok_and(|from| from == source))
+            else {
+                continue;
+            };
+            if let Some(Self { descriptor, .. }) = &found {
+                let other = descriptor.as_ref().map_or("", MeshDescriptor::name);
+                return Err(refused(format!(
+                    "`{other}` and another mesh were joined here from {source}; use the name of \
+                     the one you mean"
+                )));
+            }
+            found = Some(Self {
+                state: place.on(dir),
+                descriptor: Some(descriptor),
+                source: Some(source.to_string()),
+                wanted: Wanted::default(),
+            });
+        }
+        Ok(found)
     }
 
     /// The mesh of the descriptor `text`, which must be signed by `root`. It is
     /// remembered here by its name. `source` is where a newer one can be had.
+    /// One that has expired is refused, except to a node that joined with it.
     pub fn described(
         text: &str,
         root: &EntityId,
         source: Option<String>,
         place: Place<'_>,
     ) -> Result<Self> {
-        let descriptor = MeshDescriptor::open(text, root, now_unix())
-            .map_err(|e| refused(format!("mesh descriptor: {e}")))?;
+        let unusable = |e: DescriptorError| refused(format!("mesh descriptor: {e}"));
+        let (descriptor, expired) = match MeshDescriptor::open(text, root, now_unix()) {
+            Ok(descriptor) => (descriptor, None),
+            // The root key was right.
+            Err(e @ DescriptorError::Expired { .. }) => {
+                (MeshDescriptor::inspect(text).map_err(unusable)?, Some(e))
+            }
+            Err(e) => return Err(unusable(e)),
+        };
         let name = descriptor.name();
         if name == PUBLIC {
             return Err(refused(
@@ -242,13 +332,24 @@ impl Selected {
             )));
         } else {
             let dir = mesh_dir(place.profile, &descriptor)?;
-            remember(&dir, &descriptor)?;
+            if expired.is_none() {
+                remember(&dir, &descriptor, source.as_deref())?;
+            }
             place.on(dir)
+        };
+        if let Some(e) = expired.filter(|_| !state.join(OPEN_SUBDIR).exists()) {
+            return Err(unusable(e));
+        }
+        let wanted = Wanted {
+            name: Some(name.to_string()),
+            root: Some(root.clone()),
+            source: None,
         };
         Ok(Self {
             state,
             descriptor: Some(descriptor),
             source,
+            wanted,
         })
     }
 
@@ -282,6 +383,7 @@ impl Selected {
                 .map_err(|e| in_join(state, e));
         }
         let mut join = OpenMeshJoin::open(&dir).map_err(|e| in_join(state, e))?;
+        self.wanted.check(&join, state)?;
         if let Some(at) = join.left_at() {
             if !rejoin {
                 return Err(refused(format!(
@@ -436,8 +538,14 @@ pub fn meshes(profile: &str) -> Result<Vec<(PathBuf, Option<MeshDescriptor>)>> {
     Ok(found)
 }
 
-/// Keep the newest descriptor of a mesh where it is found by name.
-fn remember(dir: &Path, descriptor: &MeshDescriptor) -> Result<()> {
+/// Keep the newest descriptor of a mesh where it is found by name, and where it
+/// came from.
+fn remember(dir: &Path, descriptor: &MeshDescriptor, source: Option<&str>) -> Result<()> {
+    if let Some(source) = source {
+        std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(dir.join(SOURCE_FILE), source))
+            .map_err(|e| failed(dir, e))?;
+    }
     let path = dir.join(DESCRIPTOR_FILE);
     if let Ok(text) = std::fs::read_to_string(&path) {
         let held = MeshDescriptor::inspect(&text).map_err(|e| failed(&path, e))?;

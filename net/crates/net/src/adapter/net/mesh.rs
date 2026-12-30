@@ -26952,6 +26952,19 @@ impl MeshNode {
             || self.peer_identity_established(node_id)
     }
 
+    /// Whether a call may go out over the session with `node_id`, if there is
+    /// one. Where the PSK is public, not to a peer that only said that it is this
+    /// node. A session we opened ourselves will do before the node's announcement
+    /// is here: whoever gave us its Noise key vouched for it.
+    #[cfg(feature = "cortex")]
+    pub(super) fn may_call_over_session(&self, node_id: u64) -> bool {
+        !self.config.public_psk
+            || !self.peers.contains_key(&node_id)
+            || self.peer_session_authenticated(node_id)
+            || (self.peer_static_x25519(node_id).is_some()
+                && self.peer_announced_noise_pubkey(node_id).is_none())
+    }
+
     /// On an open mesh ([`MeshNodeConfig::public_psk`]), believe the hub
     /// `node_id` about other nodes: their announcements, the routes to them, and
     /// introductions to connect to them directly. Beside these hubs it believes
@@ -45233,9 +45246,9 @@ impl MeshNode {
         // Fail fast when there is no session at all, so the caller gets
         // that answer rather than a challenge timeout.
         let live = live_session()?;
-        // On an open mesh the handshake that opened the session proved it.
+        // By an earlier call, or on an open mesh by the handshake.
         let proven = self.proven_identity_sessions.get(&verifier_node_id);
-        if self.config.public_psk && proven.is_some_and(|on| *on.value() == live) {
+        if proven.is_some_and(|on| *on.value() == live) {
             return Ok(());
         }
 

@@ -7,6 +7,7 @@ mod client;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -147,6 +148,35 @@ impl Fx {
         }
     }
 
+    /// Sign a descriptor of a mesh `name` with the root key in `root`, for a hub
+    /// that does not run; returns `<file>#<root key>`.
+    fn descriptor(&self, root: &str, name: &str, valid_for: &str) -> String {
+        let contact = self.hub_contact(&format!("hub-of-{name}"), "127.0.0.1:9");
+        let file = self.arg(&format!("{name}.mesh"));
+        let made = self.json(&[
+            "mesh",
+            "descriptor",
+            "sign",
+            "--root-identity",
+            root,
+            "--name",
+            name,
+            "--hub",
+            &contact,
+            "--valid-for",
+            valid_for,
+            "--out",
+            &file,
+        ]);
+        format!("{file}#{}", made["root"].as_str().unwrap())
+    }
+
+    /// `join` a mesh whose hub does not run: it says so, and has joined.
+    fn join_alone(&self, args: &[&str]) {
+        let why = self.refused(&[&["join"], args].concat());
+        assert!(why.contains("but no hub answered"), "{why}");
+    }
+
     fn refused(&self, args: &[&str]) -> String {
         let out = self.run(args);
         assert!(!out.status.success(), "{args:?} was accepted");
@@ -238,6 +268,13 @@ impl Drop for Node {
 }
 
 const LOCAL: [&str; 2] = ["--bind", "127.0.0.1:0"];
+
+/// Where the default profile keeps the private mesh `name`.
+fn home_dir(fx: &Fx, name: &str) -> String {
+    let all = fx.json(&["node", "status", "--all"]);
+    let row = all.as_array().unwrap().iter().find(|r| r["mesh"] == name);
+    row.unwrap()["state_dir"].as_str().unwrap().to_string()
+}
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
@@ -904,6 +941,11 @@ fn a_tool_that_may_hold_credentials_is_not_made_public() {
         (&sure, &["server", "--api-key=hunter2"], "-api-key"),
         (&sure, &["server", "db://me:hunter2@host/x"], "password"),
         (&sure, &["npx", "server-github"], "external service"),
+        (
+            &sure,
+            &["docker", "run", "-e", "DB_PASSWORD=hunter2", "x"],
+            "DB_PASSWORD",
+        ),
     ] {
         let refused = public(flags, server);
         assert!(refused.contains(says), "{refused}");
@@ -1060,4 +1102,121 @@ fn a_private_mesh_has_no_hubs_to_run_or_name() {
     assert!(why.contains("--private"), "{why}");
     let why = fx.refused(&["up", "--hub", "127.0.0.1:9"]);
     assert!(why.contains("--mesh"), "{why}");
+}
+
+/// A state directory that was named by hand may be on another mesh than the one
+/// that was asked for. What was meant for one is not started on the other.
+#[cfg(unix)]
+#[test]
+fn a_state_directory_is_not_used_for_another_mesh() {
+    let fx = Fx::new();
+    let root = fx.root("root.toml");
+    let street = fx.descriptor(&root, "street", "1d");
+    let office = fx.descriptor(&root, "office", "1d");
+    let state = fx.arg("a");
+    fx.join_alone(&[&street, "--state-dir", &state]);
+    // By its name, known here or not, and by a descriptor of the same root.
+    for mesh in ["office", &office] {
+        let tool = ["wrap", "x", "--mesh", mesh, "--state-dir", &state];
+        let public = ["--public", "--no-credentials", "--force", "--", "server"];
+        let up = ["up", "--mesh", mesh, "--state-dir", &state];
+        for args in [[&tool[..], &public].concat(), up.to_vec()] {
+            let why = fx.refused(&args);
+            assert!(why.contains("is on the mesh `street`"), "{why}");
+        }
+    }
+    let node = fx.node(&[
+        "up",
+        "--mesh",
+        "street",
+        "--state-dir",
+        &state,
+        "--bind",
+        "127.0.0.1:0",
+    ]);
+    assert_eq!(node.ready["psk_source"], "open_mesh");
+}
+
+/// The name of a private mesh with a directory that is not one starts nothing: it
+/// would run under the profile's own identity and call its relay.
+#[cfg(unix)]
+#[test]
+fn a_private_mesh_does_not_start_in_an_unmarked_directory() {
+    let fx = Fx::new();
+    let home = fx.node(&["up", "--mesh", "home", "--private", LOCAL[0], LOCAL[1]]);
+    fx.json(&["down", "--mesh", "home"]);
+    home.stopped();
+    let new = fx.arg("new");
+    let why = fx.refused(&["up", "--mesh", "home", "--state-dir", &new]);
+    assert!(why.contains("not the state of a private mesh"), "{why}");
+    assert!(!Path::new(&new).exists());
+    // Its own directory, and one that was marked, will do.
+    let own = home_dir(&fx, "home");
+    for args in [
+        &["up", "--mesh", "home", "--state-dir", &own][..],
+        &["up", "--mesh", "home", "--private", "--state-dir", &new],
+        &["up", "--mesh", "home", "--state-dir", &new],
+    ] {
+        drop(fx.node(&[args, &LOCAL].concat()));
+    }
+}
+
+/// A descriptor that ran out keeps newcomers out, and nobody who is in.
+#[cfg(unix)]
+#[test]
+fn a_member_starts_again_after_its_descriptor_expired() {
+    let fx = Fx::new();
+    let root = fx.root("root.toml");
+    let mesh = fx.descriptor(&root, "street", "4s");
+    let signed = std::time::Instant::now();
+    fx.join_alone(&[&mesh]);
+    std::thread::sleep(Duration::from_secs(6).saturating_sub(signed.elapsed()));
+    let node = fx.node(&["up", "--mesh", &mesh, LOCAL[0], LOCAL[1]]);
+    assert_eq!(node.ready["psk_source"], "open_mesh");
+    let late = Fx::new();
+    for args in [&["join", &mesh][..], &["up", "--mesh", &mesh]] {
+        let why = late.refused(args);
+        assert!(why.contains("expired"), "{why}");
+    }
+}
+
+/// When the server has nothing usable, a member goes on with what it joined from
+/// there. Another mesh of the same root is not what it asked for.
+#[cfg(unix)]
+#[test]
+fn a_failed_fetch_does_not_choose_another_mesh() {
+    let fx = Fx::new();
+    let root = fx.root("root.toml");
+    let prod = fx.descriptor(&root, "prod", "1d");
+    let (file, root) = prod.split_once('#').unwrap();
+    let body = Arc::new(Mutex::new(text(Path::new(file))));
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = server.local_addr().unwrap();
+    let served = body.clone();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            let body = served.lock().unwrap().clone();
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+            let _ = stream.write_all((head + &body).as_bytes());
+        }
+    });
+    let [prod, staging] = ["prod", "staging"].map(|name| format!("http://{at}/{name}#{root}"));
+    let joined = fx.node(&["up", "--mesh", &prod, LOCAL[0], LOCAL[1]]);
+    fx.json(&["down", "--mesh", "prod"]);
+    *body.lock().unwrap() = "<html>Bad gateway</html>".to_string();
+    for args in [
+        &["up", "--mesh", &staging][..],
+        &["up", "--mesh", &staging, "--state-dir", &fx.arg("new")],
+    ] {
+        let why = fx.refused(args);
+        assert!(!why.contains("from the last time"), "{why}");
+    }
+    let node = fx.node(&["up", "--mesh", &prod, LOCAL[0], LOCAL[1]]);
+    assert_eq!(node.entity(), joined.entity());
 }

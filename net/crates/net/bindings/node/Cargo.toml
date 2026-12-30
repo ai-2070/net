@@ -78,7 +78,9 @@ net = ["net/net", "dep:hex"]
 # the existing surface changes). Framing (plan §5): traversal
 # is an optimization, not a connectivity requirement. See the
 # `NAT_TRAVERSAL_PLAN.md` top-of-doc framing rules.
-nat-traversal = ["net", "net/nat-traversal"]
+# `net-sdk?/`: joining an open mesh is SDK code, and it reaches a hub behind a
+# relay only with this on.
+nat-traversal = ["net", "net/nat-traversal", "net-sdk?/nat-traversal"]
 # Port mapping — opportunistic UPnP-IGD / NAT-PMP / PCP at
 # startup. Exposes `tryPortMapping?: boolean` on `MeshOptions`.
 # Builds on `nat-traversal`.

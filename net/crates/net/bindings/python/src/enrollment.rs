@@ -45,6 +45,13 @@ use crate::async_bridge::CoroFailure;
 use crate::delegation::{entity_id_from_bytes, to_sdk, PyDelegationChain, PyRevocationRegistry};
 use crate::identity::Identity;
 
+// Joining a mesh through a hub's relay is SDK code, so `nat-traversal` has to
+// reach the SDK too. This does not compile when it stays behind.
+#[cfg(feature = "nat-traversal")]
+const _: () = {
+    let _ = net_sdk::mesh::Mesh::nat_type;
+};
+
 /// Rebuild a Python `Identity` handle from an SDK identity — the keypair `Arc`
 /// is shared; a fresh token cache is attached. The private seed stays in Rust.
 fn to_py_identity(sdk: &SdkIdentity) -> Identity {

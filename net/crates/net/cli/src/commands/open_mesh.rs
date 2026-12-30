@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use net_sdk::enrollment::attach::HubLink;
-use net_sdk::enrollment::descriptor::{HubContact, MeshDescriptor, DESCRIPTOR_PREFIX};
+use net_sdk::enrollment::descriptor::{
+    DescriptorError, HubContact, MeshDescriptor, DESCRIPTOR_PREFIX,
+};
 use net_sdk::enrollment::invite::EnrollmentEndpoint;
 use net_sdk::enrollment::local::{self, Place, PUBLIC};
 pub(crate) use net_sdk::enrollment::local::{
@@ -86,7 +88,15 @@ pub(crate) async fn select(
         let text = super::mesh::read_descriptor(source)?;
         return Ok(Selected::described(&text, root, None, place)?);
     }
-    match fetch(source).await {
+    // A server that answers with something else is as good as one that is down.
+    let fetched =
+        fetch(source)
+            .await
+            .and_then(|text| match MeshDescriptor::open(&text, root, now_unix()) {
+                Ok(_) | Err(DescriptorError::Expired { .. }) => Ok(text),
+                Err(e) => Err(invalid_args(format!("{source}: mesh descriptor: {e}"))),
+            });
+    match fetched {
         Ok(text) => Ok(Selected::described(
             &text,
             root,
@@ -98,7 +108,9 @@ pub(crate) async fn select(
             let Some(known) = Selected::known(root, source, place)? else {
                 return Err(e);
             };
-            eprintln!("note: {e}; using the descriptor from the last time");
+            let name = known.name().map(|name| format!(" of `{name}`"));
+            let name = name.unwrap_or_default();
+            eprintln!("note: {e}; using the descriptor{name} from the last time");
             Ok(known)
         }
     }

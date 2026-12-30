@@ -169,6 +169,20 @@ itself. The session authenticates neither.
 | Use up the handshake budget with forged addresses, so that nobody can join. | Half of the budget is kept for those who prove with a cookie that they receive at their address. | `a_newcomer_gets_in_during_a_flood_of_forged_addresses` |
 | Fill the queue of inbound events. | `up`, `wrap` and `mcp serve` keep none. | `a_node_that_reads_no_events_keeps_none` |
 
+**Fixed after a second review**, 2026-12-30.
+
+| What went wrong | Fix | Witness |
+|---|---|---|
+| A call went to a peer that `accept` had taken at its word. | No call goes out, of any kind, over a session on an open mesh whose peer has not proven its node id. | `a_call_does_not_go_to_a_peer_that_only_says_who_it_is` |
+| `--mesh <name> --state-dir <dir>` used whatever mesh the directory was on. | The name, the root and the source have to match. | `a_state_directory_is_not_used_for_another_mesh` |
+| The name of a private mesh with a new directory started a node of the profile, with its identity and relay. | Refused, unless the directory is marked as private. | `a_private_mesh_does_not_start_in_an_unmarked_directory` |
+| `wrap --public` took a server with a secret in `NAME=value` or in a header. | Both are looked for, in every argument. A secret in a file is still not seen. | `a_public_server_shows_no_credential` |
+| A failed fetch chose any mesh of the same root. | Only the one that was joined from that address. A bad answer counts as a failed fetch. | `a_failed_fetch_does_not_choose_another_mesh` |
+| A member could not start again with an expired descriptor. | It can; newcomers are refused. | `a_member_starts_again_after_its_descriptor_expired` |
+| With several hubs, a dead direct address left the relay no time. | The direct attempt gets half of a hub's share, and later rounds give each hub 10 s. | `a_short_wait_still_reaches_a_hub_through_its_relay` |
+| Node and Python could not join through a relay. | `nat-traversal` reaches the SDK. | does not compile otherwise |
+| The gateway proved its identity again on every call. | Once for each session. A proof that failed is offered again after 30 s. | `an_identity_is_proven_once_for_each_session` |
+
 What remains:
 
 - A flood that fills the link itself. That is for the hosting provider.

@@ -53,6 +53,13 @@ use crate::delegation::{entity_id_from_buffer, u64_arg, DelegationChain, Revocat
 use crate::identity::Identity;
 use crate::NetMesh;
 
+// Joining a mesh through a hub's relay is SDK code, so `nat-traversal` has to
+// reach the SDK too. This does not compile when it stays behind.
+#[cfg(feature = "nat-traversal")]
+const _: () = {
+    let _ = net_sdk::mesh::Mesh::nat_type;
+};
+
 fn enroll_err(msg: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("enrollment: {msg}"))
 }

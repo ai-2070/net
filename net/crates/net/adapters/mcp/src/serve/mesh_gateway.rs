@@ -57,6 +57,9 @@ use crate::wrap::DelegationSigner;
 /// The most one provider call spends opening a session to a provider it
 /// learned of through a hub (direct first, then relayed).
 const ENSURE_SESSION_MAX: Duration = Duration::from_secs(5);
+/// How long calls go without a proof of our identity that a provider did not
+/// take, before the next one offers it again on the same session.
+const PROOF_RETRY: Duration = Duration::from_secs(30);
 
 /// How many times a bounded call is sent before giving up (covers the
 /// reply-channel first-reply race).
@@ -153,6 +156,9 @@ pub struct MeshGateway {
     /// `provider node -> catalog`, so that a repeated `search` does not cost
     /// a round trip per provider. Holds only providers the last search found.
     catalogs: parking_lot::Mutex<HashMap<u64, Catalog>>,
+    /// `provider node -> (session, when)` of a proof of our identity that it
+    /// did not answer or refused, so that not every call waits for the next one.
+    unproven: parking_lot::Mutex<HashMap<u64, (u64, tokio::time::Instant)>>,
     /// Catalog requests sent ([`Self::catalog_requests`]).
     catalog_requests: AtomicU64,
     /// Per-attempt deadline for an invoke (default [`DEFAULT_INVOKE_TIMEOUT`]).
@@ -180,6 +186,7 @@ impl MeshGateway {
         Self {
             mesh,
             fingerprints: Mutex::new(HashMap::new()),
+            unproven: parking_lot::Mutex::default(),
             described: parking_lot::Mutex::new(HashMap::new()),
             catalogs: parking_lot::Mutex::new(HashMap::new()),
             catalog_requests: AtomicU64::new(0),
@@ -370,8 +377,22 @@ impl MeshGateway {
         }
         // A provider lets in the callers it lists only once they have proven
         // who they are. Whether it asks for that is its own business.
+        let Some(session) = self.mesh.node().peer_session_id(node) else {
+            return Ok(());
+        };
+        let failed = self.unproven.lock().get(&node).copied();
+        if failed.is_some_and(|(on, at)| on == session && at.elapsed() < PROOF_RETRY) {
+            return Ok(());
+        }
         let left = budget.saturating_sub(started.elapsed());
-        let _ = tokio::time::timeout(left, self.mesh.prove_identity_to(node)).await;
+        let proof = tokio::time::timeout(left, self.mesh.prove_identity_to(node)).await;
+        let mut unproven = self.unproven.lock();
+        if matches!(proof, Ok(Ok(()))) {
+            unproven.remove(&node);
+        } else {
+            unproven.retain(|_, (_, at)| at.elapsed() < PROOF_RETRY);
+            unproven.insert(node, (session, tokio::time::Instant::now()));
+        }
         Ok(())
     }
 
