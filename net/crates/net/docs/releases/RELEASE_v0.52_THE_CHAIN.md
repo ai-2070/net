@@ -84,6 +84,7 @@ A new example, `vehicle`, runs the computers of a BMW G90 and a Mercedes W214 on
 - **`serve_org_from`** accepts calls only from callers attached to a subnet that you name. Others are refused before the body of a large request is taken in. A node stays in a subnet with `stay_in_subnet`, also after it reconnects or renews its credentials. These are in Rust, for unary calls.
 - **Everything works through a relay** that works between neighbours: announcements, streams, heartbeats, and calls of any size.
 - **A node that stops says so,** and calls to it fail at once.
+- **A distant peer that crashes is noticed within seconds.** If a round trip to it took more than 250 ms, a node that keeps itself attached used to notice only after about 17 seconds. A busy machine could measure that much for a peer next door.
 - **Lost announcements are repaired sooner.** On Linux, one lost packet could hide a service for minutes.
 - **Asking for a channel that does not exist yet** no longer counts as a failed login. It could lock a caller out for 30 seconds.
 - **Clocks may differ by up to 15 seconds** in protected calls and in discovery. A clock that was 20 ms ahead had every protected call refused.

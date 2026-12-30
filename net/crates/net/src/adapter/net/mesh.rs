@@ -42132,11 +42132,10 @@ impl MeshNode {
         let kept = kept.map(|peer| (peer, RPC_QUIET_BEFORE_ASKING));
         let waiting_on = waiting_on.iter().map(|peer| (*peer, RPC_ASK_AGAIN));
         for (peer, ask_again) in waiting_on.chain(kept).collect::<Vec<_>>() {
-            let answers_in_time = self
-                .direct_round_trip(peer)
-                .is_some_and(|round_trip| 2 * round_trip < net_wire::session::SILENT_AFTER);
-            let asked_lately = asked.get(&peer).is_some_and(|at| at.elapsed() < ask_again);
-            if !answers_in_time || asked_lately {
+            let Some(round_trip) = self.direct_round_trip(peer) else {
+                continue;
+            };
+            if asked.get(&peer).is_some_and(|at| at.elapsed() < ask_again) {
                 continue;
             }
             let Some(session) = self.peers.get(&peer).map(|p| Arc::clone(&p.session)) else {
@@ -42148,7 +42147,10 @@ impl MeshNode {
                 continue;
             }
             asked.insert(peer, std::time::Instant::now());
-            session.note_awaiting_answer();
+            // A path that was measured while this machine was busy, or that
+            // goes by satellite, takes longer than others. Its peer was once
+            // not asked at all, and missed only after three heartbeats.
+            session.note_awaiting_answer_within(2 * round_trip);
             let node = Arc::clone(self);
             tokio::spawn(async move {
                 Self::send_session_probe(

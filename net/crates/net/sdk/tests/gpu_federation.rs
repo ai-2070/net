@@ -151,12 +151,20 @@ async fn a_changed_estimate_reaches_the_ingress_at_once() {
     sites[0].occupy(MODEL, 178).expect("idle");
     sites[1].occupy(MODEL, 98).expect("idle");
     let asked = Instant::now();
-    until_ranked(&federation, &[sites[1].node_id(), sites[0].node_id()]).await;
-    assert!(
-        asked.elapsed() < Duration::from_millis(900),
-        "ranked after {:?}, when the shorter queue had drained",
-        asked.elapsed()
-    );
+    // Not the ranking alone: the round trips can give the same one before either
+    // estimate arrives, and then the second to arrive could still turn it.
+    let ingress = &federation.ingresses[0];
+    let start = |site: &Site| ingress.estimated_start(site.node_id(), MODEL);
+    while !(start(sites[1]) > Some(Duration::ZERO) && start(sites[0]) > start(sites[1])) {
+        assert!(
+            asked.elapsed() < Duration::from_millis(900),
+            "the shorter queue has drained, and the ingress has {:?}",
+            [start(sites[0]), start(sites[1])]
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let wanted = [sites[1].node_id(), sites[0].node_id()];
+    assert_eq!(ingress.ranked(MODEL).expect("ranked"), wanted);
     let events = federation.ingresses[0]
         .call(MODEL, &request())
         .await
@@ -770,9 +778,21 @@ async fn a_prepared_first_call_takes_one_round_trip() {
 /// RED against a new session that leaves the subscriptions as they are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_site_is_seen_again_at_once() {
+    see_a_restarted_site_again(Duration::from_millis(10)).await;
+}
+
+/// So is one that is far away.
+///
+/// RED against asking only peers less than 250 ms away whether they are still
+/// there: the ingress noticed the restart after 17 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_site_far_away_is_seen_again_at_once() {
+    see_a_restarted_site_again(Duration::from_millis(300)).await;
+}
+
+async fn see_a_restarted_site_again(apart: Duration) {
     let specs = vec![site("a", 1, 8), site("b", 1, 8)];
     // The site returns at the far end of its link, as at a fixed address.
-    let apart = Duration::from_millis(10);
     let mut federation = Federation::stand_up_apart(specs, &["far"], apart, true)
         .await
         .unwrap();

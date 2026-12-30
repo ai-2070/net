@@ -1980,6 +1980,14 @@ impl Ingress {
         self.seen_at(model, &self.sites.lock())
     }
 
+    /// How long until `site` starts a request for `model`, as it last said.
+    pub fn estimated_start(&self, site: u64, model: &str) -> Option<Duration> {
+        let wanted = capability(model);
+        let mut watches = self.watches.lock();
+        let watch = watches.iter_mut().find(|w| w.capability() == wanted)?;
+        watch.snapshot().ok()?.provider(site)?.estimated_start()
+    }
+
     /// Whether it has a readiness verdict from `site` for `model`.
     pub fn sees(&self, site: u64, model: &str) -> bool {
         self.seen_at(model, &[site]) == 1

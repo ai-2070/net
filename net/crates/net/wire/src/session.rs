@@ -261,7 +261,7 @@ pub struct GapReport {
 }
 
 /// How long an answer is owed before a session
-/// [is silent](NetSession::is_silent). Longer than a round trip to anywhere.
+/// [is silent](NetSession::is_silent), unless the path is known to need more.
 pub const SILENT_AFTER: Duration = Duration::from_millis(500);
 
 /// Session state after handshake completion.
@@ -323,6 +323,8 @@ pub struct NetSession {
     /// Since when the far end owes an answer; older than `last_inbound` when
     /// it owes none. See [`Self::is_silent`].
     answer_owed_since: AtomicU64,
+    /// How long that answer may take, in nanoseconds.
+    answer_within: AtomicU64,
     /// Thread-local pool for zero-contention hot path. The single
     /// authoritative source of TX-side AEAD encryptions for this
     /// session — see the `tx_key` comment above for the
@@ -546,6 +548,7 @@ impl NetSession {
             // The handshake that created the session was itself inbound.
             last_inbound: AtomicU64::new(current_timestamp()),
             answer_owed_since: AtomicU64::new(0),
+            answer_within: AtomicU64::new(0),
             thread_local_pool,
             default_reliable,
             active: AtomicBool::new(true),
@@ -3452,19 +3455,30 @@ impl NetSession {
         self.last_activity.store(now, Ordering::Release);
     }
 
-    /// Record that the far end owes an answer now: a packet had to be resent,
-    /// or a probe was sent.
+    /// Record that the far end owes an answer now, because a packet had to be
+    /// resent.
     pub fn note_awaiting_answer(&self) {
+        self.note_awaiting_answer_within(SILENT_AFTER);
+    }
+
+    /// Record that the far end owes an answer now, which can take `within` on
+    /// this path. It has [`SILENT_AFTER`] at least. An answer that is owed
+    /// already keeps the time it has.
+    pub fn note_awaiting_answer_within(&self, within: Duration) {
         if self.answer_owed_since.load(Ordering::Acquire)
             <= self.last_inbound.load(Ordering::Acquire)
         {
+            let within = u64::try_from(within.max(SILENT_AFTER).as_nanos()).unwrap_or(u64::MAX);
+            // First, so that nobody judges the new wait by the old limit.
+            self.answer_within.store(within, Ordering::Release);
             self.answer_owed_since
                 .store(current_timestamp(), Ordering::Release);
         }
     }
 
     /// Is the far end leaving us without an answer: one has been owed for
-    /// [`SILENT_AFTER`], and nothing at all has arrived since?
+    /// [`SILENT_AFTER`], or longer where the path needs it, and nothing at all
+    /// has arrived since?
     ///
     /// A hint that comes seconds before the session gives up on anything, and
     /// that the next inbound packet takes back. Good for choosing someone else
@@ -3472,7 +3486,8 @@ impl NetSession {
     pub fn is_silent(&self) -> bool {
         let since = self.answer_owed_since.load(Ordering::Acquire);
         since > self.last_inbound.load(Ordering::Acquire)
-            && current_timestamp().saturating_sub(since) >= SILENT_AFTER.as_nanos() as u64
+            && current_timestamp().saturating_sub(since)
+                >= self.answer_within.load(Ordering::Acquire)
     }
 
     /// How large a datagram the path to the peer takes, and the search for it.
@@ -6092,6 +6107,26 @@ mod tests {
         assert!(!session.is_silent());
         session.note_awaiting_answer();
         assert!(!session.is_silent());
+
+        // On a long path an answer may take longer, and a resend meanwhile
+        // does not shorten that.
+        session.note_inbound();
+        session.note_awaiting_answer_within(3 * SILENT_AFTER);
+        let owed = |by| session.answer_owed_since.store(ago(by), Ordering::Release);
+        session.last_inbound.store(minute_ago, Ordering::Release);
+        owed(2 * SILENT_AFTER);
+        session.note_awaiting_answer();
+        assert!(!session.is_silent());
+        owed(3 * SILENT_AFTER);
+        assert!(session.is_silent());
+
+        // The next one starts with its own limit, never below the usual one.
+        session.note_inbound();
+        session.note_awaiting_answer_within(Duration::ZERO);
+        session.last_inbound.store(minute_ago, Ordering::Release);
+        assert!(!session.is_silent());
+        owed(SILENT_AFTER);
+        assert!(session.is_silent());
     }
 
     #[test]
