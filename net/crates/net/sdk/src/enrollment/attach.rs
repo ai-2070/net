@@ -181,6 +181,36 @@ pub async fn attach_hubs(
     attach_first(node, hubs, wait, |_, _| {}).await
 }
 
+/// [`attach_hubs`] for the hubs that `node` chose, and after them for `others`
+/// that it only heard of. One of these is believed about other nodes while it is
+/// tried, because of what it says on arrival, and then only if it is the one the
+/// node is attached to.
+pub(super) async fn attach_chosen(
+    node: &Arc<MeshNode>,
+    chosen: Vec<HubContact>,
+    others: Vec<HubContact>,
+    wait: Duration,
+    tried: impl FnMut(&HubContact, bool),
+) -> Result<Option<AttachedHub>, AttachError> {
+    let ids = |hubs: &[HubContact]| -> Vec<u64> {
+        let hubs = hubs.iter().filter(|hub| hub.entity != *node.entity_id());
+        hubs.map(HubContact::node_id).collect()
+    };
+    let (own, heard_of) = (ids(&chosen), ids(&others));
+    for hub in own.iter().chain(&heard_of) {
+        node.trust_carrier(*hub);
+    }
+    let hubs: Vec<_> = chosen.into_iter().chain(others).collect();
+    let attempt = attach_first(node, &hubs, wait, tried).await;
+    let attached = attempt.as_ref().ok().copied().flatten();
+    for hub in heard_of {
+        if !own.contains(&hub) && attached.is_none_or(|a| a.node_id != hub) {
+            node.distrust_carrier(hub);
+        }
+    }
+    attempt
+}
+
 /// [`attach_hubs`] without choosing them, telling `tried` how each attempt ended.
 async fn attach_first(
     node: &Arc<MeshNode>,
@@ -331,11 +361,6 @@ impl Keeper {
     /// remembered hub about others only while it is attached to it.
     async fn attach(&self, node: &Arc<MeshNode>, round: usize) -> bool {
         let (named, others) = self.book.lock().ranked();
-        for hub in named.iter().chain(&self.listed) {
-            if hub.entity != *node.entity_id() {
-                node.trust_carrier(hub.node_id());
-            }
-        }
         let skip = match others.len() {
             0 => 0,
             len => round.saturating_mul(REMEMBERED_AT_ONCE) % len,
@@ -343,23 +368,15 @@ impl Keeper {
         let some = others.len().min(REMEMBERED_AT_ONCE);
         let others = others.into_iter().cycle().skip(skip).take(some);
         let others: Vec<_> = others.collect();
-        let remembered: Vec<u64> = others.iter().map(HubContact::node_id).collect();
-        // What it says on arrival is already believed.
-        remembered.iter().for_each(|hub| node.trust_carrier(*hub));
-        let hubs = named.into_iter().chain(self.listed.iter().cloned());
-        let hubs: Vec<_> = hubs.chain(others).collect();
+        let chosen = named.into_iter().chain(self.listed.iter().cloned());
+        let chosen: Vec<_> = chosen.collect();
         let tried = |hub: &HubContact, ok| self.book.lock().tried(hub, ok, unix_now());
-        let wait = match (round, u32::try_from(hubs.len())) {
+        let wait = match (round, u32::try_from(chosen.len() + others.len())) {
             (1.., Ok(hubs)) => self.wait.max(HUB_WAIT * hubs),
             _ => self.wait,
         };
-        let attempt = attach_first(node, &hubs, wait, tried).await;
+        let attempt = attach_chosen(node, chosen, others, wait, tried).await;
         let attached = attempt.as_ref().ok().copied().flatten();
-        for hub in remembered {
-            if attached.is_none_or(|a| a.node_id != hub) {
-                node.distrust_carrier(hub);
-            }
-        }
         if attached.is_some() {
             // Others take the way through the hub from it only once this node
             // has named it.

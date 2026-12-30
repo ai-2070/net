@@ -1903,6 +1903,8 @@ pub(crate) async fn join_by_token(
         ));
     }
 
+    super::open_mesh::refuse_public_key(&invite.trust_domain(), profile_name)?;
+
     // Show what is being trusted before anything is written or sent.
     let direct = invite.endpoint().map_or("none", |e| e.as_str());
     let enroll_via = match invite.relay() {

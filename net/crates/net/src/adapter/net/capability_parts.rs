@@ -1014,6 +1014,8 @@ pub(super) struct Ingest {
     /// with the origin may belong to the process it replaced
     /// (RECONNECTION_LATENCY_PLAN slice 2).
     pub(super) era_advanced: bool,
+    /// The bytes held of what the origin says.
+    pub(super) kept_bytes: usize,
 }
 
 /// What one housekeeping pass asks the glue to do.
@@ -1603,8 +1605,8 @@ impl CapabilityParts {
         Admit::Verify
     }
 
-    /// Take in one VERIFIED part of `origin` (whose key is `entity`),
-    /// delivered by session peer `from`.
+    /// [`Self::ingest_within`] without a limit of its own for `origin`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn ingest(
         &self,
@@ -1615,6 +1617,24 @@ impl CapabilityParts {
         now: Now,
         floors: Option<&OrgRevocationState>,
         tenant: Tenant,
+    ) -> Ingest {
+        self.ingest_within(from, origin, entity, part, now, floors, tenant, usize::MAX)
+    }
+
+    /// Take in one VERIFIED part of `origin` (whose key is `entity`),
+    /// delivered by session peer `from`, and keep at most `most` bytes of what
+    /// `origin` says.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ingest_within(
+        &self,
+        from: u64,
+        origin: u64,
+        entity: &EntityId,
+        part: &Part<'_>,
+        now: Now,
+        floors: Option<&OrgRevocationState>,
+        tenant: Tenant,
+        most: usize,
     ) -> Ingest {
         let header = part.header;
         let refresh = part.is_refresh();
@@ -1702,8 +1722,9 @@ impl CapabilityParts {
             pass_on = inner.pass_on(stream, &header, part.bytes(), from, now);
         }
         let events = inner.receiver.take_events();
-        store_changed |= inner.apply_events(events, Some(entity), floors);
+        store_changed |= inner.apply_events(events, Some(entity), floors, most);
         Ingest {
+            kept_bytes: inner.store.bytes_of(origin),
             verdict,
             forward: taken,
             store_changed,
@@ -1903,7 +1924,7 @@ impl CapabilityParts {
         let now_secs = now.unix_ms / 1_000;
         inner.receiver.tick(now);
         let events = inner.receiver.take_events();
-        inner.apply_events(events, None, None);
+        inner.apply_events(events, None, None, 0);
         // Everything below that expires does so on a whole unix second, so
         // it is swept once per second, not on every [`PARTS_TICK`].
         let new_second = inner.swept_secs != Some(now_secs);
@@ -2002,12 +2023,14 @@ impl Inner {
     /// Feed the receiver's events to the store (public stream only;
     /// org-scoped streams are slice 11's). `entity` is the key of the
     /// part that produced them — only a received part produces upserts.
-    /// Returns whether the store changed.
+    /// `most` is what its origin may have in the store. Returns whether the
+    /// store changed.
     fn apply_events(
         &mut self,
         events: Vec<ReceiverEvent>,
         entity: Option<&EntityId>,
         floors: Option<&OrgRevocationState>,
+        most: usize,
     ) -> bool {
         let mut changed = false;
         for event in events {
@@ -2072,7 +2095,8 @@ impl Inner {
                         revision: entry.revision,
                         expiry: u64::from(entry.expiry),
                     };
-                    match self.store.upsert(origin, decoded, assertion, owner) {
+                    let store = &mut self.store;
+                    match store.upsert_within(origin, decoded, assertion, owner, most) {
                         Ok(_) => {
                             self.stats.entries_upserted += 1;
                             if is_node {
@@ -2641,8 +2665,9 @@ impl MeshNode {
             return;
         }
         if let Some(hubs) = named {
-            let said = u64::from(header.expiry);
-            ctx.publishers.note_hubs(origin, said, hubs);
+            // An era is the time it began, and its revisions follow each other.
+            let said = (header.era, header.revision);
+            (ctx.publishers).note_hubs(origin, super::publishers::Form::Parts, said, hubs);
             if !direct && !ctx.carriage.believes_about(from_node, origin) {
                 return;
             }
@@ -2661,7 +2686,11 @@ impl MeshNode {
         let tenant: Tenant = super::tenant_of(&ctx.peers, origin);
         #[cfg(not(feature = "webrtc"))]
         let tenant: Tenant = ();
-        let ingest = parts.ingest(
+        let most = match ctx.public_psk {
+            true => ctx.publishers.most_bytes(origin, Instant::now()),
+            false => usize::MAX,
+        };
+        let ingest = parts.ingest_within(
             from_node,
             origin,
             &entity,
@@ -2669,7 +2698,11 @@ impl MeshNode {
             now,
             floors.as_deref(),
             tenant,
+            most,
         );
+        if ctx.public_psk {
+            ctx.publishers.keeps(origin, ingest.kept_bytes);
+        }
         if ingest.store_changed {
             parts.wake();
         }

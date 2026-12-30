@@ -692,6 +692,34 @@ fn a_private_mesh_takes_no_public_key_and_no_shared_identity() {
         why.contains("public key of the open mesh `street`"),
         "{why}"
     );
+    // Nor from somebody who runs a mesh on that key and invites to it.
+    let other = Fx::new();
+    let _operator = other.node(&[
+        "up",
+        "--enroll",
+        "--no-port-mapping",
+        "--no-relay",
+        "--psk-from",
+        &source,
+        LOCAL[0],
+        LOCAL[1],
+    ]);
+    let invite = other.json(&["invite", "create"]);
+    let token = invite["token"].as_str().unwrap();
+    let joining = [
+        "up",
+        "--mesh",
+        "home",
+        "--private",
+        "--join",
+        token,
+        "--yes",
+    ];
+    let why = fx.refused(&[&joining[..], &LOCAL].concat());
+    assert!(
+        why.contains("public key of the open mesh `street`"),
+        "{why}"
+    );
 
     let id = fx.root("id.toml");
     fx.refused(&["up", "--mesh", "home", "--private", "--identity", &id]);
@@ -1180,16 +1208,10 @@ fn a_member_starts_again_after_its_descriptor_expired() {
     }
 }
 
-/// When the server has nothing usable, a member goes on with what it joined from
-/// there. Another mesh of the same root is not what it asked for.
+/// A web server that answers everything with the returned text, `first` for now.
 #[cfg(unix)]
-#[test]
-fn a_failed_fetch_does_not_choose_another_mesh() {
-    let fx = Fx::new();
-    let root = fx.root("root.toml");
-    let prod = fx.descriptor(&root, "prod", "1d");
-    let (file, root) = prod.split_once('#').unwrap();
-    let body = Arc::new(Mutex::new(text(Path::new(file))));
+fn serve(first: String) -> (std::net::SocketAddr, Arc<Mutex<String>>) {
+    let body = Arc::new(Mutex::new(first));
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = server.local_addr().unwrap();
     let served = body.clone();
@@ -1206,6 +1228,19 @@ fn a_failed_fetch_does_not_choose_another_mesh() {
             let _ = stream.write_all((head + &body).as_bytes());
         }
     });
+    (at, body)
+}
+
+/// When the server has nothing usable, a member goes on with what it joined from
+/// there. Another mesh of the same root is not what it asked for.
+#[cfg(unix)]
+#[test]
+fn a_failed_fetch_does_not_choose_another_mesh() {
+    let fx = Fx::new();
+    let root = fx.root("root.toml");
+    let prod = fx.descriptor(&root, "prod", "1d");
+    let (file, root) = prod.split_once('#').unwrap();
+    let (at, body) = serve(text(Path::new(file)));
     let [prod, staging] = ["prod", "staging"].map(|name| format!("http://{at}/{name}#{root}"));
     let joined = fx.node(&["up", "--mesh", &prod, LOCAL[0], LOCAL[1]]);
     fx.json(&["down", "--mesh", "prod"]);
@@ -1219,4 +1254,54 @@ fn a_failed_fetch_does_not_choose_another_mesh() {
     }
     let node = fx.node(&["up", "--mesh", &prod, LOCAL[0], LOCAL[1]]);
     assert_eq!(node.entity(), joined.entity());
+}
+
+/// A hub at an IPv6 address listens there, and a member calls it from there,
+/// without either having to say so.
+#[cfg(unix)]
+#[test]
+fn an_ipv6_hub_is_reached_without_a_bind_option() {
+    let Ok(port) = std::net::UdpSocket::bind("[::1]:0") else {
+        eprintln!("skipped: this machine has no IPv6");
+        return;
+    };
+    let addr = port.local_addr().unwrap().to_string();
+    drop(port);
+    let fx = Fx::new();
+    let (root, file) = (fx.root("root.toml"), fx.arg("street.mesh"));
+    let contact = fx.hub_contact("hub", &addr);
+    let mut sign = vec!["mesh", "descriptor", "sign", "--root-identity", &root];
+    sign.extend(["--name", "street", "--hub", &contact, "--out", &file]);
+    let made = fx.json(&sign);
+    let mesh = format!("{file}#{}", made["root"].as_str().unwrap());
+    let state = fx.arg("hub");
+    let hub = fx.node(&["up", "--mesh", &mesh, "--state-dir", &state, "--hub", &addr]);
+    let member = Fx::new();
+    let node = member.node(&["up", "--mesh", &mesh]);
+    let on = &node.ready["open_mesh"];
+    assert_eq!(on["hub"], hub.ready["node_id"], "{on}");
+}
+
+/// A node asks for a new descriptor where it was last told to, and starts
+/// without it when nobody answers there.
+#[cfg(unix)]
+#[test]
+fn a_member_remembers_where_its_descriptor_moved_to() {
+    let fx = Fx::new();
+    let (_hub, first) = fx.hub();
+    let (file, root) = first.split_once('#').unwrap();
+    let (at, body) = serve(text(Path::new(file)));
+    let moved = format!("http://{at}/street#{root}");
+    let state = fx.arg("a");
+    let up = |mesh: &str| {
+        let args = ["up", "--mesh", mesh, "--state-dir", &state];
+        let node = fx.node(&[&args[..], &LOCAL].concat());
+        assert_eq!(node.ready["psk_source"], "open_mesh");
+        fx.json(&["down", "--state-dir", &state]);
+        node.stopped();
+    };
+    up(&first);
+    up(&moved);
+    *body.lock().unwrap() = "<html>Bad gateway</html>".to_string();
+    up(&moved);
 }

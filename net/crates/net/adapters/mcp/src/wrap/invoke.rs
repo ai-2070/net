@@ -213,6 +213,38 @@ pub fn encode_result(result: &CallToolResult) -> Result<Vec<u8>, String> {
 pub trait ToolInvoker: Send + Sync {
     /// Invoke `name` with `arguments`, returning the tool's structured result.
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<CallToolResult, McpError>;
+
+    /// [`Self::call_tool`] with something to keep for as long as the tool works
+    /// on the call, which may go on after the caller gave up. An invoker whose
+    /// calls end when they are dropped need not implement this.
+    async fn call_tool_holding(
+        &self,
+        name: &str,
+        arguments: Value,
+        hold: CallHold,
+    ) -> Result<CallToolResult, McpError> {
+        let result = self.call_tool(name, arguments).await;
+        drop(hold);
+        result
+    }
+}
+
+/// Kept while a tool works on a call: see [`ToolInvoker::call_tool_holding`].
+pub struct CallHold {
+    _guard: Box<dyn std::any::Any + Send + Sync>,
+    /// How long to keep it at most once the caller has given up. A server that
+    /// stops when it is told to says nothing more.
+    pub(super) at_most: std::time::Duration,
+}
+
+impl CallHold {
+    /// Keep `guard`, and for `at_most` when the caller gives up.
+    pub fn new(guard: impl Send + Sync + 'static, at_most: std::time::Duration) -> Self {
+        Self {
+            _guard: Box::new(guard),
+            at_most,
+        }
+    }
 }
 
 /// `net wrap`'s invoker: dispatch to the wrapped stdio MCP server's
@@ -223,6 +255,15 @@ impl ToolInvoker for StdioMcpClient {
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<CallToolResult, McpError> {
         // Fully-qualified to call the inherent method (no trait recursion).
         StdioMcpClient::call_tool(self, name, arguments).await
+    }
+
+    async fn call_tool_holding(
+        &self,
+        name: &str,
+        arguments: Value,
+        hold: CallHold,
+    ) -> Result<CallToolResult, McpError> {
+        self.call_tool_with(name, arguments, Some(hold)).await
     }
 }
 
@@ -379,9 +420,9 @@ impl RpcHandler for WrapInvokeHandler {
         };
 
         //     A public tool takes only so much from strangers. Before anything
-        //     is done with the call, and held until it has ended.
+        //     is done with the call, and held until the tool is done with it.
         let limiter = self.scope.limiter.as_ref().filter(|_| !delegated);
-        let _running = match limiter {
+        let running = match limiter {
             Some(limiter) => Some(
                 limiter
                     .enter(Caller::of(&ctx), std::time::Instant::now())
@@ -480,8 +521,17 @@ impl RpcHandler for WrapInvokeHandler {
         //     A caller that cancels, or whose wait ended, drops the call,
         //     which the stdio client passes on to the server. Nobody reads
         //     the answer then.
+        //     The server may work on it all the same, so the call goes on
+        //     counting as one that runs.
+        let call = match running {
+            Some(running) => {
+                let hold = CallHold::new(running, call_timeout.unwrap_or_default());
+                (self.invoker).call_tool_holding(&self.tool, arguments, hold)
+            }
+            None => self.invoker.call_tool(&self.tool, arguments),
+        };
         let called = tokio::select! {
-            called = self.invoker.call_tool(&self.tool, arguments) => called,
+            called = call => called,
             () = ctx.cancellation.cancelled() => {
                 return Err(RpcHandlerError::Internal("the call was cancelled".into()));
             }

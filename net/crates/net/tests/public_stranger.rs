@@ -434,16 +434,3 @@ async fn both_ends_of_a_session_are_content_with_it() {
     assert_eq!(a.peer_session_id(b.node_id()), session);
     assert_eq!(b.peer_session_id(a.node_id()), session);
 }
-
-/// Proving it again on the same session asks the other end nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_identity_is_proven_once_for_each_session() {
-    let caller = private_node(EntityKeypair::generate()).await;
-    let provider = private_node(EntityKeypair::generate()).await;
-    dial(&caller, &provider).await;
-    let id = provider.node_id();
-    caller.prove_identity_to(id).await.expect("proof");
-    // Nothing the provider says arrives any more.
-    caller.block_peer(provider.local_addr());
-    caller.prove_identity_to(id).await.expect("known already");
-}

@@ -101,8 +101,8 @@ let anyone use, and run it in a container or under another account if in doubt.
 
 - **No credentials.** You have to say that the server holds none, with
   `--no-credentials --force`. It is refused all the same when a credential is in
-  plain sight: an `--env` name, an option or a `NAME=value` that looks like a
-  secret, an `Authorization` header, an address with a password in it, or a known
+  plain sight, in the arguments or in `--env`: a name that looks like a secret, an
+  `Authorization` header, an address with a password or a token in it, or a known
   client of an external service. This does not find a secret that the server reads
   from a file, or one under a harmless name.
 - **A minimal environment.** The server does not get the variables of your shell,
@@ -110,7 +110,8 @@ let anyone use, and run it in a container or under another account if in doubt.
   needs with `--env`.
 - **Limits.** One caller gets 30 calls a minute and everybody together 300; change
   that with `--per-caller-limit` and `--total-limit`. At most 16 calls run at once, 2
-  of one caller, for up to 60 seconds each. Anyone can make another identity, so the
+  of one caller, for up to 60 seconds each. A call that took longer still counts
+  until the server is done with it, for another 60 seconds at most. Anyone can make another identity, so the
   total is the limit that holds, and one person can use all of it up.
 
 `--public` cannot be combined with `--allow` or `--owner-root`. To offer some tools

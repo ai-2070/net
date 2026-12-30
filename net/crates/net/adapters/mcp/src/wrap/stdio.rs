@@ -21,6 +21,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use super::invoke::CallHold;
 use super::McpError;
 use crate::spec::{
     self, CallToolParams, CallToolResult, Implementation, InitializeParams, InitializeResult,
@@ -71,6 +72,9 @@ struct Pending {
     closed: bool,
     /// Keyed by the id we assigned, awaiting a response.
     waiting: HashMap<i64, oneshot::Sender<Result<Value, JsonRpcError>>>,
+    /// What to let go of when the server answers a call that nobody waits for
+    /// any more. It was told to stop, and may not have.
+    given_up: HashMap<i64, CallHold>,
 }
 
 type PendingTable = parking_lot::Mutex<Pending>;
@@ -103,6 +107,7 @@ impl Inner {
             let mut pending = self.pending.lock();
             pending.closed = true;
             pending.waiting.clear();
+            pending.given_up.clear();
         }
         // Signal closure so a driver can withdraw the wrapped tools. Use
         // `send_replace`, not `send`: `send` drops the value when there are no
@@ -299,12 +304,25 @@ impl StdioMcpClient {
         name: &str,
         arguments: Value,
     ) -> Result<CallToolResult, McpError> {
+        self.call_tool_with(name, arguments, None).await
+    }
+
+    /// [`Self::call_tool`], keeping `hold` until the server has answered.
+    pub(super) async fn call_tool_with(
+        &self,
+        name: &str,
+        arguments: Value,
+        hold: Option<CallHold>,
+    ) -> Result<CallToolResult, McpError> {
         let params = CallToolParams {
             name: name.to_string(),
             arguments,
         };
-        self.request(spec::method::TOOLS_CALL, Some(to_value(&params)?))
-            .await
+        let params = Some(to_value(&params)?);
+        let value = self
+            .request_raw(spec::method::TOOLS_CALL, params, hold)
+            .await?;
+        serde_json::from_value(value).map_err(McpError::Decode)
     }
 
     /// Subscribe to `tools/list_changed` notifications — each recv means
@@ -363,13 +381,18 @@ impl StdioMcpClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<T, McpError> {
-        let value = self.request_raw(method, params).await?;
+        let value = self.request_raw(method, params, None).await?;
         serde_json::from_value(value).map_err(McpError::Decode)
     }
 
     /// Send a request and await the raw JSON `result` value (or the mapped
     /// JSON-RPC error).
-    async fn request_raw(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+    async fn request_raw(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        hold: Option<CallHold>,
+    ) -> Result<Value, McpError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -392,6 +415,7 @@ impl StdioMcpClient {
             inner: &self.inner,
             id,
             cancellable: method == spec::method::TOOLS_CALL,
+            hold,
         };
 
         let req = JsonRpcRequest::new(id, method, params);
@@ -414,12 +438,39 @@ impl StdioMcpClient {
 /// future ends, however it ends (MCP-05). The reader removes an answered
 /// entry first; removing an absent id is a no-op.
 struct PendingSlot<'a> {
-    inner: &'a Inner,
+    inner: &'a Arc<Inner>,
     id: i64,
     /// Tell the server when the request is given up unanswered, so it can
     /// stop the work. Tool calls only: `initialize` may not be cancelled,
     /// and the rest are short.
     cancellable: bool,
+    /// Kept until the server has answered.
+    hold: Option<CallHold>,
+}
+
+impl PendingSlot<'_> {
+    /// Keep the hold of a call that was given up until the server answers it, or
+    /// for as long as the hold says.
+    fn keep_hold(&mut self) {
+        let Some(hold) = self.hold.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (inner, id, at_most) = (Arc::downgrade(self.inner), self.id, hold.at_most);
+        {
+            let mut pending = self.inner.pending.lock();
+            if pending.closed {
+                return;
+            }
+            pending.given_up.insert(id, hold);
+        }
+        runtime.spawn(async move {
+            tokio::time::sleep(at_most).await;
+            if let Some(inner) = inner.upgrade() {
+                inner.pending.lock().given_up.remove(&id);
+            }
+        });
+    }
 }
 
 impl Drop for PendingSlot<'_> {
@@ -428,6 +479,8 @@ impl Drop for PendingSlot<'_> {
         if !(unanswered && self.cancellable) {
             return;
         }
+        // Before the server hears of it, or its answer could come first.
+        self.keep_hold();
         let params = serde_json::json!({ "requestId": self.id });
         let note = JsonRpcNotification::new(spec::method::CANCELLED, Some(params));
         if let Ok(line) = serde_json::to_string(&note) {
@@ -618,7 +671,11 @@ async fn dispatch_line(inner: &Arc<Inner>, line: &str) {
         // Response to one of our requests (id, no method).
         (None, Some(id)) => match id.as_i64() {
             Some(id) => {
-                let answered = inner.pending.lock().waiting.remove(&id);
+                let answered = {
+                    let mut pending = inner.pending.lock();
+                    pending.given_up.remove(&id);
+                    pending.waiting.remove(&id)
+                };
                 if let Some(tx) = answered {
                     let payload = match msg.error {
                         Some(err) => Err(err),
@@ -883,6 +940,47 @@ mod transport_tests {
             .expect("the next request is answered")
             .expect("the caller ran");
         assert!(tools.expect("answered").is_empty());
+    }
+
+    /// A call that its caller gave up counts as running until the server is done
+    /// with it, or the calls that run at once would have no limit: a server may
+    /// go on with one that was cancelled.
+    #[tokio::test]
+    async fn a_call_that_was_given_up_is_held_until_the_server_answers() {
+        let (client, mut server) = connect(64 * 1024);
+        let client = Arc::new(client);
+        let held = Arc::new(());
+        let give_up = async |at_most| {
+            let hold = CallHold::new(Arc::clone(&held), at_most);
+            let call = client.call_tool_with("slow", Value::Null, Some(hold));
+            let given_up = tokio::time::timeout(Duration::from_millis(50), call).await;
+            assert!(given_up.is_err(), "the premise: no answer came");
+        };
+        let until_free = async || {
+            let free = async {
+                while Arc::strong_count(&held) > 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), free).await
+        };
+        give_up(Duration::from_secs(60)).await;
+        let call = server.read_request().await;
+        assert_eq!(
+            server.read_request().await["method"],
+            spec::method::CANCELLED
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(Arc::strong_count(&held), 2, "the server still works on it");
+        server.answer(&call).await;
+        until_free().await.expect("answered");
+
+        // One that stops says nothing, and one that ends answers nothing.
+        give_up(Duration::from_millis(100)).await;
+        until_free().await.expect("long enough");
+        give_up(Duration::from_secs(60)).await;
+        client.shutdown();
+        until_free().await.expect("the server is gone");
     }
 
     /// MCP-03: `shutdown` ends the connection whatever else holds the

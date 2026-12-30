@@ -3403,11 +3403,23 @@ pub async fn run_up(
         .or_else(|| profile.bind.clone().filter(|_| args.mesh.is_none()))
         // Others dial the port that the hub announces.
         .or_else(|| {
-            let (_, port) = args.hub.as_ref()?.rsplit_once(':')?;
-            Some(format!("0.0.0.0:{port}"))
-        })
-        .unwrap_or_else(|| "0.0.0.0:0".to_string());
-    let bind = crate::context::parse_bind_literal(&bind_raw)?;
+            let (host, port) = args.hub.as_ref()?.rsplit_once(':')?;
+            let any = if host.starts_with('[') {
+                "[::]"
+            } else {
+                "0.0.0.0"
+            };
+            Some(format!("{any}:{port}"))
+        });
+    let bind_is_free = bind_raw.is_none();
+    let bind_raw = bind_raw.unwrap_or_else(|| "0.0.0.0:0".to_string());
+    let mut bind = crate::context::parse_bind_literal(&bind_raw)?;
+    if bind.is_ipv4() && args.hub.as_ref().is_some_and(|hub| hub.starts_with('[')) {
+        eprintln!(
+            "note: --hub is an IPv6 address and --bind an IPv4 one; others reach this hub only \
+             if something passes their packets on"
+        );
+    }
     let explicit_identity = args.identity.is_some();
     let fmt = OutputFormat::resolve_stream(output);
     let (state, selected) = match &mesh_ref {
@@ -3521,7 +3533,7 @@ pub async fn run_up(
         PskSource::Stdin => Some(read_psk_stdin().await?),
     };
     if let Some(psk) = &supplied {
-        super::open_mesh::refuse_public_key(&Psk::new(*psk), profile_name)?;
+        super::open_mesh::refuse_public_key(&Psk::new(*psk).trust_domain(), profile_name)?;
     }
 
     std::fs::create_dir_all(&state)
@@ -3578,6 +3590,10 @@ pub async fn run_up(
             let identity = Identity::from_seed(secrets.seed);
             let join = super::open_mesh::open(found, identity)?;
             super::open_mesh::use_hubs(&join, &via)?;
+            // An IPv4 socket does not reach a hub at an IPv6 address.
+            if bind_is_free && join.outbound_bind().is_ipv6() {
+                bind = join.outbound_bind();
+            }
             Some(join)
         }
         None => None,
@@ -3606,6 +3622,9 @@ pub async fn run_up(
         .as_ref()
         .and_then(|j| j.bundle())
         .map(|b| *b.psk().expose_bytes());
+    if let Some(psk) = &joined_psk {
+        super::open_mesh::refuse_public_key(&Psk::new(*psk).trust_domain(), profile_name)?;
+    }
     let open_psk = open_join
         .as_ref()
         .map(|j| *j.descriptor().psk().expose_bytes());

@@ -158,15 +158,15 @@ pub(crate) fn private_state(
     Ok(state)
 }
 
-/// Refuse a private node the key of an open mesh known here: it is public.
+/// Refuse a private node the key of an open mesh known here, by the id of its
+/// trust domain: it is public.
 pub(crate) fn refuse_public_key(
-    key: &net_sdk::bootstrap_credential::Psk,
+    domain: &net_sdk::bootstrap_credential::TrustDomainId,
     profile: &str,
 ) -> Result<(), CliError> {
-    let domain = key.trust_domain();
     let open = meshes(profile)?.into_iter().filter_map(|(_, d)| d);
     for descriptor in open {
-        if descriptor.trust_domain() == domain {
+        if descriptor.trust_domain() == *domain {
             return Err(invalid_args(format!(
                 "this is the public key of the open mesh `{}`; run on it with --mesh",
                 descriptor.name()

@@ -19,13 +19,20 @@ async fn node() -> Arc<MeshNode> {
 
 /// What an honest newcomer sends first.
 fn msg1(to: &MeshNode) -> (bytes::Bytes, RoutingHeader) {
+    msg1_signed_at(to, super::super::behavior::org::current_timestamp())
+}
+
+fn msg1_signed_at(to: &MeshNode, signed_at: u64) -> (bytes::Bytes, RoutingHeader) {
     let keys = EntityKeypair::generate();
     let id = keys.entity_id().node_id();
     let key = *to.public_key();
     let restart = RestartProof {
         entity: *keys.entity_id().as_bytes(),
         incarnation: 1,
-        signature: keys.sign(&restart_proof_message(&key, id, 1)).to_bytes(),
+        signed_at: Some(signed_at),
+        signature: keys
+            .sign(&restart_proof_message(&key, id, 1, Some(signed_at)))
+            .to_bytes(),
     };
     let prologue = handshake_prologue(routing_id(id), routing_id(to.node_id));
     let mut noise = NoiseHandshake::initiator_with_prologue(&PSK, &key, &prologue).unwrap();
@@ -100,4 +107,76 @@ async fn a_thousand_identities_at_one_address_leave_room_for_others() {
     assert_eq!(target.peers.len(), seats::SESSIONS_PER_SOURCE);
     enter(forged(2));
     assert_eq!(target.peers.len(), seats::SESSIONS_PER_SOURCE + 1);
+}
+
+/// Somebody kept a copy of the first message of a member, and the hub was
+/// restarted, so it remembers no message at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_of_an_old_handshake_opens_nothing_after_a_restart() {
+    let hub = node().await;
+    let ctx = hub.dispatch_ctx();
+    let now = super::super::behavior::org::current_timestamp();
+    for (signed_at, sessions) in [(now - 400, 0), (now + 400, 0), (now - 100, 1)] {
+        let (packet, header) = msg1_signed_at(&hub, signed_at);
+        let parsed = ParsedPacket::parse(packet, forged(1)).unwrap();
+        MeshNode::handle_routed_handshake(&parsed, &header, forged(1), &ctx);
+        assert_eq!(
+            hub.peers.len(),
+            sessions,
+            "signed at {signed_at}, now {now}"
+        );
+    }
+}
+
+/// The packets that seem to come from a hub are forged as easily as any, but
+/// the ones that do not cannot take the place of those that do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_leaves_room_for_newcomers_behind_a_hub() {
+    let (target, hub) = (node().await, node().await);
+    target.trust_carrier(hub.node_id());
+    hub.connect_via(target.local_addr(), target.public_key(), target.node_id())
+        .await
+        .expect("the hub's session");
+    let ctx = target.dispatch_ctx();
+    let send = |source: PeerAddr| {
+        let (packet, header) = msg1(&target);
+        let parsed = ParsedPacket::parse(packet, source).unwrap();
+        MeshNode::schedule_routed_handshake(parsed, header, source, &ctx);
+    };
+    for n in 0..400 {
+        send(forged(n + 10));
+    }
+    let dropped = target.routed_handshakes_paced();
+    assert!(dropped > 100, "a flood: {dropped}");
+    for _ in 0..10 {
+        send(PeerAddr::Udp(hub.local_addr()));
+    }
+    assert_eq!(target.routed_handshakes_paced(), dropped);
+}
+
+/// A node that hears nothing from another for a while forgets who that proved to
+/// be, and the session outlives it. Saying it again has to work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_identity_can_be_proven_again_on_the_same_session() {
+    let (caller, provider) = (node().await, node().await);
+    caller
+        .connect_via(
+            provider.local_addr(),
+            provider.public_key(),
+            provider.node_id(),
+        )
+        .await
+        .expect("a session");
+    let (id, session) = (caller.node_id(), caller.peer_session_id(provider.node_id()));
+    let known = || provider.peer_identity_sessions.contains_key(&id);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !known() {
+        assert!(std::time::Instant::now() < deadline, "by the handshake");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    provider.peer_identity_sessions.remove(&id);
+    let proof = caller.prove_identity_to(provider.node_id()).await;
+    proof.expect("proven again");
+    assert!(known());
+    assert_eq!(caller.peer_session_id(provider.node_id()), session);
 }

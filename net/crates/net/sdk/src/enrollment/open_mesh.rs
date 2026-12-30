@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use net::adapter::net::behavior::enrollment_storage::{EnrollmentStorage, StorageError};
 
-use super::attach::{attach_hubs, literal_ip, outbound_bind, AttachError, AttachedHub, HubLink};
+use super::attach::{attach_chosen, literal_ip, outbound_bind, AttachError, AttachedHub, HubLink};
 use super::descriptor::{DescriptorError, HubContact, MeshDescriptor};
 use super::hub_book::HubBook;
 use super::invite::EnrollmentEndpoint;
@@ -158,6 +158,20 @@ impl OpenMeshJoin {
         Ok(true)
     }
 
+    /// Remember that descriptors are had from `source` now.
+    pub fn set_source(&mut self, source: &str) -> Result<(), OpenMeshError> {
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(OpenMeshError::Source);
+        }
+        if self.source() == Some(source) {
+            return Ok(());
+        }
+        self.commit(State {
+            source: Some(source.to_string()),
+            ..self.state.clone()
+        })
+    }
+
     /// Leave the mesh: durably recorded, so that no later start attaches
     /// again. The identity and the pinned root are kept. Returns `false` when
     /// it had already left. Nothing is sent, and it revokes nothing.
@@ -248,10 +262,10 @@ impl OpenMeshJoin {
         wait: Duration,
     ) -> Result<Option<AttachedHub>, AttachError> {
         announce(mesh).await?;
-        let (mut hubs, others) = HubBook::open(&self.dir).ranked();
-        hubs.extend(self.state.descriptor.hubs().iter().cloned());
-        hubs.extend(others.into_iter().take(REMEMBERED));
-        let attached = attach_hubs(mesh.node(), &hubs, wait).await?;
+        let (mut chosen, mut others) = HubBook::open(&self.dir).ranked();
+        chosen.extend(self.state.descriptor.hubs().iter().cloned());
+        others.truncate(REMEMBERED);
+        let attached = attach_chosen(mesh.node(), chosen, others, wait, |_, _| {}).await?;
         let named = mesh.node().announce_hub().await;
         named.map_err(|e| AttachError(format!("announce: {e}")))?;
         Ok(attached)

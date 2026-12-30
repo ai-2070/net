@@ -212,6 +212,15 @@ impl Carriage {
         Some(hub.map_or_else(|| Source::of(source), Source::Hub))
     }
 
+    /// Whether the node with the routing id `from` is known to have sent what
+    /// came from `source`: by its session there, or by a carrier this node
+    /// believes.
+    pub(super) fn sent(&self, from: u64, source: PeerAddr, peers: &DashMap<u64, PeerInfo>) -> bool {
+        let at = self.attached.at(source, peers);
+        at.into_iter()
+            .any(|node| super::routing_id(node) == from || self.believes(node))
+    }
+
     /// Whether to believe the session peer `node` about others.
     pub(super) fn believes(&self, node: u64) -> bool {
         !self.open || self.hubs.contains(&node) || self.is_colleague(node)

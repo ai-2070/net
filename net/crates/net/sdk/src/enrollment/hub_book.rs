@@ -24,6 +24,10 @@ const FILE: &str = "known-hubs.json";
 const MOST: usize = 64;
 /// New ones written down at a time.
 const NEW_AT_ONCE: usize = 4;
+/// How long one that was never tried keeps its place when others want it.
+/// Without this, whoever fills the book first keeps out all that come later, and
+/// a node that stays attached tries none.
+const KEPT_FOR: u64 = 600;
 /// Attempts after which a hub is forgotten: one that never answered, and one
 /// that once did.
 const FORGET_UNREACHED: u32 = 3;
@@ -163,6 +167,16 @@ impl HubBook {
         }
         let salt = self.salt;
         new.sort_by_key(|hub| *blake3::keyed_hash(&salt, &hub.entity).as_bytes());
+        let room = MOST.saturating_sub(self.hubs.len());
+        for _ in room..new.len().min(NEW_AT_ONCE) {
+            let unproven = self.hubs.iter().enumerate().filter(|(_, hub)| {
+                !hub.by_hand && hub.reached == 0 && now.saturating_sub(hub.since) >= KEPT_FOR
+            });
+            let Some((oldest, _)) = unproven.min_by_key(|(_, hub)| hub.since) else {
+                break;
+            };
+            self.hubs.remove(oldest);
+        }
         let room = MOST.saturating_sub(self.hubs.len()).min(NEW_AT_ONCE);
         changed |= room > 0 && !new.is_empty();
         self.hubs.extend(new.into_iter().take(room));
@@ -267,6 +281,11 @@ mod tests {
         for now in 13..100 {
             book.note(&flood, &own, &[], now);
         }
+        assert_eq!(book.len(), MOST);
+        // One that comes after them finds a place in time, and the one that
+        // works keeps its own.
+        book.note(&[hub(251)], &own, &[], 13 + KEPT_FOR);
+        assert!(book.held(&contact(251)).is_some() && book.held(&contact(1)).is_some());
         assert_eq!(book.len(), MOST);
         book.name(&contact(250), 200).unwrap();
 

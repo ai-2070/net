@@ -7,7 +7,8 @@
 //!
 //! ```text
 //! routed msg1 = node_id (u64 LE) ‖ flags (u8) ‖ [ session_id (u64 LE) ‖ tag (32) ]
-//!                                            ‖ [ entity (32) ‖ incarnation (u64 LE) ‖ signature (64) ]
+//!                                            ‖ [ entity (32) ‖ incarnation (u64 LE) ‖ signature (64)
+//!                                                ‖ [ signed_at (u64 LE) ] ]
 //! msg2, direct msg1 = flags (u8)
 //! ```
 //!
@@ -17,7 +18,9 @@
 //! this responder. A responder holding a session from an older incarnation
 //! of the same entity lets the handshake replace it at once, instead of
 //! probing the old session or waiting out its silence. A receiver that
-//! predates it ignores the flag bit and the trailing bytes.
+//! predates it ignores the flag bit and the trailing bytes. On an open mesh,
+//! where it is what lets a node in, it is also dated: whoever saw the msg1 could
+//! send it again to a responder that restarted and remembers none.
 //!
 //! Every receiver before NHS-02 reads only what it knew (the node id) or
 //! nothing, so the trailer is invisible to an old peer. A message without
@@ -49,6 +52,9 @@ pub(super) const FLAG_IDENTITY: u8 = 0x08;
 pub(super) const FLAG_MEMBERSHIP: u8 = 0x10;
 /// A msg2 only: there is no session, and the [`Refusal`] follows the flags.
 pub(super) const FLAG_REFUSED: u8 = 0x20;
+
+/// A routed msg1 with [`FLAG_RESTART`] only: the restart proof is dated.
+pub(super) const FLAG_DATED: u8 = 0x40;
 
 /// The flags this node sends: it answers incumbency probes.
 pub(super) const LOCAL_FLAGS: u8 = FLAG_ANSWERS_PROBE;
@@ -127,24 +133,42 @@ pub(super) struct RestartProof {
     pub(super) entity: [u8; 32],
     /// The initiator's persisted, monotonic boot counter.
     pub(super) incarnation: u64,
+    /// When it was signed (Unix seconds), on an open mesh.
+    pub(super) signed_at: Option<u64>,
     pub(super) signature: [u8; 64],
+}
+
+impl RestartProof {
+    /// How far the clocks of two nodes on an open mesh may differ, and for how
+    /// long a responder that restarted takes a copy.
+    pub(super) const VALID_FOR: u64 = 300;
+
+    /// Whether it is dated, and `now` is close to that.
+    pub(super) fn is_recent(&self, now: u64) -> bool {
+        (self.signed_at).is_some_and(|at| at.abs_diff(now) <= Self::VALID_FOR)
+    }
 }
 
 /// What a [`RestartProof`] signs: the domain, the responder's Noise static
 /// public key (so a proof given to one responder is worth nothing to any
-/// other), the initiator's node id and its incarnation. Replay toward the
+/// other), the initiator's node id, its incarnation, and the date if there is
+/// one. Replay toward the
 /// same responder is refused by requiring a strictly newer incarnation than
 /// the one it last accepted.
 pub(super) fn restart_proof_message(
     responder_static: &[u8; 32],
     node_id: u64,
     incarnation: u64,
+    signed_at: Option<u64>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RESTART_PROOF_DOMAIN.len() + 32 + 16);
+    let mut out = Vec::with_capacity(RESTART_PROOF_DOMAIN.len() + 32 + 24);
     out.extend_from_slice(RESTART_PROOF_DOMAIN);
     out.extend_from_slice(responder_static);
     out.extend_from_slice(&node_id.to_le_bytes());
     out.extend_from_slice(&incarnation.to_le_bytes());
+    if let Some(at) = signed_at {
+        out.extend_from_slice(&at.to_le_bytes());
+    }
     out
 }
 
@@ -224,8 +248,11 @@ pub(super) fn encode_routed_msg1_with(
     if proof.is_some() {
         flags |= FLAG_PROOF;
     }
-    if restart.is_some() {
+    if let Some(r) = restart {
         flags |= FLAG_RESTART;
+        if r.signed_at.is_some() {
+            flags |= FLAG_DATED;
+        }
     }
     out.push(flags);
     if let Some(p) = proof {
@@ -236,6 +263,9 @@ pub(super) fn encode_routed_msg1_with(
         out.extend_from_slice(&r.entity);
         out.extend_from_slice(&r.incarnation.to_le_bytes());
         out.extend_from_slice(&r.signature);
+        if let Some(at) = r.signed_at {
+            out.extend_from_slice(&at.to_le_bytes());
+        }
     }
     out
 }
@@ -273,10 +303,15 @@ pub(super) fn decode_routed_msg1(payload: &[u8]) -> Result<RoutedMsg1, Msg1Paylo
         let truncated = || Msg1PayloadError::TruncatedRestart(payload.len());
         let (entity, rest) = rest.split_first_chunk::<32>().ok_or_else(truncated)?;
         let (incarnation, rest) = rest.split_first_chunk::<8>().ok_or_else(truncated)?;
-        let (signature, _) = rest.split_first_chunk::<64>().ok_or_else(truncated)?;
+        let (signature, rest) = rest.split_first_chunk::<64>().ok_or_else(truncated)?;
+        let signed_at = match flags & FLAG_DATED {
+            0 => None,
+            _ => Some(*rest.first_chunk::<8>().ok_or_else(truncated)?),
+        };
         Some(RestartProof {
             entity: *entity,
             incarnation: u64::from_le_bytes(*incarnation),
+            signed_at: signed_at.map(u64::from_le_bytes),
             signature: *signature,
         })
     } else {
@@ -437,7 +472,9 @@ pub(super) fn decode_membership(payload: &[u8], carrier: Carrier) -> Option<Memb
     let size = |flag: u8, size: usize| if flags & flag != 0 { size } else { 0 };
     let before = match carrier {
         Carrier::RoutedMsg1 => {
-            size(FLAG_PROOF, PROOF_SIZE) + size(FLAG_RESTART, RESTART_PROOF_SIZE)
+            size(FLAG_PROOF, PROOF_SIZE)
+                + size(FLAG_RESTART, RESTART_PROOF_SIZE)
+                + size(FLAG_DATED, 8)
         }
         Carrier::Other => size(FLAG_IDENTITY, MSG2_IDENTITY_SIZE),
     };
@@ -465,6 +502,9 @@ pub(super) enum Refusal {
     /// The mesh is open, and this node has no room for one more session, or
     /// for one more from that address.
     Full = 6,
+    /// The mesh is open, and the initiator signed for its node id at another
+    /// time than it is here.
+    OtherTime = 7,
 }
 
 impl std::fmt::Display for Refusal {
@@ -475,6 +515,7 @@ impl std::fmt::Display for Refusal {
             Self::NotTheMember => "the membership certificate belongs to another node",
             Self::NotCurrent => "the membership has expired or was revoked",
             Self::UnprovenNode => "the node did not prove which node it is",
+            Self::OtherTime => "the clocks of the two nodes differ by more than five minutes",
             Self::Full => "it has no room for another session from that address",
         })
     }
@@ -497,6 +538,7 @@ pub(super) fn decode_refusal(payload: &[u8]) -> Option<Refusal> {
         Some(4) => Refusal::NotCurrent,
         Some(5) => Refusal::UnprovenNode,
         Some(6) => Refusal::Full,
+        Some(7) => Refusal::OtherTime,
         _ => Refusal::NoProof,
     })
 }
@@ -561,6 +603,9 @@ mod tests {
             Refusal::OtherOrganization,
             Refusal::NotTheMember,
             Refusal::NotCurrent,
+            Refusal::UnprovenNode,
+            Refusal::Full,
+            Refusal::OtherTime,
         ] {
             assert_eq!(decode_refusal(&encode_refusal(refusal)), Some(refusal));
         }
@@ -630,8 +675,32 @@ mod tests {
         RestartProof {
             entity: [0x5A; 32],
             incarnation: 7,
+            signed_at: None,
             signature: [0xC3; 64],
         }
+    }
+
+    /// Dated or not, a membership is still found behind it.
+    #[test]
+    fn a_restart_proof_carries_its_date_and_is_good_for_minutes() {
+        let dated = RestartProof {
+            signed_at: Some(10_000),
+            ..restart()
+        };
+        let shown = membership();
+        for restart in [restart(), dated] {
+            let bare = encode_routed_msg1_with(1, Some(&proof()), Some(&restart));
+            let payload = with_membership(bare, Carrier::RoutedMsg1, Some(&shown));
+            let read = decode_routed_msg1(&payload).unwrap();
+            assert_eq!(read.restart, Some(restart));
+            let membership = decode_membership(&payload, Carrier::RoutedMsg1);
+            assert_eq!(membership.unwrap().signature, shown.signature);
+        }
+        let cut = encode_routed_msg1_with(1, None, Some(&dated));
+        assert!(decode_routed_msg1(&cut[..cut.len() - 1]).is_err());
+        assert!(dated.is_recent(9_700) && dated.is_recent(10_300));
+        assert!(!dated.is_recent(9_699) && !dated.is_recent(10_301));
+        assert!(!restart().is_recent(0));
     }
 
     /// RECONNECTION_LATENCY_PLAN slice 3: the restart proof rides after any
@@ -686,10 +755,10 @@ mod tests {
 
     #[test]
     fn the_restart_message_binds_the_responder_node_and_incarnation() {
-        let base = restart_proof_message(&[1; 32], 2, 3);
-        assert_ne!(base, restart_proof_message(&[9; 32], 2, 3));
-        assert_ne!(base, restart_proof_message(&[1; 32], 9, 3));
-        assert_ne!(base, restart_proof_message(&[1; 32], 2, 9));
+        let base = restart_proof_message(&[1; 32], 2, 3, None);
+        assert_ne!(base, restart_proof_message(&[9; 32], 2, 3, None));
+        assert_ne!(base, restart_proof_message(&[1; 32], 9, 3, None));
+        assert_ne!(base, restart_proof_message(&[1; 32], 2, 9, None));
         assert!(base.starts_with(RESTART_PROOF_DOMAIN));
     }
 

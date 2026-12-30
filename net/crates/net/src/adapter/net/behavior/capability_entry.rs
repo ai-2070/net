@@ -1546,6 +1546,11 @@ impl EntryStore {
         self.bytes
     }
 
+    /// The same for one origin.
+    pub fn bytes_of(&self, origin: NodeId) -> usize {
+        self.origins.get(&origin).map_or(0, |state| state.bytes)
+    }
+
     /// Add or replace one entry of `origin`, asserted at `assertion`.
     ///
     /// `owner` is the ownership projection of a `node` entry, from
@@ -1568,9 +1573,23 @@ impl EntryStore {
     pub fn upsert(
         &mut self,
         origin: NodeId,
+        entry: CapabilityEntry,
+        assertion: Assertion,
+        owner: Option<VerifiedOwner>,
+    ) -> Result<UpsertOutcome, EntryRefusal> {
+        self.upsert_within(origin, entry, assertion, owner, usize::MAX)
+    }
+
+    /// [`Self::upsert`] where `origin` may have `most` bytes at present, for
+    /// a reason of the caller's. What it holds stays, and nothing larger comes
+    /// in, as with [`EntryStoreLimits::max_bytes`].
+    pub fn upsert_within(
+        &mut self,
+        origin: NodeId,
         mut entry: CapabilityEntry,
         assertion: Assertion,
         owner: Option<VerifiedOwner>,
+        most: usize,
     ) -> Result<UpsertOutcome, EntryRefusal> {
         let key = (entry.kind, entry.id.clone());
         // Last writer wins first: an older assertion refuses nothing.
@@ -1626,6 +1645,8 @@ impl EntryStore {
                 would_hold: would_bytes,
                 max: limits.max_bytes_per_origin,
             })
+        } else if bytes > old_bytes && would_bytes > most {
+            Some(EntryRefusal::StoreFull { max: most })
         } else if bytes > old_bytes && self.bytes - old_bytes + bytes > limits.max_bytes {
             Some(EntryRefusal::StoreFull {
                 max: limits.max_bytes,

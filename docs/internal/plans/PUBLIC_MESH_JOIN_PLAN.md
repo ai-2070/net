@@ -181,7 +181,27 @@ itself. The session authenticates neither.
 | A member could not start again with an expired descriptor. | It can; newcomers are refused. | `a_member_starts_again_after_its_descriptor_expired` |
 | With several hubs, a dead direct address left the relay no time. | The direct attempt gets half of a hub's share, and later rounds give each hub 10 s. | `a_short_wait_still_reaches_a_hub_through_its_relay` |
 | Node and Python could not join through a relay. | `nat-traversal` reaches the SDK. | does not compile otherwise |
-| The gateway proved its identity again on every call. | Once for each session. A proof that failed is offered again after 30 s. | `an_identity_is_proven_once_for_each_session` |
+| The gateway proved its identity again on every call. | Once for each session. A proof that failed is offered again after 30 s. | `an_identity_is_proven_again_to_a_provider_that_forgot` |
+
+**Fixed after a third review**, 2026-12-30.
+
+| What went wrong | Fix | Witness |
+|---|---|---|
+| `wrap --public` took a secret in the value of an `--env`, and a token alone in an address. | Values are looked at like arguments, and every address in them. Over HTTP anything before the `@` counts. | `a_public_server_shows_no_credential` |
+| A hub with an IPv6 address listened on IPv4, and a member did not call it from IPv6. | Both bind by the address of the hub. | `an_ipv6_hub_is_reached_without_a_bind_option` |
+| A provider that heard nothing for a while forgot who a caller is, and the caller did not say it again. | `prove_identity_to` always proves. The gateway does it again when it is refused as unknown, at most every 30 s. | `an_identity_can_be_proven_again_on_the_same_session` |
+| A member asked for a new descriptor at the address it first joined from. | At the last one that it was given. | `a_member_remembers_where_its_descriptor_moved_to` |
+| A long-lived announcement outweighed a newer one that named another hub. | They are ordered by when they were made. | `what_a_node_said_last_about_its_hubs_counts_until_it_expires` |
+| An announcement for decades kept its place among the publishers. | A day at most. | `nobody_is_a_publisher_for_longer_than_a_day` |
+| One sender used up the handshakes that a hub passes on to a member. | 8 a second from one address to one node, of 64. The answer to one that was passed on does not count. | unit tests in `carried.rs` |
+| A flood of forged addresses kept out newcomers behind a hub. | What comes through hubs has a budget of its own. | `a_flood_leaves_room_for_newcomers_behind_a_hub` |
+| One IPv6 customer has many /64s. | A /56 has 4 times the share of a /64, and a /48 8 times. Also for publishers, their bytes and passed-on handshakes. | `an_ipv6_customer_with_many_networks_does_not_fill_a_node` |
+| Sixteen addresses filled the store of capabilities. | 2 MiB for each address, of 256. | `the_publishers_of_one_source_share_its_bytes` |
+| The first 64 hubs that a member heard of kept out all later ones. | One that was never reached gives way after ten minutes. | `many_new_hubs_come_after_the_one_that_works_and_survive_a_restart` |
+| A copied handshake opened a session at a node that was restarted. | The proof of a node id is dated, and good for five minutes. | `a_copy_of_an_old_handshake_opens_nothing_after_a_restart` |
+| `attach` went on believing every hub that it remembered. | Only the one it is attached to, and those that were chosen. | read |
+| `up --private --join` took the key of an open mesh. | Refused before the invite is redeemed. | `a_private_mesh_takes_no_public_key_and_no_shared_identity` |
+| A call that timed out made room for another while the server still worked on it. | It counts until the server answers, or for another 60 s. | `a_call_that_was_given_up_is_held_until_the_server_answers` |
 
 What remains:
 
@@ -190,6 +210,16 @@ What remains:
   connected loses the connection.
 - Somebody who forges the address of a member's hub can delay *new* sessions that
   come to that member through the hub. Existing ones and direct ones go on.
+- Whoever holds an IPv6 /48 can answer cookies from very many addresses, and with
+  that use up the half of the handshake budget that is kept for newcomers.
+- A copy of a handshake that is less than five minutes old opens a dead session in
+  its owner's name at a node that was just restarted. It ends when the owner
+  connects. The clocks of two nodes on an open mesh may differ by five minutes.
+- A server that works on a call for more than 60 s after it was given up is asked
+  for more than 16 at once.
+- A hub that listens on IPv6 does not call hubs at IPv4 addresses, or the reverse.
+  A name with both kinds of address gets past that; so does a third hub that both
+  can reach.
 - A program that uses the SDK and reads events keeps up to 64 MiB of them, from
   anybody. `inbound_queue_bytes(0)` closes the queue.
 

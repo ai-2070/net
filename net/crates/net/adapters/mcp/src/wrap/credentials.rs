@@ -187,6 +187,12 @@ pub fn check_public(
 ) -> Result<(), ClassifyError> {
     let seen = secret_env(env.envs)
         .map(|key| format!("--env {key}"))
+        .or_else(|| {
+            env.envs.iter().find_map(|(key, value)| {
+                let seen = secret_value(value)?;
+                Some(format!("--env {key} with {seen}"))
+            })
+        })
         .or_else(|| secret_arg(env.args))
         .or_else(|| {
             is_known_external_api(env.program, env.args)
@@ -240,12 +246,15 @@ fn is_secret_name(name: &str) -> bool {
 
 /// The first argument that carries a secret. Never repeats the secret itself.
 fn secret_arg(args: &[String]) -> Option<String> {
-    args.iter().find_map(|arg| {
-        secret_option(arg)
-            .or_else(|| secret_address(arg))
-            .or_else(|| secret_header(arg))
-            .or_else(|| secret_assignment(arg))
-    })
+    args.iter()
+        .find_map(|arg| secret_option(arg).or_else(|| secret_value(arg)))
+}
+
+/// A secret in an argument or in the value of an environment variable.
+fn secret_value(text: &str) -> Option<String> {
+    secret_address(text)
+        .or_else(|| secret_header(text))
+        .or_else(|| secret_assignment(text))
 }
 
 /// An option named for a secret, whose value may be the next argument.
@@ -255,13 +264,18 @@ fn secret_option(arg: &str) -> Option<String> {
     is_secret_name(name.trim_start_matches('-')).then(|| format!("the option -{name}"))
 }
 
-/// An address with a password in it.
+/// An address with a password in it. Over HTTP, whatever is before the `@` is
+/// one: tokens are often given alone, and nobody needs a user name there.
 fn secret_address(arg: &str) -> Option<String> {
-    let (_, address) = arg.split_once("://")?;
-    let authority = address.split(['/', '?', '#']).next()?;
-    let (user, _) = authority.rsplit_once('@')?;
-    let has_password = user.contains(':');
-    has_password.then(|| "an address with a password in it".to_string())
+    let ends = |c: char| c.is_whitespace() || "/?#\"'".contains(c);
+    arg.match_indices("://").find_map(|(at, _)| {
+        let before = arg[..at].to_ascii_lowercase();
+        let http = before.ends_with("http") || before.ends_with("https");
+        let authority = arg[at + 3..].split(ends).next()?;
+        let (user, _) = authority.rsplit_once('@')?;
+        let secret = user.contains(':') || (http && !user.is_empty());
+        secret.then(|| "an address with a password or a token in it".to_string())
+    })
 }
 
 /// `Authorization: ...`, on its own or in a longer argument.
@@ -465,6 +479,18 @@ mod tests {
         assert!(check(&[], &[], Credentialed, true).is_err());
         assert!(check(&[], &[("DB_PASSWORD", "x")], NoCredentials, true).is_err());
         let secret = "hunter2";
+        for value in [
+            "postgres://me:hunter2@db/main",
+            "https://hunter2@git.example.com",
+            "Authorization: Bearer hunter2",
+            "--api-key=hunter2",
+        ] {
+            let refused = check(&[], &[("SETTING", value)], NoCredentials, true);
+            let refused = refused.expect_err(value).to_string();
+            assert!(refused.contains("SETTING") && !refused.contains(secret));
+        }
+        let address = [("HOME_PAGE", "https://a.example/@me?q=a:b")];
+        assert_eq!(check(&[], &address, NoCredentials, true), Ok(()));
         for args in [
             &["--token"][..],
             &["--API_KEY=hunter2"],
@@ -481,6 +507,10 @@ mod tests {
             &["-H", "X-Api-Key: hunter2"],
             &["-H", "Cookie: id=hunter2"],
             &["--auth", "Bearer hunter2"],
+            &["https://hunter2@git.example.com/x.git"],
+            &["git+HTTPS://hunter2@git.example.com/x.git"],
+            &["http://a.example/ postgres://me:hunter2@db/main"],
+            &["--mirrors=http://a.example,https://hunter2@b.example"],
             &["é: ü", "Tökén-é: x", "api-key: hunter2"],
         ] {
             let refused = ok(args).expect_err(&args.join(" ")).to_string();
@@ -489,6 +519,7 @@ mod tests {
         for args in [
             &["run", "-e", "CITY=Oslo", "-p", "8080:80", "image"][..],
             &["--header", "Accept: application/json"],
+            &["ssh://git@git.example.com/x.git", "http://a.example/@me"],
             &[
                 "--endpoint=http://localhost:8080/?q=a:b",
                 "C:\\data",

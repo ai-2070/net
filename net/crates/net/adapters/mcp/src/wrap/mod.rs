@@ -44,7 +44,7 @@ pub use descriptor::{
     lower_tool, schema_hash, schema_hash_key, LoweredTool, LoweringContext, Substitutability,
 };
 pub use invoke::{
-    OwnerScope, ToolInvoker, WrapInvokeHandler, ERR_BUSY, ERR_DELEGATION, ERR_POLICY,
+    CallHold, OwnerScope, ToolInvoker, WrapInvokeHandler, ERR_BUSY, ERR_DELEGATION, ERR_POLICY,
 };
 pub use policy::{AllowAllPolicy, InvokePolicy, PolicyContext, PolicyDecision};
 pub use public::PublicLimits;

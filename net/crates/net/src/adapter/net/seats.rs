@@ -3,7 +3,8 @@
 //!
 //! An identity costs nothing there, so sessions are counted by what a stranger
 //! cannot make up as easily: the address the handshake came from. One source
-//! is an IPv4 address or an IPv6 /64. Whoever comes through a hub this node
+//! is an IPv4 address or an IPv6 /64, and the /56 and the /48 around that have
+//! limits too ([`Tally`]). Whoever comes through a hub this node
 //! chose counts toward the total only: the hub has its own limits, and all its
 //! members share its address.
 //!
@@ -28,7 +29,7 @@ pub(super) const MEMBER_SESSIONS: usize = 1_024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Source {
     V4([u8; 4]),
-    /// The /64, which is what one subscriber is given.
+    /// The /64, which is the least that one subscriber is given.
     V6([u8; 8]),
     /// An endpoint that is not an IP address.
     Endpoint(PeerAddr),
@@ -65,10 +66,62 @@ impl Source {
     }
 }
 
+/// What each source has of something, and each network it is part of. One
+/// customer may have a whole /56 or /48, so these have 4 and 8 times the share of
+/// a /64.
+#[derive(Debug, Default)]
+pub(super) struct Tally(HashMap<(Source, u8), usize>);
+
+impl Tally {
+    /// `source` and the networks around it, with how many shares each has.
+    fn nets(source: Source) -> impl Iterator<Item = ((Source, u8), usize)> {
+        let around = match source {
+            Source::V6([a, b, c, d, e, f, g, _]) => [
+                Some(((Source::V6([a, b, c, d, e, f, g, 0]), 56), 4)),
+                Some(((Source::V6([a, b, c, d, e, f, 0, 0]), 48), 8)),
+            ],
+            _ => [None, None],
+        };
+        std::iter::once(((source, 64), 1)).chain(around.into_iter().flatten())
+    }
+
+    /// How much more `source` may have where an address may have `each`.
+    pub(super) fn room(&self, source: Source, each: usize) -> usize {
+        let each = source.share(each);
+        let left = Self::nets(source).map(|(net, shares)| {
+            let held = self.0.get(&net).copied().unwrap_or(0);
+            each.saturating_mul(shares).saturating_sub(held)
+        });
+        left.min().unwrap_or(0)
+    }
+
+    pub(super) fn add(&mut self, source: Source, n: usize) {
+        for (net, _) in Self::nets(source).filter(|_| n > 0) {
+            *self.0.entry(net).or_default() += n;
+        }
+    }
+
+    pub(super) fn sub(&mut self, source: Source, n: usize) {
+        for (net, _) in Self::nets(source) {
+            if let Some(held) = self.0.get_mut(&net) {
+                *held = held.saturating_sub(n);
+                if *held == 0 {
+                    self.0.remove(&net);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct Taken {
     total: usize,
-    by_source: HashMap<Source, usize>,
+    by_source: Tally,
 }
 
 /// The seats of one node. Clones share them.
@@ -97,11 +150,10 @@ impl Seats {
             return None;
         }
         if let Some(source) = source {
-            let held = taken.by_source.get(&source).copied().unwrap_or(0);
-            if !replaces && held >= source.share(self.per_source) {
+            if !replaces && taken.by_source.room(source, self.per_source) == 0 {
                 return None;
             }
-            taken.by_source.insert(source, held + 1);
+            taken.by_source.add(source, 1);
         }
         taken.total += 1;
         Some(Seat {
@@ -111,9 +163,9 @@ impl Seats {
     }
 
     #[cfg(test)]
-    fn count(&self) -> (usize, usize) {
+    fn is_unused(&self) -> bool {
         let taken = self.taken.lock();
-        (taken.total, taken.by_source.len())
+        taken.total == 0 && taken.by_source.is_empty()
     }
 }
 
@@ -127,12 +179,8 @@ impl Drop for Seat {
     fn drop(&mut self) {
         let mut taken = self.taken.lock();
         taken.total -= 1;
-        let Some(source) = self.source else { return };
-        if let Some(held) = taken.by_source.get_mut(&source) {
-            *held -= 1;
-            if *held == 0 {
-                taken.by_source.remove(&source);
-            }
+        if let Some(source) = self.source {
+            taken.by_source.sub(source, 1);
         }
     }
 }
@@ -164,6 +212,26 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv6_customer_with_many_networks_does_not_fill_a_node() {
+        let seats = Seats::new(2, 1_000);
+        let from = |nets: std::ops::Range<u32>, prefix: &str| {
+            let nets = nets.flat_map(|n| [n, n, n]);
+            let taken = nets.filter_map(|n| {
+                let [_, _, high, low] = n.to_be_bytes();
+                seats.take(at(&format!("[{prefix}:{high:x}{low:02x}::1]:1")), false)
+            });
+            taken.collect::<Vec<_>>()
+        };
+        let one = from(0..200, "2001:db8:1");
+        assert_eq!(one.len(), 2 * 4, "a /56");
+        let more = from(0x100..0x1000, "2001:db8:1");
+        assert_eq!(one.len() + more.len(), 2 * 8, "a /48");
+        assert_eq!(from(0..1, "2001:db8:2").len(), 2, "somebody else");
+        drop((one, more));
+        assert!(seats.is_unused());
+    }
+
+    #[test]
     fn an_ipv6_subscriber_is_one_source_and_a_mapped_address_is_ipv4() {
         assert_eq!(at("[2001:db8:0:1::1]:1"), at("[2001:db8:0:1:ffff::2]:2"));
         assert_ne!(at("[2001:db8:0:1::1]:1"), at("[2001:db8:0:2::1]:1"));
@@ -178,6 +246,6 @@ mod tests {
         assert!(seats.take(None, true).is_some(), "a member renews its keys");
         drop(held);
         drop(seats.take(at("192.0.2.1:1"), false).unwrap());
-        assert_eq!(seats.count(), (0, 0));
+        assert!(seats.is_unused());
     }
 }

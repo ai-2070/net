@@ -400,7 +400,14 @@ impl Selected {
             Ok(_)
             | Err(OpenMeshError::Descriptor(
                 DescriptorError::Rollback { .. } | DescriptorError::Expired { .. },
-            )) => Ok(join),
+            )) => {
+                // A later start asks for it by this address when it does not
+                // answer.
+                if let Some(source) = &self.source {
+                    join.set_source(source).map_err(|e| in_join(state, e))?;
+                }
+                Ok(join)
+            }
             Err(e @ OpenMeshError::Descriptor(_)) => Err(refused(format!(
                 "{} belongs to another mesh: {e}",
                 state.display()
