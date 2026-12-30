@@ -40,8 +40,9 @@ async fn a_browsers_exemption_does_not_cover_whom_it_relays() {
         })
     };
     ctx.addr_to_node.insert(at(1), BROWSER);
-    let check =
-        |source, peer| MeshNode::check_routed_initiator(source, peer, None, b"", &ctx).map(|_| ());
+    let check = |source, peer| {
+        MeshNode::check_routed_initiator(source, peer, Ok(()), None, b"", &ctx).map(|_| ())
+    };
     assert_eq!(check(at(1), BROWSER), Ok(()));
     assert_eq!(check(at(1), EXPELLED), Err(Refusal::NoProof));
     // An endpoint that nobody owns vouches for nobody.
