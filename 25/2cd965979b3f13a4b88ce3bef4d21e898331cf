@@ -1,0 +1,57 @@
+net/crates/net/sdk/tests/enrollment_relay.rs
+  s_778d92749f7a73::t_3ce3cbc29fb4d9 342-371
+net/crates/net/bindings/python/src/enrollment.rs
+  s_778d92749f7a73::t_ee209c32b051e6 48-54
+net/crates/net/adapters/mcp/src/wrap/credentials.rs
+  s_778d92749f7a73::t_baedc4852b595d 166-171,174-176,207-208,222-241,244-270,276,278-297,467-491,497-500
+  s_778d92749f7a73::t_ee209c32b051e6 271-275,277,492-496
+net/crates/net/cli/src/commands/lifecycle.rs
+  s_778d92749f7a73::t_2d0de23caf0604 3379-3381,3383-3385,3423-3434
+net/crates/net/cli/src/commands/open_mesh.rs
+  s_778d92749f7a73::t_baedc4852b595d 22-24
+  s_778d92749f7a73::t_2d0de23caf0604 91,99,111-113
+  s_778d92749f7a73::t_ee209c32b051e6 92-98
+net/crates/net/sdk/src/enrollment/local.rs
+  s_778d92749f7a73::t_2d0de23caf0604 174-210,220,224-228,231-234,236-239,258,262-264,266-268,270-299,304,311-319,335-337,340-347,352,386,541-548
+  s_778d92749f7a73::t_baedc4852b595d 49-50
+net/crates/net/tests/public_stranger.rs
+  s_778d92749f7a73::t_ee209c32b051e6 20,360-381,383-385,387-393,396-397,401-449
+  s_778d92749f7a73::t_d2e3dcf12ed094 382,386,394-395,398-400
+net/crates/net/bindings/node/Cargo.toml
+  s_778d92749f7a73::t_2d0de23caf0604 81-83
+net/crates/net/sdk/src/enrollment/attach.rs
+  s_778d92749f7a73::t_2d0de23caf0604 22,26-28,84-85,352-356,463
+net/crates/net/src/adapter/net/mesh_rpc.rs
+  s_778d92749f7a73::t_2d0de23caf0604 10087-10095
+net/crates/net/adapters/mcp/src/serve/mesh_gateway.rs
+  s_778d92749f7a73::t_2d0de23caf0604 159-161,189,380-386,388-395
+  s_778d92749f7a73::t_baedc4852b595d 60-62
+net/crates/net/cli/tests/open_mesh.rs
+  s_778d92749f7a73::t_3ce3cbc29fb4d9 10,151-173,272-278,944-948,1106-1116,1118-1171,1173-1209,1212-1220,1222
+  s_778d92749f7a73::t_1dda3fe2391e61 174-175,177-179,1117,1172,1210-1211,1221
+  s_778d92749f7a73::t_ad07b5695e303b 176
+net/crates/net/bindings/python/Cargo.toml
+  s_778d92749f7a73::t_2d0de23caf0604 115-117
+net/crates/net/bindings/node/src/enrollment.rs
+  s_778d92749f7a73::t_ee209c32b051e6 56-62
+docs/internal/plans/PUBLIC_MESH_JOIN_PLAN.md
+  s_778d92749f7a73::t_8db855194c6e7f 172-185
+net/crates/net/src/adapter/net/mesh.rs
+  s_778d92749f7a73::t_58ba87e278be27 26955-26967,45249,45251
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "252cd965979b3f13a4b88ce3bef4d21e898331cf",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
