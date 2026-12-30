@@ -158,7 +158,7 @@ itself. The session authenticates neither.
 | Take the node id of a member that is not connected, which cut the member off there. | A handshake that does not prove its node id is refused. | `nobody_gets_in_under_the_id_of_another`, `a_copied_handshake_does_not_keep_its_owner_out` |
 | Draw routes to itself. | A node believes only the hubs it chose, and its colleagues. | `a_node_hears_of_others_only_from_a_hub_it_chose` |
 | Send traffic through an ordinary member. | Only hubs carry, and a member between two members of its own organization. | `a_member_carries_only_from_one_colleague_to_another` |
-| Have a node send UDP packets to an address of the stranger's choice. | Introductions count only from a chosen hub or a colleague, and only for the address that the other node signed. | read, not run |
+| Have a node send UDP packets to an address of the stranger's choice. | Introductions count only from a chosen hub or a colleague, and only for the address that the other node signed. | `on_an_open_mesh_only_a_chosen_hub_introduces_to_a_signed_address` |
 
 **Fixed since**, by parts 3 and 4 of the design, on open meshes only.
 
@@ -357,10 +357,10 @@ whose guard was "needs the PSK". Each surface is refused, closed by default for
 a node in an open domain, or recorded as a decision.
 *Proof:* a new `tests/public_stranger.rs`, pinned in `ci.yml`, with one inverse
 mutation per surface that turns it red.
-*Built in part:* the two holes that let a stranger run or read something are fixed,
-each with an inverse mutation that turns its test red. The other surfaces are
-recorded in "What a stranger can do", most of them from reading. They still need
-their tests, and the open ones their fixes.
+*Built:* every hole that was found is fixed, each with a test ("What a stranger can
+do"). *Not done:* the surfaces listed there as closed are mostly closed by reading,
+and still need tests of their own. The memory that 10,000 identities take on a hub
+has not been measured; the limits are counts and sizes that follow from the code.
 
 **Slice 2: the descriptor.** A descriptor type in `net-mesh-sdk`: sign, verify,
 encode, serial rollback refusal, expiry. The offline CLI verbs.
