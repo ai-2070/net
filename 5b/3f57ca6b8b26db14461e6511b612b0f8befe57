@@ -1,0 +1,113 @@
+net/crates/net/leaf/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 3
+net/crates/net/integrations/hermes/tests/real_hermes_loader_check.py
+  s_778d92749f7a73::t_74192b1616014e 92
+net/crates/net/payments/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 43,47,52,183
+.claude/skills/net-payments/SKILL.md
+  s_778d92749f7a73::t_74192b1616014e 8
+.github/workflows/release-crates.yml
+  s_778d92749f7a73::t_74192b1616014e 54
+net/crates/net/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 31,278,460
+net/crates/net/bindings/python/python/net/__init__.py
+  s_778d92749f7a73::t_74192b1616014e 1108
+net/crates/net/bindings/go/org-ffi/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 54,63,69,87
+net/crates/net/bindings/go/meshdb-ffi/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 36
+net/crates/net/bindings/node/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 219-220,222,227
+net/crates/net/deck/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 20,86
+net/crates/net/sdk-py/pyproject.toml
+  s_778d92749f7a73::t_74192b1616014e 10,31
+net/crates/net/cli/python/pyproject.toml
+  s_778d92749f7a73::t_74192b1616014e 12
+net/crates/net/bindings/go/compute-ffi/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 55,59
+net/crates/net/bindings/node/package.json
+  s_778d92749f7a73::t_74192b1616014e 3
+net/crates/net/bindings/python/pyproject.toml
+  s_778d92749f7a73::t_74192b1616014e 10
+net/crates/net/browser-ts/package.json
+  s_778d92749f7a73::t_74192b1616014e 3
+net/crates/net/cli/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 44,47,66,163
+net/crates/net/cli/npm/package.json
+  s_778d92749f7a73::t_74192b1616014e 3,32-39
+net/crates/net/deck/npm/package.json
+  s_778d92749f7a73::t_74192b1616014e 3,32-39
+net/crates/net/sdk/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 26,52,199
+net/crates/net/sdk-ts/package.json
+  s_778d92749f7a73::t_74192b1616014e 3,57
+net/crates/net/bindings/go/meshos-ffi/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 32
+net/crates/net/bindings/go/rpc-ffi/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 45
+net/crates/net/bindings/go/mcp-ffi/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 36-37
+.claude/skills/net-event-bus/SKILL.md
+  s_778d92749f7a73::t_74192b1616014e 8
+net/crates/net/bindings/python/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 253-254,256,259
+net/crates/net/fuzz/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 41,44
+net/crates/net/sdk-py/src/net_sdk/__init__.py
+  s_778d92749f7a73::t_74192b1616014e 640
+net/crates/net/bindings/go/deck-ffi/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 33
+net/crates/net/bindings/go/net-ffi/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 67,82-88
+.claude/skills/net-browser/SKILL.md
+  s_778d92749f7a73::t_74192b1616014e 8
+net/crates/net/deck/python/pyproject.toml
+  s_778d92749f7a73::t_74192b1616014e 11
+net/crates/net/adapters/mcp/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 52
+net/crates/net/aggregator-daemon/Cargo.toml
+  s_778d92749f7a73::t_74192b1616014e 22,29
+net/crates/net/integrations/hermes/requirements.txt
+  s_778d92749f7a73::t_74192b1616014e 4
+net/crates/net/Cargo.lock
+  s_778d92749f7a73::t_2f4606db5bb23c 3424,3447,3487,3502,3522,3534,3549,3562,3622,3648,3700,3709,3734,3746,3757,3783,3797,3832,3858
+net/crates/net/bindings/python/uv.lock
+  s_778d92749f7a73::t_eb5df310a729ec 37
+net/crates/net/examples/browser-demo/host/Cargo.lock
+  s_778d92749f7a73::t_8971ae8a4d03c7 1636,1684,1725
+net/crates/net/examples/gpu-federation/Cargo.lock
+  s_778d92749f7a73::t_acfc6c4ea6701b 1208,1255,1273,1278
+net/crates/net/fuzz/Cargo.lock
+  s_778d92749f7a73::t_7ea71492e4b1a4 1150,1198
+net/crates/net/guards/fixtures_off_probe/Cargo.lock
+  s_778d92749f7a73::t_4a5613b795f751 824,878
+net/crates/net/guards/org_api_probe/Cargo.lock
+  s_778d92749f7a73::t_053d55cfff0074 864,920,938,943
+net/crates/net/leaf/Cargo.lock
+  s_778d92749f7a73::t_5651836d8e647d 712,738
+net/crates/net/tests/feature_consumer/Cargo.lock
+  s_778d92749f7a73::t_e2242f12bf60a8 1218,1274
+net/crates/net/tests/natsim/browser/Cargo.lock
+  s_778d92749f7a73::t_3fd2e631450d6e 1635,1683,1724
+net/crates/net/tests/rtc_browser/leaf/Cargo.lock
+  s_778d92749f7a73::t_d0b05a49607ebf 492
+net/crates/net/tests/rtc_browser/runner/Cargo.lock
+  s_778d92749f7a73::t_76e1f8b7671488 1655,1703,1727,1768
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5b3f57ca6b8b26db14461e6511b612b0f8befe57",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
