@@ -1255,6 +1255,53 @@ fn guarded_request(
     (events.pop().expect("its headers came first"), whole)
 }
 
+/// The proof of a large request has to be good when the request begins to
+/// arrive. How long the rest takes is up to the link.
+///
+/// RED when it had to be good at the end: a caller with a slow uplink could not
+/// send a large request at all.
+#[tokio::test]
+async fn a_large_request_may_take_longer_than_its_proof_is_good_for() {
+    let (caller, server) = connected_pair(true).await;
+    let org = OrgKeypair::from_bytes([0x42; 32]);
+    let _dir = adopt(&server, &caller, &org).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let serve = server
+        .serve_rpc_protected(
+            "guarded",
+            Arc::new(SizedHandler(calls.clone())),
+            OrgAdmission::OwnerDelegated,
+            Arc::new(|_| true),
+        )
+        .unwrap();
+    // Subscribes the caller to the service's replies.
+    let options = CallOptions::default();
+    let small = caller.call(server.node_id(), "guarded", Bytes::new(), options);
+    small.await.unwrap_err();
+
+    let inbound = InboundFragments::default();
+    let pending = caller.rpc_client_pending_arc();
+    for (call_id, began_ago, status) in [
+        (7, 4, RpcStatus::Ok),
+        // It had expired before the first packet came.
+        (8, 0, RpcStatus::AdmissionDenied),
+    ] {
+        let expired = std::time::SystemTime::now() - Duration::from_secs(1);
+        let began = Instant::now() - Duration::from_secs(began_ago);
+        let pair = (&*caller, &*server);
+        let (head, whole) = guarded_request(pair, &org, &inbound, call_id, expired, began);
+        let answer = pending.register(call_id, server.node_id());
+        assert!(serve.inject_inbound_for_test(head));
+        assert!(serve.inject_inbound_for_test(whole));
+        let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+        let answer = answer.expect("the call is answered").unwrap();
+        assert_eq!(answer.status, status, "began {began_ago} s ago");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    caller.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
 /// A caller outside the subnets a service takes calls from is refused on the
 /// headers too, whatever else is in order.
 ///

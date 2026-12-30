@@ -67,6 +67,7 @@ impl ByteBudget {
                 bytes,
             })),
             refused: Arc::default(),
+            began: Instant::now(),
         })
     }
 }
@@ -100,9 +101,15 @@ pub struct HeldBytes {
     /// Whether the request was refused on its headers. Shared by the headers
     /// and the whole request, which may already be queued behind them.
     refused: Arc<AtomicBool>,
+    /// When its first packet came. The same for the headers and the whole.
+    began: Instant,
 }
 
 impl HeldBytes {
+    pub(crate) fn began(&self) -> Instant {
+        self.began
+    }
+
     /// The service answered this request with a refusal: it must not run.
     pub(crate) fn refuse(&self) {
         self.refused.store(true, Ordering::Release);
@@ -234,12 +241,13 @@ impl InboundFragments {
             // The rest of an item that was given up.
             Entry::Vacant(_) if header.offset != 0 => return Step::Wait,
             Entry::Vacant(entry) => {
-                let Some(claim) = self.arriving.claim(call.0, header.total as usize) else {
+                let Some(mut claim) = self.arriving.claim(call.0, header.total as usize) else {
                     return Step::Refused {
                         busy: true,
                         why: "too many large items are arriving",
                     };
                 };
+                claim.began = now;
                 let assembly = match Assembly::open(frame, &header, &slice) {
                     Ok(assembly) => assembly,
                     Err(error) => return refused(error),
@@ -264,6 +272,7 @@ impl InboundFragments {
                 };
             };
             held.refused = Arc::clone(&claim.refused);
+            held.began = claim.began;
             drop(claim);
             return Step::Whole(assembly.into_frame(), held);
         }
@@ -278,6 +287,7 @@ impl InboundFragments {
                 let held = HeldBytes {
                     _claim: None,
                     refused: Arc::clone(&partial.claim.refused),
+                    began: partial.claim.began,
                 };
                 Step::Head(head, held)
             }

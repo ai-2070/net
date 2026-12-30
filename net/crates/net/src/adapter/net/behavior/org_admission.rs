@@ -53,6 +53,8 @@
 //! and maps [`AdmissionDenied`] to `RpcStatus::AdmissionDenied`
 //! (0x0009).
 
+use std::time::{Duration, Instant};
+
 use super::admission_clock::ClockSample;
 use super::org::OrgId;
 use super::org_admission_replay::{AdmissionReplayGuard, ReplayOutcome, ReplayPrincipal};
@@ -463,6 +465,10 @@ pub struct AdmissionContext<'a> {
     /// The credentials whose signatures this provider has already verified.
     /// `None` verifies every signature on every call.
     pub verified: Option<&'a VerifiedCredentials>,
+    /// When the first packet of a request larger than one packet came. Its
+    /// proof has to be good at that moment, not once the rest is here. `None`
+    /// for a request that came in one packet.
+    pub request_began: Option<Instant>,
 }
 
 /// See [`AdmissionContext::revocation_freshness`].
@@ -479,6 +485,12 @@ impl<'a> AdmissionContext<'a> {
     /// those that verify.
     pub fn with_verified(mut self, verified: &'a VerifiedCredentials) -> Self {
         self.verified = Some(verified);
+        self
+    }
+
+    /// Hold the proof's expiry against the moment the request began to arrive.
+    pub fn with_request_began(mut self, began: Option<Instant>) -> Self {
+        self.request_began = began;
         self
     }
 
@@ -519,6 +531,7 @@ impl<'a> AdmissionContext<'a> {
             skew_secs,
             revocation_freshness: None,
             verified: None,
+            request_began: None,
         }
     }
 }
@@ -1041,11 +1054,26 @@ fn verify_credentials(
             return Err(AdmissionDenied::CapabilityGrantRevoked);
         }
     }
+    // The proof is signed before the request is sent, so it is held against the
+    // moment the request began to arrive: how long a large one takes is up to
+    // the link. But the replay guard forgets a call `MAX_TOKEN_CLOCK_SKEW_SECS`
+    // after its proof expired (step 10), and nothing is admitted from then on,
+    // or a second copy that arrives slowly enough would run again.
+    let took = ctx.request_began.map_or(Duration::ZERO, |began| {
+        clock.monotonic.saturating_duration_since(began)
+    });
+    let took_ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    let began_ns = clock.wall_ns.saturating_sub(took_ns);
     match &proof {
-        DecodedProof::Unary(p) => p.check_expiry_at(clock.wall_ns, ctx.skew_secs),
-        DecodedProof::Stream(p) => p.check_expiry_at(clock.wall_ns, ctx.skew_secs),
+        DecodedProof::Unary(p) => p.check_expiry_at(began_ns, ctx.skew_secs),
+        DecodedProof::Stream(p) => p.check_expiry_at(began_ns, ctx.skew_secs),
     }
     .map_err(|_| AdmissionDenied::ProofExpired)?;
+    let (_, _, _, expires_ns, _) = proof.parts();
+    let forgotten_ns = MAX_TOKEN_CLOCK_SKEW_SECS.saturating_mul(1_000_000_000);
+    if clock.wall_ns >= expires_ns.saturating_add(forgotten_ns) {
+        return Err(AdmissionDenied::ProofExpired);
+    }
 
     Ok(proof)
 }
@@ -1221,6 +1249,7 @@ mod tests {
             skew_secs: 0,
             revocation_freshness: None,
             verified: None,
+            request_began: None,
         }
     }
 
@@ -1270,6 +1299,7 @@ mod tests {
             skew_secs: 0,
             revocation_freshness: None,
             verified: None,
+            request_began: None,
         }
     }
 
@@ -1289,6 +1319,7 @@ mod tests {
             skew_secs: 0,
             revocation_freshness: None,
             verified: None,
+            request_began: None,
         }
     }
 
@@ -2288,6 +2319,44 @@ mod tests {
             monotonic: base + horizon + Duration::from_secs(1),
         };
         assert!(verify_org_admission(&ctx, &[&bytes], &replay, past, || true, |_| true).is_ok());
+    }
+
+    /// The proof of a large request is held against the moment its first packet
+    /// came, and that opens no second use of it: a call is never admitted once
+    /// the replay guard may have forgotten it.
+    #[test]
+    fn a_large_request_is_judged_by_when_it_began_and_runs_once() {
+        let floors = empty_floors();
+        let proof = cross_org_proof();
+        let bytes = proof.encode().expect("encode");
+        let base = ClockSample::now().monotonic + Duration::from_secs(1_000);
+        // `secs` after the proof expired.
+        let at = |secs: u64| ClockSample {
+            wall_ns: proof.proof_expires_at_unix_ns + secs * 1_000_000_000,
+            monotonic: base + Duration::from_secs(secs),
+        };
+        let replay = AdmissionReplayGuard::with_defaults();
+        let admit = |now: u64, took: u64| {
+            let clock = at(now);
+            let began = clock.monotonic - Duration::from_secs(took);
+            let ctx = cross_org_ctx(&floors).with_request_began(Some(began));
+            let early = precheck_org_admission(&ctx, &[&bytes], clock);
+            let out = verify_org_admission(&ctx, &[&bytes], &replay, clock, || true, |_| true);
+            assert!(
+                early.is_ok() || out.is_err(),
+                "refused early, then admitted"
+            );
+            out.map(|_| ())
+        };
+        assert_eq!(admit(10, 5), Err(AdmissionDenied::ProofExpired));
+        assert_eq!(admit(10, 10), Err(AdmissionDenied::ProofExpired));
+        assert_eq!(admit(10, 15), Ok(()), "it began in time");
+
+        let kept = MAX_TOKEN_CLOCK_SKEW_SECS;
+        assert_eq!(admit(kept - 1, kept + 10), Err(AdmissionDenied::Replay));
+        for late in [kept, kept + 1] {
+            assert_eq!(admit(late, late + 10), Err(AdmissionDenied::ProofExpired));
+        }
     }
 
     /// §5 — widening `verification_skew_secs` at runtime must not re-admit a

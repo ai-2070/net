@@ -1736,6 +1736,7 @@ pub fn admit_protected_opening(
         skew_secs: facts.skew_secs,
         revocation_freshness: None,
         verified: Some(mesh.verified_credentials()),
+        request_began: inbound.held.as_ref().map(|held| held.began()),
     };
     // Revocation freshness (opt-in): an acting org named in this node's
     // policy must have signed material here no older than its max age.
@@ -2190,6 +2191,7 @@ fn precheck_protected_opening(
             skew_secs: facts.skew_secs,
             revocation_freshness: None,
             verified: Some(mesh.verified_credentials()),
+            request_began: head.held.as_ref().map(|held| held.began()),
         }
         .with_revocation_freshness(&freshness);
         precheck_org_admission(&ctx, &headers, clock)?;
