@@ -1,0 +1,21 @@
+net/crates/net/cli/tests/open_mesh.rs
+  s_778d92749f7a73::t_f40b195a3f600c 723-726
+net/crates/net/src/adapter/net/redex/disk.rs
+  s_778d92749f7a73::t_dda960d92c256f 3052-3054,3057,3062-3063
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "02d7cd02c809cf8a5bd166566cf7dcf47fa6df06",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
