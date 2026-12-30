@@ -1,0 +1,29 @@
+go/abi_stability_stream_terminals_test.go
+  s_778d92749f7a73::t_15d11a065c2a1c 50,69
+net/crates/net/bindings/python/tests/conftest.py
+  s_778d92749f7a73::t_15d11a065c2a1c 14-15,53-96,114-137,179
+net/crates/net/sdk-ts/test/store_transport.test.ts
+  s_778d92749f7a73::t_15d11a065c2a1c 9-11,23,42-64,75,122-126,134
+go/mesh_test.go
+  s_778d92749f7a73::t_15d11a065c2a1c 38-78,80-95,128
+go/mesh_rpc_construct_cancel_test.go
+  s_778d92749f7a73::t_15d11a065c2a1c 48,58
+net/crates/net/bindings/python/tests/test_stream_terminals.py
+  s_778d92749f7a73::t_15d11a065c2a1c 12-13,22
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c460e7162d45a872e230f89bab6dcc78ade59fbf",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
