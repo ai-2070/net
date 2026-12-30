@@ -3049,14 +3049,18 @@ mod tests {
     }
 
     fn tmpdir() -> PathBuf {
+        // Counted too: the clock of macOS ticks in microseconds, so tests that
+        // start together read the same time and would share a directory.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut p = std::env::temp_dir();
         p.push(format!(
-            "redex_disk_{}_{}",
+            "redex_disk_{}_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&p).unwrap();
         p

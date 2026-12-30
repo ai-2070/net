@@ -720,6 +720,10 @@ fn a_private_mesh_takes_no_public_key_and_no_shared_identity() {
         why.contains("public key of the open mesh `street`"),
         "{why}"
     );
+    // And before it used the invitation.
+    assert!(!why.contains("Joining"), "{why}");
+    let offers = other.json(&["invite", "status"]).to_string();
+    assert!(offers.contains("\"offered\""), "{offers}");
 
     let id = fx.root("id.toml");
     fx.refused(&["up", "--mesh", "home", "--private", "--identity", &id]);
