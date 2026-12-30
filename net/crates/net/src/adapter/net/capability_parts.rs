@@ -2600,7 +2600,15 @@ impl MeshNode {
                 return;
             }
         }
-        if !direct && !ctx.carriage.believes(from_node) {
+        // Also a part that has not been verified, if it says so itself.
+        let named = match ctx.public_psk {
+            true => super::hubs::named_in(&part),
+            false => None,
+        };
+        if !direct
+            && !ctx.carriage.believes_about(from_node, origin)
+            && !named.as_ref().is_some_and(|hubs| hubs.contains(&from_node))
+        {
             parts.count(|s| s.parts_binding_refused += 1);
             return;
         }
@@ -2631,6 +2639,13 @@ impl MeshNode {
         }
         if !Self::may_publish(origin, from_node, header.expiry, false, ctx) {
             return;
+        }
+        if let Some(hubs) = named {
+            let said = u64::from(header.expiry);
+            ctx.publishers.note_hubs(origin, said, hubs);
+            if !direct && !ctx.carriage.believes_about(from_node, origin) {
+                return;
+            }
         }
         // Session effects of any verified part (§1): the TOFU pin from a
         // direct one, the route to the origin from a forwarded one.

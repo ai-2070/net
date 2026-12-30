@@ -131,9 +131,34 @@ net-mesh up --mesh 'street.mesh#<ROOT_KEY>'
 
 It prints a `ready` line in which `open_mesh.attached` is `true`.
 
-**Do not put a hub on the internet yet if you need it to stay up.** Strangers
-cannot read your traffic or call your tools, but nothing limits how much of a
-hub's memory or attention one of them can take.
+## Run a hub
+
+Anybody may run a hub of an open mesh. Nobody has to approve it, and the
+descriptor does not have to list it. On a machine that others can reach:
+
+```sh
+net-mesh up --mesh '<DESCRIPTOR>#<ROOT_KEY>' --hub hub.example.org:4433
+```
+
+The node carries traffic for everybody, announces itself, and connects to the
+other hubs it hears of. Open that UDP port in your firewall. The `ready` line has
+an `open_mesh.contact`, which others can use to choose your hub:
+
+```sh
+net-mesh up --mesh '<DESCRIPTOR>#<ROOT_KEY>' --via '<CONTACT>'
+```
+
+Members that did not choose it remember it all the same, and move to it when the
+hubs of the descriptor are gone. So a mesh can outlive the people who started it.
+
+**You do not have to trust a hub.** It cannot read what it carries, speak for
+somebody else, or claim to be the way to a node that does not use it. It can see
+who talks to whom among those it carries for, and it can drop their traffic.
+
+**What a hub costs you.** It passes on whatever its members send, with no limit on
+bandwidth. Strangers get 64 sessions from one address and 16,384 in all, so they
+cannot fill its memory. A flood that fills the link itself is for your hosting
+provider to stop.
 
 ## Next
 

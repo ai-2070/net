@@ -1563,6 +1563,30 @@ pub struct UpArgs {
     /// hubs. This node then needs a hub that `--partner-org` lists.
     #[arg(long, requires = "mesh", conflicts_with_all = ["accept_non_members", "private"])]
     pub no_hub_org: bool,
+
+    /// Run a hub of the open mesh, which others reach at this public address:
+    /// it carries for everybody and announces itself. Anybody may, and nobody
+    /// has to approve it. It binds this port unless `--bind` says otherwise. A
+    /// hub that belongs to an organization also needs `--accept-non-members`
+    /// to serve strangers.
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        requires = "mesh",
+        conflicts_with = "private"
+    )]
+    pub hub: Option<String>,
+
+    /// Use this hub of an open mesh first, as its operator's `up --hub` prints
+    /// it; repeat for several. A way in when none of the listed hubs answers.
+    /// It is remembered, so once is enough.
+    #[arg(
+        long,
+        value_name = "CONTACT",
+        requires = "mesh",
+        conflicts_with = "private"
+    )]
+    pub via: Vec<String>,
 }
 
 impl UpArgs {
@@ -3362,11 +3386,21 @@ pub async fn run_up(
         }
         _ => None,
     };
+    let hub_at = super::mesh::endpoint(args.hub.clone())?;
+    if (hub_at.as_ref()).is_some_and(|at| at.as_str().len() > net::adapter::net::MAX_HUB_ADDR) {
+        return Err(invalid_args("--hub: the address is too long to announce"));
+    }
+    let via = super::open_mesh::hubs(&args.via)?;
     let source = PskSource::parse(args.psk_from.as_deref())?;
     let bind_raw = args
         .bind
         // The profile's address is for its own node, which may be running.
         .or_else(|| profile.bind.clone().filter(|_| args.mesh.is_none()))
+        // Others dial the port that the hub announces.
+        .or_else(|| {
+            let (_, port) = args.hub.as_ref()?.rsplit_once(':')?;
+            Some(format!("0.0.0.0:{port}"))
+        })
         .unwrap_or_else(|| "0.0.0.0:0".to_string());
     let bind = crate::context::parse_bind_literal(&bind_raw)?;
     let explicit_identity = args.identity.is_some();
@@ -3394,6 +3428,11 @@ pub async fn run_up(
         return Err(invalid_args(
             "this node is on an open mesh; --enroll, --join, --psk-from and --identity do not \
              apply (--private makes --mesh a private one)",
+        ));
+    }
+    if selected.is_none() && (hub_at.is_some() || !via.is_empty()) {
+        return Err(invalid_args(
+            "--hub and --via are for an open mesh; on a private one every node carries",
         ));
     }
     let private = super::open_mesh::is_private(&state);
@@ -3429,6 +3468,7 @@ pub async fn run_up(
         let token = super::enrollment::read_token(raw).await?;
         if !super::enrollment::is_joined_by(&state, token.as_str()) {
             let join = super::enrollment::JoinArgs {
+                via: Vec::new(),
                 token: raw.clone(),
                 state_dir: Some(state.clone()),
                 yes: args.yes,
@@ -3520,7 +3560,9 @@ pub async fn run_up(
         }
         Some(found) => {
             let identity = Identity::from_seed(secrets.seed);
-            Some(super::open_mesh::open(found, identity)?)
+            let join = super::open_mesh::open(found, identity)?;
+            super::open_mesh::use_hubs(&join, &via)?;
+            Some(join)
         }
         None => None,
     };
@@ -3603,7 +3645,11 @@ pub async fn run_up(
         .announce_noise_key(true);
     if let Some(join) = &open_join {
         // Nothing here reads events, so strangers could only fill the queue.
-        builder = join.rules(builder).inbound_queue_bytes(0);
+        builder = match &hub_at {
+            Some(at) => join.hub_rules(builder, at),
+            None => join.rules(builder),
+        };
+        builder = builder.inbound_queue_bytes(0);
     }
     if let Some(issuer) = &subnet_issuer {
         let authority = issuer.grant().authority.clone();
@@ -3721,7 +3767,7 @@ pub async fn run_up(
     };
     let open_link = match &open_join {
         Some(join) => Some(Arc::new(
-            super::open_mesh::NodeLink::start(join, &mesh)
+            super::open_mesh::NodeLink::start(join, &mesh, hub_at)
                 .await
                 .map_err(connection_failure)?,
         )),

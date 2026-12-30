@@ -285,6 +285,7 @@ pub struct MeshBuilder {
     session_membership: SessionMembership,
     public_psk: bool,
     carry: Option<bool>,
+    hub_addr: Option<String>,
     sessions_per_source: Option<usize>,
     max_sessions: Option<usize>,
 }
@@ -334,6 +335,7 @@ impl MeshBuilder {
             session_membership: SessionMembership::default(),
             public_psk: false,
             carry: None,
+            hub_addr: None,
             sessions_per_source: None,
             max_sessions: None,
         })
@@ -728,6 +730,13 @@ impl MeshBuilder {
         self
     }
 
+    /// Where others reach this hub (`host:port`), announced where the key is
+    /// public so that they find it. Only with [`Self::carry`] `true`.
+    pub fn hub_addr(mut self, addr: impl Into<String>) -> Self {
+        self.hub_addr = Some(addr.into());
+        self
+    }
+
     /// Where the key is public, the most sessions others may open to this node
     /// from one IPv4 address or IPv6 /64. Default 64. Raise it for a hub that
     /// serves many people behind one address. See
@@ -881,6 +890,7 @@ impl MeshBuilder {
             config = config.with_max_sessions(sessions);
         }
         config.carry = self.carry;
+        config.hub_addr = self.hub_addr;
         #[cfg(feature = "cortex")]
         if let Some(limits) = self.protected_call_limits {
             config = config.with_protected_call_limits(limits);

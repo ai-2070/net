@@ -32,9 +32,24 @@ pub(super) enum Source {
     V6([u8; 8]),
     /// An endpoint that is not an IP address.
     Endpoint(PeerAddr),
+    /// A hub that this node dials and did not choose, by node id, whatever its
+    /// address is.
+    Hub(u64),
 }
 
+/// How many times the share of an address a [`Source::Hub`] has. With the few
+/// that a node dials, all of them together do not fill it.
+const HUB_SHARE: usize = 8;
+
 impl Source {
+    /// This source's part of something of which an address may have `each`.
+    pub(super) fn share(self, each: usize) -> usize {
+        match self {
+            Self::Hub(_) => each.saturating_mul(HUB_SHARE),
+            _ => each,
+        }
+    }
+
     pub(super) fn of(addr: PeerAddr) -> Self {
         let PeerAddr::Udp(addr) = addr else {
             return Self::Endpoint(addr);
@@ -83,7 +98,7 @@ impl Seats {
         }
         if let Some(source) = source {
             let held = taken.by_source.get(&source).copied().unwrap_or(0);
-            if !replaces && held >= self.per_source {
+            if !replaces && held >= source.share(self.per_source) {
                 return None;
             }
             taken.by_source.insert(source, held + 1);
@@ -137,6 +152,15 @@ mod tests {
         let _b = seats.take(at("192.0.2.1:1001"), false).unwrap();
         assert!(seats.take(at("192.0.2.1:1002"), false).is_none());
         assert!(seats.take(at("192.0.2.2:1000"), false).is_some());
+    }
+
+    #[test]
+    fn a_hub_has_a_larger_share_that_still_ends() {
+        let seats = Seats::new(2, 100);
+        let held: Vec<_> = (0..50)
+            .map_while(|_| seats.take(Some(Source::Hub(1)), false))
+            .collect();
+        assert_eq!(held.len(), 2 * HUB_SHARE);
     }
 
     #[test]

@@ -20,13 +20,15 @@
 //! ```
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use net::adapter::net::behavior::enrollment_storage::{EnrollmentStorage, StorageError};
 
 use super::attach::{attach_hubs, literal_ip, outbound_bind, AttachError, AttachedHub, HubLink};
-use super::descriptor::{DescriptorError, MeshDescriptor};
+use super::descriptor::{DescriptorError, HubContact, MeshDescriptor};
+use super::hub_book::HubBook;
+use super::invite::EnrollmentEndpoint;
 use super::{fingerprint, Reader};
 use crate::error::SdkError;
 use crate::identity::{EntityId, Identity};
@@ -36,6 +38,8 @@ const MAGIC: [u8; 4] = *b"NMOJ";
 const VERSION: u16 = 1;
 const CHECKSUM_CONTEXT: &str = "net-mesh open mesh join snapshot v1";
 const MAX_SNAPSHOT_BYTES: usize = 32 * 1024;
+/// Remembered hubs that a single attempt tries after the listed ones.
+const REMEMBERED: usize = 4;
 /// Longest source address kept.
 const MAX_SOURCE_BYTES: usize = 2 * 1024;
 
@@ -64,6 +68,7 @@ pub enum OpenMeshError {
 
 /// Exclusive owner of one node's membership of one open mesh.
 pub struct OpenMeshJoin {
+    dir: PathBuf,
     storage: EnrollmentStorage,
     state: State,
 }
@@ -111,7 +116,12 @@ impl OpenMeshJoin {
             left_at: None,
         };
         let storage = EnrollmentStorage::create(dir, &encode(&state))?;
-        Ok(Self { storage, state })
+        let dir = dir.to_path_buf();
+        Ok(Self {
+            dir,
+            storage,
+            state,
+        })
     }
 
     /// Open the join in `dir`, taking its exclusive lock. Missing or corrupt
@@ -120,7 +130,12 @@ impl OpenMeshJoin {
     pub fn open(dir: &Path) -> Result<Self, OpenMeshError> {
         let storage = EnrollmentStorage::open(dir)?;
         let state = decode(&storage.read()?)?;
-        Ok(Self { storage, state })
+        let dir = dir.to_path_buf();
+        Ok(Self {
+            dir,
+            storage,
+            state,
+        })
     }
 
     /// Replace the descriptor with a newer one from the same root. Returns
@@ -197,10 +212,31 @@ impl OpenMeshJoin {
     pub fn rules(&self, builder: MeshBuilder) -> MeshBuilder {
         let builder = builder.announce_noise_key(true).public_psk(true);
         // Any other member carries only between members of its organization.
-        match self.is_hub() {
-            true => builder.carry(true),
-            false => builder,
+        let own = self.state.identity.entity_id();
+        let mut listed = self.state.descriptor.hubs().iter();
+        match listed.find(|hub| hub.entity == *own) {
+            Some(HubContact { endpoint, .. }) => match endpoint {
+                Some(addr) => self.hub_rules(builder, addr),
+                None => builder.carry(true),
+            },
+            None => builder,
         }
+    }
+
+    /// [`Self::rules`] and what makes this node a hub, reached by others at
+    /// `addr`: it carries for everybody and announces itself. Anybody may run
+    /// one, and nobody has to approve it. Others believe it only about nodes that
+    /// chose it. A node that finds no other hub is one by itself.
+    pub fn hub_rules(&self, builder: MeshBuilder, addr: &EnrollmentEndpoint) -> MeshBuilder {
+        let builder = builder.announce_noise_key(true).public_psk(true);
+        builder.carry(true).hub_addr(addr.as_str())
+    }
+
+    /// Use `hub` before those of the descriptor from now on, for as long as it
+    /// answers: a way onto the mesh when none of them does.
+    pub fn use_hub(&self, hub: &HubContact) -> Result<(), OpenMeshError> {
+        let named = HubBook::open(&self.dir).name(hub, super::attach::unix_now());
+        named.map_err(|e| OpenMeshError::Storage(e.into()))
     }
 
     /// Announce a started `mesh` and attach it to the first hub that answers
@@ -212,17 +248,25 @@ impl OpenMeshJoin {
         wait: Duration,
     ) -> Result<Option<AttachedHub>, AttachError> {
         announce(mesh).await?;
-        attach_hubs(mesh.node(), self.state.descriptor.hubs(), wait).await
+        let (mut hubs, others) = HubBook::open(&self.dir).ranked();
+        hubs.extend(self.state.descriptor.hubs().iter().cloned());
+        hubs.extend(others.into_iter().take(REMEMBERED));
+        let attached = attach_hubs(mesh.node(), &hubs, wait).await?;
+        let named = mesh.node().announce_hub().await;
+        named.map_err(|e| AttachError(format!("announce: {e}")))?;
+        Ok(attached)
     }
 
     /// [`Self::attach`], and attach again whenever the hub is lost, for a node
     /// that keeps running. The first attempt gets `wait`, and so does each
     /// later one. A failed first attempt is not an error here: the link goes on
-    /// trying, and [`HubLink::state`] says why.
+    /// trying, and [`HubLink::state`] says why. It also remembers other hubs that
+    /// announce themselves, for when none of the descriptor's answers.
     pub async fn keep_attached(&self, mesh: &Mesh, wait: Duration) -> Result<HubLink, AttachError> {
         announce(mesh).await?;
         let hubs = self.state.descriptor.hubs().to_vec();
-        Ok(HubLink::start(mesh.node().clone(), hubs, wait).await)
+        let book = HubBook::open(&self.dir);
+        Ok(HubLink::start(mesh.node().clone(), hubs, book, wait).await)
     }
 
     /// Where a node that only dials out can bind to reach the hubs.

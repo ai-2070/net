@@ -6,6 +6,9 @@
 //! that left makes room for the next. Publishers are therefore counted by the
 //! address they first announced from until what they said has expired. Those a
 //! hub this node chose passes on count toward the total only.
+//!
+//! It also keeps the hubs each publisher named ([`super::hubs`]), as long as the
+//! rest of what it said.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -26,6 +29,9 @@ struct Publisher {
     until: Instant,
     tokens: f64,
     at: Instant,
+    /// When what `hubs` holds was said, by the publisher's clock.
+    said: u64,
+    hubs: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -98,7 +104,9 @@ impl Publishers {
         }
         let has_room = |ledger: &Ledger| {
             let of_source = source.and_then(|s| ledger.by_source.get(&s));
-            ledger.held.len() < self.most && of_source.copied().unwrap_or(0) < PER_SOURCE
+            ledger.held.len() < self.most
+                && of_source.copied().unwrap_or(0)
+                    < source.map_or(usize::MAX, |s| s.share(PER_SOURCE))
         };
         if !has_room(&ledger) {
             ledger.sweep(now);
@@ -114,6 +122,8 @@ impl Publishers {
             until,
             tokens: BURST - 1.0,
             at: now,
+            said: 0,
+            hubs: Vec::new(),
         };
         ledger.held.insert(origin, publisher);
         true
@@ -133,6 +143,24 @@ impl Publishers {
             return true;
         }
         self.admit(origin, source, ttl, now)
+    }
+
+    /// `origin` named `hubs` under its signature, at `said` by its clock. An
+    /// older statement does not replace a newer one, whoever plays it back.
+    pub(super) fn note_hubs(&self, origin: u64, said: u64, hubs: Vec<u64>) {
+        if let Some(publisher) = self.ledger.lock().held.get_mut(&origin) {
+            if said >= publisher.said {
+                publisher.said = said;
+                publisher.hubs = hubs;
+            }
+        }
+    }
+
+    /// Whether `origin` last said that it uses `hub`.
+    pub(super) fn uses(&self, origin: u64, hub: u64, now: Instant) -> bool {
+        let ledger = self.ledger.lock();
+        let publisher = ledger.held.get(&origin);
+        publisher.is_some_and(|p| p.until > now && p.hubs.contains(&hub))
     }
 }
 
@@ -168,6 +196,18 @@ mod tests {
         assert_eq!(made, BURST as usize);
         assert!(all.count(1, None, TTL, now), "parts have their own budget");
         assert!(all.admit(1, None, TTL, now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn what_a_node_said_last_about_its_hubs_counts_until_it_expires() {
+        let (all, now) = (Publishers::new(10), Instant::now());
+        all.note_hubs(1, 5, vec![7]);
+        assert!(!all.uses(1, 7, now), "it is no publisher yet");
+        assert!(all.admit(1, None, TTL, now));
+        all.note_hubs(1, 6, vec![8]);
+        all.note_hubs(1, 5, vec![7]);
+        assert!(all.uses(1, 8, now) && !all.uses(1, 7, now));
+        assert!(!all.uses(1, 8, now + TTL));
     }
 
     #[test]

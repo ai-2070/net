@@ -467,7 +467,7 @@ stranger could reach the tool.
 **Slice 11: anyone can run a hub.** Nobody approves one. The descriptor is first
 contact only.
 
-- *Running one:* `up --mesh <mesh> --hub --public-addr <host:port>`. The node
+- *Running one:* `up --mesh <mesh> --hub <host:port>`. The node
   carries for everybody and says in its signed announcement that it is a hub and
   where. It attaches to the descriptor's hubs like any member, and to the other
   hubs it hears of, so that no hub is needed for two others to reach each other.
@@ -475,11 +475,14 @@ contact only.
   announcement. A node takes a way to N from a hub it did not choose only when N
   itself names that hub. A hub that lies can drop what it was given to carry. It
   cannot draw anybody's traffic to itself.
-- *Using one:* a node tries the descriptor's hubs, then those it remembers, the
+- *Using one:* a node tries the hubs its user named (`--via <contact>`), then the
+  descriptor's, then those it remembers: the ones it was attached to before, the
   longest known first, so that somebody who announces a thousand hubs gets behind
-  the honest ones. It remembers them on disk, so the mesh outlives the project's
-  hubs. `--via <contact>` names one for a first join when none of the
-  descriptor's answers.
+  the honest ones. It remembers 64 on disk, so the mesh outlives the project's
+  hubs, and forgets one that did not answer three times.
+- *Between hubs:* a hub keeps a session with up to eight others and believes them
+  only about nodes that name them. Eight times what an address may have fits
+  through each.
 - *Organizations:* a node of an organization is refused by, and refuses, hubs whose
   organization it does not list. It goes on to the next one.
 

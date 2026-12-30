@@ -8,7 +8,8 @@
 //! - any other node carries only inside its own organization: both ends have to
 //!   be members of it;
 //! - a node believes the hubs it chose ([`MeshNode::trust_carrier`]) and the
-//!   members of its own organization, and nobody else about a third party.
+//!   members of its own organization about anybody, and any other hub only
+//!   about the nodes that name it ([`super::hubs`]).
 //!
 //! Belief concerns the way to a node. What a node says of itself is signed, and
 //! a session is encrypted from end to end, whoever carries it.
@@ -23,6 +24,8 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use dashmap::{DashMap, DashSet};
 
+use super::publishers::Publishers;
+use super::seats::Source;
 use super::{MembershipGate, PeerAddr, PeerInfo};
 use crate::adapter::net::behavior::fold::capability_bridge::owner_org_for;
 use crate::adapter::net::behavior::fold::{CapabilityFold, Fold};
@@ -84,6 +87,10 @@ pub(super) struct Carriage {
     carry: Option<bool>,
     /// The hubs this node chose, by node id.
     hubs: Arc<DashSet<u64>>,
+    /// The hubs it dials without having chosen them ([`Self::dials`]).
+    dialled: Arc<DashSet<u64>>,
+    /// Who named which hub.
+    publishers: Arc<Publishers>,
     attached: Arc<Attached>,
     membership: Arc<MembershipGate>,
     fold: Arc<Fold<CapabilityFold>>,
@@ -94,11 +101,14 @@ impl Carriage {
         config: &super::MeshNodeConfig,
         membership: Arc<MembershipGate>,
         fold: Arc<Fold<CapabilityFold>>,
+        publishers: Arc<Publishers>,
     ) -> Self {
         Self {
             open: config.public_psk,
             carry: config.carry,
             hubs: Arc::default(),
+            dialled: Arc::default(),
+            publishers,
             attached: Arc::default(),
             membership,
             fold,
@@ -111,6 +121,23 @@ impl Carriage {
 
     pub(super) fn distrust(&self, hub: u64) {
         self.hubs.remove(&hub);
+    }
+
+    /// `hub` is one that this node dials to reach the nodes behind it. It is
+    /// believed about those that name it only, and has a larger share than an
+    /// address, because many come through it.
+    pub(super) fn dials(&self, hub: u64, yes: bool) {
+        match yes {
+            true => self.dialled.insert(hub),
+            false => self.dialled.remove(&hub).is_some(),
+        };
+    }
+
+    /// The hubs this node chose.
+    pub(super) fn chosen(&self) -> Vec<u64> {
+        let mut hubs: Vec<u64> = self.hubs.iter().map(|hub| *hub).collect();
+        hubs.sort_unstable();
+        hubs
     }
 
     /// Whether this node carries for everybody.
@@ -155,16 +182,45 @@ impl Carriage {
         !from.is_empty() && from.into_iter().all(|node| self.serves(node))
     }
 
-    /// Whether what comes from `source` was let through by a carrier this node
-    /// believes, which has limits of its own.
-    pub(super) fn vouched(&self, source: PeerAddr, peers: &DashMap<u64, PeerInfo>) -> bool {
-        let mut at = self.attached.at(source, peers).into_iter();
-        at.any(|node| self.believes(node))
+    /// On an open mesh, the one node whose session ends at `source`.
+    pub(super) fn neighbour(
+        &self,
+        source: PeerAddr,
+        peers: &DashMap<u64, PeerInfo>,
+    ) -> Option<u64> {
+        if !self.open {
+            return None;
+        }
+        match self.attached.at(source, peers)[..] {
+            [node] => Some(node),
+            _ => None,
+        }
+    }
+
+    /// Whom to count what comes from `source` against. `None` when a carrier that
+    /// this node believes let it through, which has limits of its own.
+    pub(super) fn counts(
+        &self,
+        source: PeerAddr,
+        peers: &DashMap<u64, PeerInfo>,
+    ) -> Option<Source> {
+        let at = self.attached.at(source, peers);
+        if at.iter().any(|node| self.believes(*node)) {
+            return None;
+        }
+        let hub = at.into_iter().find(|node| self.dialled.contains(node));
+        Some(hub.map_or_else(|| Source::of(source), Source::Hub))
     }
 
     /// Whether to believe the session peer `node` about others.
     pub(super) fn believes(&self, node: u64) -> bool {
         !self.open || self.hubs.contains(&node) || self.is_colleague(node)
+    }
+
+    /// Whether to believe the session peer `node` about `origin`: also when
+    /// `origin` says itself that it is attached to `node`.
+    pub(super) fn believes_about(&self, node: u64, origin: u64) -> bool {
+        self.believes(node) || self.publishers.uses(origin, node, Instant::now())
     }
 
     /// Whether to take a way to `origin` through `from` from a pingwave.
@@ -176,8 +232,9 @@ impl Carriage {
             return true;
         }
         let announced = || self.fold.with_state(|s| s.keys_for(origin).is_some());
-        let believed =
-            self.hubs.contains(&from) || (self.is_colleague(from) && self.is_colleague(origin));
+        let believed = self.hubs.contains(&from)
+            || (self.is_colleague(from) && self.is_colleague(origin))
+            || self.publishers.uses(origin, from, Instant::now());
         believed && announced()
     }
 

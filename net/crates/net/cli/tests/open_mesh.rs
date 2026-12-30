@@ -134,6 +134,19 @@ impl Fx {
         (hub, mesh)
     }
 
+    /// Read the state of the node on `street` until `done`.
+    fn until(&self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = self.json(&["node", "status", "--mesh", "street"]);
+            if done(&status["link"]) {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "{what}: {status}");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
     fn refused(&self, args: &[&str]) -> String {
         let out = self.run(args);
         assert!(!out.status.success(), "{args:?} was accepted");
@@ -977,4 +990,74 @@ fn a_member_chooses_whose_hubs_it_uses() {
     let joined = Fx::new().run(&["join", &mesh]);
     assert!(joined.status.success(), "{}", stderr(&joined));
     assert!(!stderr(&joined).contains("organization"));
+}
+
+/// Nobody approves a hub. One that the descriptor does not list serves its own
+/// members, connects them to those of the listed hub, and keeps the mesh going
+/// when that one is gone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anybody_runs_a_hub_and_the_mesh_outlives_the_listed_one() {
+    use net::adapter::net::EntityKeypair;
+
+    let street = Fx::new();
+    let (listed, mesh) = street.hub();
+    let listed_id = listed.ready["node_id"].clone();
+    let (theirs, member, tool) = (Fx::new(), Fx::new(), Fx::new());
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = port.local_addr().unwrap().to_string();
+    drop(port);
+    let community = theirs.node(&["up", "--mesh", &mesh, "--hub", &addr]);
+    let on = &community.ready["open_mesh"];
+    assert_eq!(on["hub"], listed_id, "{on}");
+    let contact = on["contact"].as_str().unwrap().to_string();
+    let community_id = community.ready["node_id"].clone();
+
+    // A member of the listed hub hears of the other one.
+    let up = |mesh: &str| member.node(&["up", "--mesh", mesh, LOCAL[0], LOCAL[1]]);
+    let node = up(&mesh);
+    assert_eq!(node.ready["open_mesh"]["hub"], listed_id);
+    member.until("it hears of the hub", |on| on["known_hubs"] == 1);
+
+    // A tool behind the one is called from behind the other.
+    let public = ["--public", "--no-credentials", "--force"];
+    let echoes = Echo::start(&tool, &mesh, &[&public[..], &["--via", &contact]].concat()).await;
+    let caller = stranger(&mesh, EntityKeypair::generate()).await;
+    caller
+        .node()
+        .reannounce_current_capabilities()
+        .await
+        .unwrap();
+    reach(&caller, echoes.id).await;
+    echo(&caller, echoes.id).await.unwrap();
+    let _ = caller.shutdown().await;
+
+    drop(listed);
+    let moved = member.until("it moves to the other hub", |on| on["hub"] == community_id);
+    assert_eq!(moved["link"]["attached"], true, "{moved}");
+    // It is on disk, so a restart finds it too.
+    member.json(&["down", "--mesh", "street"]);
+    node.stopped();
+    let node = up("street");
+    assert_eq!(
+        node.ready["open_mesh"]["hub"], community_id,
+        "{}",
+        node.ready
+    );
+
+    // Somebody new gets in with nothing but the contact.
+    let late = Fx::new();
+    let joined = late.json(&["join", &mesh, "--via", &contact]);
+    assert_eq!(joined["hub"], community_id, "{joined}");
+}
+
+/// The flags of an open mesh do nothing on a private one, and say so.
+#[test]
+fn a_private_mesh_has_no_hubs_to_run_or_name() {
+    let fx = Fx::new();
+    let up = ["up", "--mesh", "den", "--private"];
+    let why = fx.refused(&[&up[..], &["--hub", "127.0.0.1:9"]].concat());
+    assert!(why.contains("--private"), "{why}");
+    let why = fx.refused(&["up", "--hub", "127.0.0.1:9"]);
+    assert!(why.contains("--mesh"), "{why}");
 }

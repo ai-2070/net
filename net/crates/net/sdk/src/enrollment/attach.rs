@@ -13,6 +13,7 @@ use tokio::time::Instant;
 
 use super::bundle::MeshContact;
 use super::descriptor::HubContact;
+use super::hub_book::HubBook;
 use super::invite::EnrollmentEndpoint;
 use crate::bootstrap_credential::Psk;
 use crate::identity::Identity;
@@ -169,15 +170,23 @@ pub async fn attach_hubs(
     hubs: &[HubContact],
     wait: Duration,
 ) -> Result<Option<AttachedHub>, AttachError> {
-    let deadline = Instant::now() + wait;
-    let others: Vec<_> = hubs
-        .iter()
-        .filter(|hub| hub.entity != *node.entity_id())
-        .collect();
     // Not only the one that answers: a hub also believes those that dial it.
-    for hub in &others {
+    for hub in hubs.iter().filter(|hub| hub.entity != *node.entity_id()) {
         node.trust_carrier(hub.node_id());
     }
+    attach_first(node, hubs, wait, |_, _| {}).await
+}
+
+/// [`attach_hubs`] without choosing them, telling `tried` how each attempt ended.
+async fn attach_first(
+    node: &Arc<MeshNode>,
+    hubs: &[HubContact],
+    wait: Duration,
+    mut tried: impl FnMut(&HubContact, bool),
+) -> Result<Option<AttachedHub>, AttachError> {
+    let deadline = Instant::now() + wait;
+    let others = hubs.iter().filter(|hub| hub.entity != *node.entity_id());
+    let others: Vec<_> = others.collect();
     let mut failures = Vec::new();
     for (i, hub) in others.iter().enumerate() {
         // An equal share of what is left, so that a dead hub cannot use up
@@ -185,7 +194,9 @@ pub async fn attach_hubs(
         let left = deadline.saturating_duration_since(Instant::now());
         let share = left / u32::try_from(others.len() - i).unwrap_or(u32::MAX);
         let node_id = hub.node_id();
-        match attach_hub(node, hub, share).await {
+        let attempt = attach_hub(node, hub, share).await;
+        tried(hub, attempt.is_ok());
+        match attempt {
             Ok(path) => return Ok(Some(AttachedHub { node_id, path })),
             Err(e) => failures.push(format!("hub {node_id:#x}: {e}")),
         }
@@ -201,6 +212,14 @@ const LINK_CHECK: Duration = Duration::from_secs(1);
 /// First and longest pause between attach attempts of [`HubLink`].
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// How often it writes down the hubs that announced themselves and, on a hub,
+/// connects to them.
+const LOOK_AROUND: Duration = Duration::from_secs(10);
+/// Remembered hubs tried in one attempt, after the listed ones.
+const REMEMBERED_AT_ONCE: usize = 4;
+/// Other hubs that a hub keeps a session with, beside the one it is attached to.
+const PEER_HUBS: usize = 8;
+const PEER_WAIT: Duration = Duration::from_secs(5);
 
 /// What a [`HubLink`] sees now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -212,34 +231,49 @@ pub struct HubLinkState {
     pub error: Option<String>,
     /// How often the link was lost and made again.
     pub reattaches: u64,
+    /// Hubs it remembers beside those the descriptor lists.
+    pub known_hubs: usize,
+    /// On a hub, the other hubs it has a session with to reach the nodes behind
+    /// them.
+    pub peer_hubs: usize,
 }
 
-/// Keeps a node attached to one of its hubs until dropped: when the session
-/// goes silent it tries the hubs again, in order.
+/// Keeps a node attached to a hub until dropped: when the session goes silent it
+/// tries again, first the hubs the user named, then those of the descriptor, then
+/// others it remembers. A node that is a hub also connects to those others.
 #[derive(Debug)]
 pub struct HubLink {
-    state: Arc<parking_lot::Mutex<HubLinkState>>,
-    hubs: Arc<[HubContact]>,
-    wait: Duration,
-    // `None` while paused, and for the only hub of a mesh.
+    keeper: Arc<Keeper>,
+    // `None` while paused.
     task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[derive(Debug)]
+struct Keeper {
+    state: parking_lot::Mutex<HubLinkState>,
+    listed: Vec<HubContact>,
+    book: parking_lot::Mutex<HubBook>,
+    wait: Duration,
 }
 
 impl HubLink {
     /// Try the hubs once within `wait`, then keep the link in the background.
     /// Returns after the first attempt either way; see [`Self::state`].
-    pub(super) async fn start(node: Arc<MeshNode>, hubs: Vec<HubContact>, wait: Duration) -> Self {
-        let first = attach_hubs(&node, &hubs, wait).await;
-        let alone = first == Ok(None);
-        let state = Arc::new(parking_lot::Mutex::new(HubLinkState::default()));
-        record(&state, first);
-        let link = Self {
-            state,
-            // A node that is the only hub has nobody to look for.
-            hubs: if alone { Vec::new() } else { hubs }.into(),
+    pub(super) async fn start(
+        node: Arc<MeshNode>,
+        listed: Vec<HubContact>,
+        book: HubBook,
+        wait: Duration,
+    ) -> Self {
+        let keeper = Arc::new(Keeper {
+            state: parking_lot::Mutex::default(),
+            listed,
+            book: parking_lot::Mutex::new(book),
             wait,
-            task: parking_lot::Mutex::new(None),
-        };
+        });
+        keeper.attach(&node, 0).await;
+        let task = parking_lot::Mutex::new(None);
+        let link = Self { keeper, task };
         link.resume(node);
         link
     }
@@ -256,18 +290,18 @@ impl HubLink {
     /// again after [`Self::pause`]. Needs a Tokio runtime.
     pub fn resume(&self, node: Arc<MeshNode>) {
         let mut task = self.task.lock();
-        if task.is_some() || self.hubs.is_empty() {
+        if task.is_some() {
             return;
         }
-        let (hubs, wait, state) = (self.hubs.clone(), self.wait, self.state.clone());
-        *task = Some(tokio::spawn(async move {
-            keep_attached(&node, &hubs, wait, &state).await;
-        }));
+        let keeper = self.keeper.clone();
+        *task = Some(tokio::spawn(async move { keeper.keep(&node).await }));
     }
 
     /// The link as it is now.
     pub fn state(&self) -> HubLinkState {
-        self.state.lock().clone()
+        let mut state = self.keeper.state.lock().clone();
+        state.known_hubs = self.keeper.book.lock().len();
+        state
     }
 }
 
@@ -277,52 +311,135 @@ impl Drop for HubLink {
     }
 }
 
-fn record(
-    state: &parking_lot::Mutex<HubLinkState>,
-    attempt: Result<Option<AttachedHub>, AttachError>,
-) {
-    let mut state = state.lock();
-    match attempt {
-        Ok(hub) => {
-            state.hub = hub;
-            state.error = None;
-        }
-        Err(e) => state.error = Some(e.to_string()),
-    }
+pub(super) fn unix_now() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| d.as_secs())
 }
 
-async fn keep_attached(
-    node: &Arc<MeshNode>,
-    hubs: &[HubContact],
-    wait: Duration,
-    state: &parking_lot::Mutex<HubLinkState>,
-) {
-    let mut pause = RETRY_MIN;
-    let mut was_attached = state.lock().hub.is_some();
-    loop {
-        // A dead peer keeps its table entry for a long while, so silence is
-        // what says that the link is down.
-        let up = state.lock().hub.is_some_and(|hub| {
-            node.peer_session_id(hub.node_id).is_some() && !node.peer_session_is_silent(hub.node_id)
-        });
-        if up {
-            tokio::time::sleep(LINK_CHECK).await;
-            continue;
-        }
-        state.lock().hub = None;
-        let attempt = attach_hubs(node, hubs, wait).await;
-        let attached = attempt.is_ok();
-        record(state, attempt);
-        if attached {
-            if was_attached {
-                state.lock().reattaches += 1;
+/// Whether `node` has a session with `hub` that is not silent. A dead peer keeps
+/// its table entry for a long while, so silence is what says that it is gone.
+fn is_live(node: &MeshNode, hub: u64) -> bool {
+    node.peer_session_id(hub).is_some() && !node.peer_session_is_silent(hub)
+}
+
+impl Keeper {
+    /// One round over the hubs, the `round`th without success. A node believes a
+    /// remembered hub about others only while it is attached to it.
+    async fn attach(&self, node: &Arc<MeshNode>, round: usize) -> bool {
+        let (named, others) = self.book.lock().ranked();
+        for hub in named.iter().chain(&self.listed) {
+            if hub.entity != *node.entity_id() {
+                node.trust_carrier(hub.node_id());
             }
-            was_attached = true;
-            pause = RETRY_MIN;
-        } else {
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(RETRY_MAX);
         }
+        let skip = match others.len() {
+            0 => 0,
+            len => round.saturating_mul(REMEMBERED_AT_ONCE) % len,
+        };
+        let some = others.len().min(REMEMBERED_AT_ONCE);
+        let others = others.into_iter().cycle().skip(skip).take(some);
+        let others: Vec<_> = others.collect();
+        let remembered: Vec<u64> = others.iter().map(HubContact::node_id).collect();
+        // What it says on arrival is already believed.
+        remembered.iter().for_each(|hub| node.trust_carrier(*hub));
+        let hubs = named.into_iter().chain(self.listed.iter().cloned());
+        let hubs: Vec<_> = hubs.chain(others).collect();
+        let tried = |hub: &HubContact, ok| self.book.lock().tried(hub, ok, unix_now());
+        let attempt = attach_first(node, &hubs, self.wait, tried).await;
+        let attached = attempt.as_ref().ok().copied().flatten();
+        for hub in remembered {
+            if attached.is_none_or(|a| a.node_id != hub) {
+                node.distrust_carrier(hub);
+            }
+        }
+        if attached.is_some() {
+            // Others take the way through the hub from it only once this node
+            // has named it.
+            let _ = node.announce_hub().await;
+        }
+        let ok = attempt.is_ok();
+        let mut state = self.state.lock();
+        state.hub = attached;
+        state.error = attempt.err().map(|e| e.to_string());
+        ok
+    }
+
+    async fn keep(&self, node: &Arc<MeshNode>) {
+        let mut pause = RETRY_MIN;
+        let mut was_attached = self.state.lock().hub.is_some();
+        let mut round = 1;
+        let mut look_at = Instant::now();
+        loop {
+            if Instant::now() >= look_at {
+                self.look_around(node).await;
+                look_at = Instant::now() + LOOK_AROUND;
+            }
+            let hub = self.state.lock().hub;
+            if hub.is_some_and(|hub| is_live(node, hub.node_id)) {
+                tokio::time::sleep(LINK_CHECK).await;
+                continue;
+            }
+            if let Some(lost) = hub {
+                self.state.lock().hub = None;
+                let listed = self.listed.iter().any(|h| h.node_id() == lost.node_id);
+                if !listed {
+                    node.distrust_carrier(lost.node_id);
+                }
+            }
+            let ok = self.attach(node, round).await;
+            if self.state.lock().hub.is_some() {
+                if was_attached {
+                    self.state.lock().reattaches += 1;
+                }
+                was_attached = true;
+                (pause, round) = (RETRY_MIN, 0);
+            } else {
+                // The only hub so far has nobody to dial, which is no failure.
+                tokio::time::sleep(if ok { LOOK_AROUND } else { pause }).await;
+                pause = (pause * 2).min(RETRY_MAX);
+                round += 1;
+            }
+        }
+    }
+
+    /// Write down which hubs there are. A hub connects to some of them, and is
+    /// then the way to its nodes for theirs, whoever runs them.
+    async fn look_around(&self, node: &Arc<MeshNode>) {
+        let own = node.entity_id();
+        let found = node.known_hubs();
+        (self.book.lock()).note(&found, own, &self.listed, unix_now());
+        if !node.is_hub() {
+            return;
+        }
+        let attached = self.state.lock().hub.map(|hub| hub.node_id);
+        let hubs = self.book.lock().ranked().1.into_iter();
+        let hubs = hubs.filter(|hub| Some(hub.node_id()) != attached);
+        let mut dials = tokio::task::JoinSet::new();
+        let mut live = 0;
+        for hub in hubs.take(PEER_HUBS) {
+            let id = hub.node_id();
+            if is_live(node, id) {
+                node.dial_carrier(id, true);
+                live += 1;
+                continue;
+            }
+            node.dial_carrier(id, false);
+            if self.book.lock().is_due(&hub, unix_now()) {
+                let node = node.clone();
+                dials.spawn(async move {
+                    let ok = attach_hub(&node, &hub, PEER_WAIT).await.is_ok();
+                    node.dial_carrier(id, ok);
+                    (hub, ok)
+                });
+            }
+        }
+        while let Some(done) = dials.join_next().await {
+            if let Ok((hub, ok)) = done {
+                self.book.lock().tried(&hub, ok, unix_now());
+                live += usize::from(ok);
+            }
+        }
+        self.state.lock().peer_hubs = live;
     }
 }
 

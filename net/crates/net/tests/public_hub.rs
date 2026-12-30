@@ -177,7 +177,8 @@ async fn announcing(nodes: &[&Node], what: &str, done: impl Fn() -> bool) {
     while !done() {
         assert!(Instant::now() < deadline, "not in time: {what}");
         for node in nodes {
-            node.announce_capabilities(CapabilitySet::new()).await.ok();
+            let announced = node.announce_capabilities(CapabilitySet::new()).await;
+            announced.expect("announce");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -633,4 +634,68 @@ async fn a_node_hears_of_others_only_from_a_hub_it_chose() {
 
     newcomer.trust_carrier(hub.node_id());
     announcing(&[&provider], "it hears now", || known() && routed()).await;
+}
+
+/// Hubs of different operators, which did not choose each other, connect their
+/// members. A hub is believed about a node only if the node says that it uses
+/// that hub, so one that passes on what it heard elsewhere gets nothing.
+#[tokio::test]
+async fn hubs_of_two_operators_carry_for_the_nodes_that_name_them() {
+    let (near, far, meddler) = (hub_node().await, hub_node().await, hub_node().await);
+    let (alice, bob) = (node().await, node().await);
+    dial(&alice, &near).await.expect("alice's hub");
+    dial(&bob, &far).await.expect("bob's hub");
+    let link = |a: &Node, b: &Node| {
+        a.dial_carrier(b.node_id(), true);
+        b.dial_carrier(a.node_id(), true);
+    };
+    // The meddler hears of alice from her hub, and tells bob's.
+    link(&meddler, &far);
+    meddler.trust_carrier(near.node_id());
+    for hub in [&near, &far] {
+        let to = meddler.connect_via(hub.local_addr(), hub.public_key(), hub.node_id());
+        to.await.expect("the meddler's session");
+    }
+    let all = [&alice, &bob, &near, &far, &meddler];
+    let hears_of_alice = |n: &Node| n.capability_snapshot(alice.node_id()).is_some();
+    announcing(&all, "the meddler hears of alice", || {
+        hears_of_alice(&meddler) && far.capability_snapshot(meddler.node_id()).is_some()
+    })
+    .await;
+    for _ in 0..10 {
+        alice.announce_capabilities(CapabilitySet::new()).await.ok();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let table = far.router().routing_table();
+    assert!(!hears_of_alice(&far) && table.lookup(alice.node_id()).is_none());
+    assert!(!hears_of_alice(&bob));
+
+    link(&near, &far);
+    let to = near.connect_via(far.local_addr(), far.public_key(), far.node_id());
+    to.await.expect("the hubs' session");
+    announcing(&all, "both hear of each other", || {
+        hears_of_alice(&bob) && alice.capability_snapshot(bob.node_id()).is_some()
+    })
+    .await;
+    let path = bob.ensure_session(alice.node_id(), BUDGET).await;
+    assert_eq!(path.expect("through both hubs"), SessionPath::Relayed);
+}
+
+/// A hub that says where it is can be found, on an open mesh only.
+#[tokio::test]
+async fn a_hub_is_found_by_its_announcement() {
+    let known = node().await;
+    let hub = node_with(|c| c.with_carry(true).with_hub_addr("hub.example.org:9000")).await;
+    let member = node_with(|c| c.with_hub_addr("not.a.hub:1")).await;
+    dial(&hub, &known).await.expect("a session");
+    dial(&member, &known).await.expect("a session");
+    announcing(&[&hub, &member], "it is known", || {
+        !known.known_hubs().is_empty() && known.capability_snapshot(member.node_id()).is_some()
+    })
+    .await;
+    let found = known.known_hubs();
+    assert_eq!(found.len(), 1, "a node that is no hub does not say it is");
+    assert_eq!(found[0].entity, *hub.entity_id());
+    assert_eq!(found[0].noise_pubkey, *hub.public_key());
+    assert_eq!(found[0].addr, "hub.example.org:9000");
 }

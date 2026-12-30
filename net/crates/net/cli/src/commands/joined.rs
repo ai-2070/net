@@ -68,6 +68,12 @@ pub struct JoinedPolicyArgs {
     /// hubs. This node then needs a hub that `--partner-org` lists.
     #[arg(long, requires = "mesh", conflicts_with = "accept_non_members")]
     pub no_hub_org: bool,
+
+    /// Use this hub of an open mesh first, as its operator's `up --hub` prints
+    /// it; repeat for several. A way in when none of the listed hubs answers.
+    /// It is remembered, so once is enough.
+    #[arg(long, value_name = "CONTACT", requires = "mesh")]
+    pub via: Vec<String>,
 }
 
 impl JoinedPolicyArgs {

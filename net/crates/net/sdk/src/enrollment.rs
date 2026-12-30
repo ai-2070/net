@@ -97,6 +97,8 @@ pub mod descriptor;
 // A node's durable membership of an open mesh.
 pub mod open_mesh;
 
+mod hub_book;
+
 /// The state directory of a node on this machine, shared with the CLI.
 pub mod node_state;
 

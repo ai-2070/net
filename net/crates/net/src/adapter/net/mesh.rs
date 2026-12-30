@@ -1584,8 +1584,11 @@ mod carriage;
 mod cookie;
 #[path = "early_ingress.rs"]
 mod early_ingress;
+#[path = "hubs.rs"]
+mod hubs;
 #[path = "mesh_migration.rs"]
 mod migration;
+pub use hubs::{KnownHub, MAX_HUB_ADDR};
 #[path = "msg2_copies.rs"]
 mod msg2_copies;
 #[path = "publishers.rs"]
@@ -5324,6 +5327,9 @@ pub struct MeshNodeConfig {
     /// `Some(true)` makes a hub, which anybody may run. `Some(false)` carries
     /// for nobody.
     pub carry: Option<bool>,
+    /// Where others reach this hub (`host:port`), announced on an open mesh so
+    /// that they find it. Only with [`Self::carry`] `Some(true)`.
+    pub hub_addr: Option<String>,
     /// Where the PSK is public, the most sessions others may open to this node
     /// from one IPv4 address or IPv6 /64. Those that come through a hub it chose
     /// count toward [`Self::max_sessions`] only. Raise it for a hub that serves
@@ -5546,6 +5552,7 @@ impl MeshNodeConfig {
             session_membership: SessionMembership::default(),
             public_psk: false,
             carry: None,
+            hub_addr: None,
             sessions_per_source: seats::SESSIONS_PER_SOURCE,
             max_sessions: None,
             emit_owner_cert: false,
@@ -5858,6 +5865,12 @@ impl MeshNodeConfig {
     /// Set [`Self::carry`].
     pub fn with_carry(mut self, carry: bool) -> Self {
         self.carry = Some(carry);
+        self
+    }
+
+    /// Set [`Self::hub_addr`].
+    pub fn with_hub_addr(mut self, addr: impl Into<String>) -> Self {
+        self.hub_addr = Some(addr.into());
         self
     }
 
@@ -19457,10 +19470,12 @@ impl MeshNode {
             Arc::clone(&org_revocation),
             Arc::clone(&identity),
         ));
+        let publishers = Arc::new(publishers::Publishers::new(MAX_PUBLISHERS));
         let carriage = carriage::Carriage::new(
             &config,
             Arc::clone(&membership),
             Arc::clone(&capability_fold),
+            Arc::clone(&publishers),
         );
         let most = config.max_sessions.unwrap_or(match carriage.for_all() {
             true => seats::HUB_SESSIONS,
@@ -19765,7 +19780,7 @@ impl MeshNode {
             responder_handshakes_paced: AtomicU64::new(0),
             carriage,
             seats,
-            publishers: Arc::new(publishers::Publishers::new(MAX_PUBLISHERS)),
+            publishers,
             carried_handshakes: Arc::new(parking_lot::Mutex::new(super::HandshakePacer::new(
                 CARRIED_HANDSHAKES,
                 0,
@@ -26940,8 +26955,10 @@ impl MeshNode {
     /// On an open mesh ([`MeshNodeConfig::public_psk`]), believe the hub
     /// `node_id` about other nodes: their announcements, the routes to them, and
     /// introductions to connect to them directly. Beside these hubs it believes
-    /// only members of its own organization about a third party. On a private
-    /// mesh every peer is believed, and this does nothing.
+    /// members of its own organization, and any other hub only about nodes that
+    /// name it. This node names the hubs it chose and has a session with, from
+    /// its next announcement on. On a private mesh every peer is believed, and
+    /// this does nothing.
     ///
     /// Anybody may run a hub, so this says that the node chose it, and not that
     /// it is honest. A hub that lies can hide nodes and lose packets. It cannot
@@ -26954,6 +26971,46 @@ impl MeshNode {
     /// ages out.
     pub fn distrust_carrier(&self, node_id: u64) {
         self.carriage.distrust(node_id);
+    }
+
+    /// The hub `node_id` is one that this node dials, without having chosen it,
+    /// to reach the nodes behind it. It is believed only about nodes that name
+    /// it, and more of them fit through it than from one address.
+    pub fn dial_carrier(&self, node_id: u64, dials: bool) {
+        self.carriage.dials(node_id, dials);
+    }
+
+    /// The hubs of this open mesh that announced themselves, sorted by node id.
+    /// Anybody can say so, at any address: a session authenticates the hub, and
+    /// nothing says that it works. Empty on a private mesh.
+    pub fn known_hubs(&self) -> Vec<KnownHub> {
+        if !self.config.public_psk {
+            return Vec::new();
+        }
+        let mut found: Vec<(u64, KnownHub)> = self.capability_fold.with_state(|state| {
+            let of_node = |node: &u64| {
+                let keys = state.keys_for(*node)?;
+                let entries = || keys.iter().filter_map(|key| state.entries.get(key));
+                let mut tags = entries().flat_map(|e| e.payload.tags.iter());
+                let (entity, addr) = tags.find_map(|tag| hubs::claimed(*node, tag))?;
+                let noise_pubkey = entries().find_map(|e| e.payload.noise_pubkey)?;
+                let hub = KnownHub {
+                    entity,
+                    noise_pubkey,
+                    addr,
+                };
+                Some((*node, hub))
+            };
+            state.by_node.keys().filter_map(of_node).collect()
+        });
+        found.sort_by_key(|(node, _)| *node);
+        found.into_iter().map(|(_, hub)| hub).collect()
+    }
+
+    /// Whether this node is a hub of an open mesh, one that carries for
+    /// everybody.
+    pub fn is_hub(&self) -> bool {
+        self.config.public_psk && self.carriage.for_all()
     }
 
     /// Whether this node believes `node_id` about other nodes.
@@ -36901,9 +36958,16 @@ impl MeshNode {
         // route or graph state — otherwise an unauthenticated
         // sender could poison our routing table by claiming
         // to be a next-hop for arbitrary origins.
-        let from_node_id = match ctx.addr_to_node.get(&source) {
-            Some(e) => *e.value(),
-            None => return,
+        //
+        // A peer that attached by a routed handshake to its own
+        // address is not in that index. On an open mesh nearly
+        // everybody is such a peer, and without their pingwaves
+        // the routes between nodes of two hubs would last only
+        // as long as an announcement refreshes them.
+        let known = ctx.addr_to_node.get(&source).map(|e| *e.value());
+        let from = known.or_else(|| ctx.carriage.neighbour(source, &ctx.peers));
+        let Some(from_node_id) = from else {
+            return;
         };
 
         if !(ctx.carriage).takes_pingwave(from_node_id, origin_nid, pw.hop_count) {
@@ -38051,13 +38115,19 @@ impl MeshNode {
     ) {
         const ALL: u32 = super::HandshakePacer::<Paced>::DEFAULT_AGGREGATE_BURST;
         let initiator = u64::from(routing_header.src_id);
-        let vouched = || ctx.carriage.vouched(source, &ctx.peers);
+        // The nodes behind a hub share its address.
+        let through_a_hub = || {
+            !matches!(
+                ctx.carriage.counts(source, &ctx.peers),
+                Some(seats::Source::V4(_) | seats::Source::V6(_) | seats::Source::Endpoint(_))
+            )
+        };
         let (paced, ceiling) = if !ctx.public_psk || ctx.pending_handshakes.contains_key(&initiator)
         {
             (Paced::Initiator(initiator), ALL)
         } else if receives {
             (Paced::Receiver(seats::Source::of(source)), ALL)
-        } else if vouched() {
+        } else if through_a_hub() {
             (Paced::Initiator(initiator), ALL / 2)
         } else {
             (Paced::Source(seats::Source::of(source)), ALL / 2)
@@ -38313,13 +38383,8 @@ impl MeshNode {
         if !ctx.public_psk {
             return true;
         }
-        let source = match origin == from {
-            true => ctx.peers.get(&from).map(|peer| peer.addr()),
-            false => None,
-        };
-        let source = source
-            .filter(|addr| !ctx.carriage.vouched(*addr, &ctx.peers))
-            .map(seats::Source::of);
+        let addr = ctx.peers.get(&from).map(|peer| peer.addr());
+        let source = addr.and_then(|addr| ctx.carriage.counts(addr, &ctx.peers));
         let now_secs = super::behavior::org::current_timestamp();
         let ttl = Duration::from_secs(u64::from(expiry).saturating_sub(now_secs));
         let now = std::time::Instant::now();
@@ -38339,8 +38404,7 @@ impl MeshNode {
         if !ctx.public_psk {
             return Ok(None);
         }
-        let counted =
-            (!ctx.carriage.vouched(source, &ctx.peers)).then(|| seats::Source::of(source));
+        let counted = ctx.carriage.counts(source, &ctx.peers);
         let seat = ctx.seats.take(counted, ctx.peers.contains_key(&peer));
         seat.map(Some)
             .ok_or(super::handshake_payload::Refusal::Full)
@@ -40022,7 +40086,7 @@ impl MeshNode {
                 // hop cap — an authority-less relay forwards even though it can
                 // never open or store the envelope.
                 let origin = admit.envelope.provider().node_id();
-                if origin != from_node && !ctx.carriage.believes(from_node) {
+                if origin != from_node && !ctx.carriage.believes_about(from_node, origin) {
                     continue;
                 }
                 if let Some(frame) = admit.forward {
@@ -46922,10 +46986,10 @@ impl MeshNode {
             );
             return;
         };
-        if !ctx.carriage.believes(from_node) {
+        let dest = w.dest;
+        if !ctx.carriage.believes_about(from_node, dest) {
             return;
         }
-        let dest = w.dest;
         // Nonsense guards: a withdrawal about ourselves (we always
         // reach ourselves) or about the sender itself (liveness of
         // the direct link is the failure detector's verdict, not
@@ -52719,7 +52783,24 @@ impl MeshNode {
             return;
         }
 
-        if ann.hop_count > 0 && !ctx.carriage.believes(from_node) {
+        // What it says about its hubs counts only under its signature, which is
+        // checked below.
+        let named = match ctx.public_psk && ann.signature.is_some() {
+            true => {
+                let tags: Vec<_> = ann
+                    .capabilities
+                    .tags
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect();
+                Some(hubs::named(tags.iter().map(String::as_str)))
+            }
+            false => None,
+        };
+        if ann.hop_count > 0
+            && !ctx.carriage.believes_about(from_node, ann.node_id)
+            && !named.as_ref().is_some_and(|hubs| hubs.contains(&from_node))
+        {
             return;
         }
 
@@ -52795,6 +52876,13 @@ impl MeshNode {
         let expiry = expiry.saturating_add(ann.ttl_secs);
         if !Self::may_publish(ann.node_id, from_node, expiry, true, ctx) {
             return;
+        }
+        if let Some(hubs) = named {
+            let said = ann.timestamp_ns / 1_000_000_000 + u64::from(ann.ttl_secs);
+            ctx.publishers.note_hubs(ann.node_id, said, hubs);
+            if ann.hop_count > 0 && !ctx.carriage.believes_about(from_node, ann.node_id) {
+                return;
+            }
         }
 
         // First-seen identity pin — TOFU. A peer that tries to
@@ -53936,7 +54024,8 @@ impl MeshNode {
         let cached = super::behavior::fold::reflex_addr_for(&ctx.capability_fold, intro.peer);
         // On an open mesh only a hub introduces, and only to an address that the
         // counterpart signed: the trickle to an unknown one could go to anybody.
-        if ctx.public_psk && (cached.is_none() || !ctx.carriage.believes(from_node)) {
+        let believed = || ctx.carriage.believes_about(from_node, intro.peer);
+        if ctx.public_psk && (cached.is_none() || !believed()) {
             return None;
         }
         if let Some(cached) = cached {
@@ -57197,6 +57286,14 @@ impl MeshNode {
         .await
     }
 
+    /// [`Self::reannounce_current_capabilities`] without waiting out
+    /// [`MeshNodeConfig::min_announce_interval`]: for a node that moved to
+    /// another hub of an open mesh. Until its announcement names that hub,
+    /// nodes behind other hubs have no way back to it.
+    pub async fn announce_hub(&self) -> Result<(), AdapterError> {
+        self.reannounce_for_authorization().await
+    }
+
     /// Core announce path shared by explicit announces and the
     /// re-announce loops (RT-3 change-driven + keep-alive).
     ///
@@ -57244,6 +57341,21 @@ impl MeshNode {
     ) -> Result<(), AdapterError> {
         self.announce_loop(new_baseline, ttl, sign, AnnounceMode::Routine, probe)
             .await
+    }
+
+    /// What an open mesh hears from this node about hubs: see [`hubs`].
+    fn hub_tags(&self) -> Vec<String> {
+        if !self.config.public_psk {
+            return Vec::new();
+        }
+        let attached =
+            |hub: &u64| self.peer_session_id(*hub).is_some() && !self.peer_session_is_silent(*hub);
+        let chosen = self.carriage.chosen().into_iter().filter(attached);
+        let via = chosen.take(hubs::MOST_NAMED).map(hubs::via_tag);
+        let own = self.config.hub_addr.as_deref();
+        let own = own.filter(|a| self.carriage.for_all() && a.len() <= hubs::MAX_HUB_ADDR);
+        via.chain(own.map(|addr| hubs::hub_tag(self.entity_id(), addr)))
+            .collect()
     }
 
     /// The PUBLIC capability set announced for `caps`: `caps` augmented
@@ -57431,6 +57543,10 @@ impl MeshNode {
             .add_tag(PINGWAVE_BATCH_CAPABILITY_TAG.to_string());
         let limits = self.migration_limit_tags();
         let caps = limits.into_iter().fold(caps, |caps, tag| caps.add_tag(tag));
+        let caps = self
+            .hub_tags()
+            .into_iter()
+            .fold(caps, |caps, tag| caps.add_tag(tag));
         #[cfg(feature = "meshdb")]
         let caps = caps.add_tag(super::behavior::meshdb::transport::MESHDB_STREAM_TAG.to_string());
 

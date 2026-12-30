@@ -213,6 +213,93 @@ async fn a_member_moves_to_the_next_hub_when_its_own_is_lost() {
     assert_eq!(link.state().reattaches, 1);
 }
 
+/// Two hubs that no descriptor lists hear of each other through the listed one.
+/// They connect their members, also to one that comes when that hub is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlisted_hubs_find_each_other_and_do_without_the_listed_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Identity::generate();
+    let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let (listed_id, listed_key) = (Identity::generate(), [7; 32]);
+    let addr = {
+        let port = std::net::UdpSocket::bind(bind).unwrap();
+        port.local_addr().unwrap()
+    };
+    let noise = net::adapter::net::NoiseStaticKey::from_private(listed_key);
+    let listed = contact(&listed_id, noise.public_key(), &addr.to_string());
+    let descriptor = sign(&root, 1, vec![listed]);
+    let dir = |name: &str| tmp.path().join(name);
+    let entity = root.entity_id();
+    let own = OpenMeshJoin::install(
+        &dir("listed"),
+        listed_id,
+        descriptor.clone(),
+        entity,
+        None,
+        NOW,
+    );
+    let own = own.unwrap();
+    // All of them alike: a node that beats more slowly than another waits is
+    // taken for gone.
+    let brisk = |builder: MeshBuilder| builder.heartbeat_ms(300).session_timeout_ms(3_000);
+    let builder = brisk(own.mesh_builder(addr).unwrap()).noise_static_key(noise);
+    let first = builder.build().await.unwrap();
+    first.start().unwrap();
+    let first_link = own.keep_attached(&first, WAIT).await.unwrap();
+    assert_eq!(first_link.state().error, None);
+
+    let mut hubs = Vec::new();
+    for name in ["one", "two"] {
+        let join = install(&dir(name), &root, descriptor.clone());
+        let port = std::net::UdpSocket::bind(bind).unwrap();
+        let at = port.local_addr().unwrap();
+        drop(port);
+        let endpoint = EnrollmentEndpoint::parse(&at.to_string()).unwrap();
+        let builder = brisk(join.mesh_builder(at).unwrap());
+        let builder = join.hub_rules(builder, &endpoint);
+        let mesh = builder.build().await.unwrap();
+        mesh.start().unwrap();
+        let link = join.keep_attached(&mesh, Duration::from_secs(4)).await;
+        let contact = contact(join.identity(), *mesh.node().public_key(), &at.to_string());
+        hubs.push((mesh, link.unwrap(), contact));
+    }
+    let enter = async |name: &str, via: &HubContact| {
+        let join = install(&dir(name), &root, descriptor.clone());
+        join.use_hub(via).unwrap();
+        let mesh = brisk(join.mesh_builder(bind).unwrap())
+            .build()
+            .await
+            .unwrap();
+        mesh.start().unwrap();
+        let link = join.keep_attached(&mesh, WAIT).await.unwrap();
+        assert_eq!(link.state().hub.unwrap().node_id, via.node_id(), "{name}");
+        (mesh, link)
+    };
+    let (there, _there) = enter("there", &hubs[1].2).await;
+    let linked = tokio::time::timeout(Duration::from_secs(40), async {
+        while hubs.iter().any(|(_, link, _)| link.state().peer_hubs == 0) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    linked.await.expect("the hubs are connected");
+
+    drop(first_link);
+    first.shutdown().await.unwrap();
+    // Longer than a route lives without news of the node.
+    tokio::time::sleep(Duration::from_secs(17)).await;
+    let (late, _late) = enter("late", &hubs[0].2).await;
+    let heard = tokio::time::timeout(Duration::from_secs(20), async {
+        while (late.node().peer_announced_noise_pubkey(there.node_id())).is_none() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    heard
+        .await
+        .expect("it hears of the member of the other hub");
+    let path = late.node().ensure_session(there.node_id(), WAIT).await;
+    assert_eq!(path.unwrap(), SessionPath::Relayed);
+}
+
 #[tokio::test]
 async fn a_hub_does_not_attach_to_itself() {
     let tmp = tempfile::tempdir().unwrap();

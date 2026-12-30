@@ -594,7 +594,16 @@ Each mesh has its own state directory, so its node has its own identity and runs
 
 Everybody on an open mesh can see what a node announces and the address it connects from. Joining gives nobody the right to call your tools; only `wrap --public` does.
 
-A node keeps trying the hubs in the descriptor's order when it loses one. To run a hub, list it in the descriptor (`hub-contact`, below), then run `up --mesh` there with the same `--state-dir` and a fixed `--bind`.
+A node that loses its hub tries the ones you named with `--via`, then the descriptor's in order, then others that announced themselves, the longest known first. It keeps those in `known-hubs.json` beside its join.
+
+| Flag | What it does |
+|---|---|
+| `--hub <HOST:PORT>` | Run a hub that others reach at this public address. It carries for everybody and announces itself; nobody has to approve it. Binds that port unless `--bind` says otherwise. Give it at every start |
+| `--via <CONTACT>` | Use this hub first, as `open_mesh.contact` in the `ready` line of its `up --hub` gives it. Remembered, so once is enough. `join`, `wrap` and `mcp serve` take it too |
+
+A hub that belongs to an organization also needs `--accept-non-members`, or it serves only its own and partner members.
+
+To list a hub in a descriptor you sign, print its contact first (`hub-contact`, below), then run `up --mesh` there with the same `--state-dir` and a fixed `--bind`. A listed hub needs no `--hub`.
 
 #### With an organization
 

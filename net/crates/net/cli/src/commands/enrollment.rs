@@ -1811,6 +1811,11 @@ pub struct JoinArgs {
     /// State directory for this device's join and its later `net-mesh up`.
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
+    /// Use this hub of an open mesh first, as its operator's `up --hub` prints
+    /// it; repeat for several. A way in when none of the listed hubs answers.
+    /// It is remembered, so once is enough.
+    #[arg(long, value_name = "CONTACT")]
+    pub via: Vec<String>,
     /// Skip the interactive confirmation (scripts and agent tool use).
     #[arg(long)]
     pub yes: bool,
@@ -1833,6 +1838,9 @@ pub async fn run_join(
 ) -> Result<(), CliError> {
     let joined = match super::open_mesh::join_target(&args.token, profile_name)? {
         Some(mesh) => super::open_mesh::run_join(args, mesh, profile_name).await?,
+        None if !args.via.is_empty() => {
+            return Err(invalid_args("--via names a hub of an open mesh"))
+        }
         None => {
             let token = read_token(&args.token).await?;
             join_by_token(args, token, profile_name).await?

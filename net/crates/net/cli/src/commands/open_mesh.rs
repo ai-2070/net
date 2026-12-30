@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use net_sdk::enrollment::attach::HubLink;
-use net_sdk::enrollment::descriptor::{MeshDescriptor, DESCRIPTOR_PREFIX};
+use net_sdk::enrollment::descriptor::{HubContact, MeshDescriptor, DESCRIPTOR_PREFIX};
+use net_sdk::enrollment::invite::EnrollmentEndpoint;
 use net_sdk::enrollment::local::{self, Place, PUBLIC};
 pub(crate) use net_sdk::enrollment::local::{
     find_private, is_private, meshes, LocalMeshError, MeshRef, Selected, ATTACH_WAIT, OPEN_SUBDIR,
@@ -259,6 +260,20 @@ pub(crate) fn refuse_peer(args: &super::aggregator::RemoteAttachArgs) -> Result<
     Ok(())
 }
 
+/// The hubs that `--via` names.
+pub(crate) fn hubs(via: &[String]) -> Result<Vec<HubContact>, CliError> {
+    via.iter().map(|hub| super::mesh::parse_hub(hub)).collect()
+}
+
+/// Have `join` try `hubs` first, in this order.
+pub(crate) fn use_hubs(join: &OpenMeshJoin, hubs: &[HubContact]) -> Result<(), CliError> {
+    for hub in hubs.iter().rev() {
+        join.use_hub(hub)
+            .map_err(|e| generic(format!("remember the hub: {e}")))?;
+    }
+    Ok(())
+}
+
 /// Start `wrap` or `mcp serve` as a member of `mesh`, in its own state.
 /// Refuses when no hub answers.
 pub(crate) async fn attach_role(
@@ -270,9 +285,11 @@ pub(crate) async fn attach_role(
     policy: &super::joined::JoinedPolicyArgs,
 ) -> Result<(net_sdk::Mesh, String, super::joined::JoinedGuard), CliError> {
     let accepts = policy.session_membership()?;
+    let via = hubs(&policy.via)?;
     let selected = select(&MeshRef::parse(mesh)?, explicit, profile, Some(role)).await?;
     let join = tokio::task::spawn_blocking(move || {
         let join = note_expired(selected.join(false)?);
+        use_hubs(&join, &via)?;
         Ok::<_, CliError>((join, selected.state))
     });
     let (join, state) = join
@@ -319,8 +336,11 @@ pub(crate) async fn run_join(
     let selected = select(&mesh, args.state_dir, profile, None).await?;
     let state = selected.state.clone();
     let rejoin = args.rejoin;
+    let via = hubs(&args.via)?;
     let join = tokio::task::spawn_blocking(move || {
-        Ok::<_, CliError>(note_expired(selected.join(rejoin)?))
+        let join = note_expired(selected.join(rejoin)?);
+        use_hubs(&join, &via)?;
+        Ok::<_, CliError>(join)
     });
     let join = join
         .await
@@ -386,12 +406,27 @@ pub(crate) async fn leave(state: &Path) -> Result<serde_json::Value, CliError> {
 /// descriptor lists this node as a hub that has one.
 pub(crate) struct NodeLink {
     descriptor: MeshDescriptor,
+    /// How others reach this node, if it is a hub that announces itself.
+    contact: Option<String>,
     hub: HubLink,
     _relay: Option<super::enrollment::RelayLink>,
 }
 
 impl NodeLink {
-    pub(crate) async fn start(join: &OpenMeshJoin, mesh: &net_sdk::Mesh) -> Result<Self, String> {
+    /// `at` is the address of a hub that the descriptor does not list.
+    pub(crate) async fn start(
+        join: &OpenMeshJoin,
+        mesh: &net_sdk::Mesh,
+        at: Option<EnrollmentEndpoint>,
+    ) -> Result<Self, String> {
+        let contact = at.map(|at| {
+            super::mesh::format_hub(&HubContact {
+                entity: join.identity().entity_id().clone(),
+                noise_pubkey: *mesh.node().public_key(),
+                endpoint: Some(at),
+                relay: None,
+            })
+        });
         let descriptor = join.descriptor().clone();
         let me = join.identity().entity_id();
         let relay = descriptor.hubs().iter().find(|hub| hub.entity == *me);
@@ -405,13 +440,16 @@ impl NodeLink {
         let hub = join.keep_attached(mesh, ATTACH_WAIT).await;
         Ok(Self {
             descriptor,
+            contact,
             hub: hub.map_err(|e| e.to_string())?,
             _relay: relay,
         })
     }
 
     pub(crate) fn report(&self) -> OpenMeshReport {
-        OpenMeshReport::of(&self.descriptor, &self.hub)
+        let mut report = OpenMeshReport::of(&self.descriptor, &self.hub);
+        report.contact = self.contact.clone();
+        report
     }
 }
 
@@ -429,6 +467,15 @@ pub(crate) struct OpenMeshReport {
     attached: bool,
     detail: Option<String>,
     reattaches: u64,
+    /// Hubs it remembers beside the listed ones.
+    #[serde(default)]
+    known_hubs: usize,
+    /// On a hub, the other hubs it is connected to.
+    #[serde(default)]
+    peer_hubs: usize,
+    /// What others give to `--via` to use this node as their hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contact: Option<String>,
 }
 
 impl OpenMeshReport {
@@ -444,6 +491,9 @@ impl OpenMeshReport {
             attached: link.hub.is_some(),
             detail: link.error,
             reattaches: link.reattaches,
+            known_hubs: link.known_hubs,
+            peer_hubs: link.peer_hubs,
+            contact: None,
         }
     }
 }

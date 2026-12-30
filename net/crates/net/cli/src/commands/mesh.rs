@@ -268,14 +268,14 @@ fn read_bounded(from: impl std::io::Read, shown: &str) -> Result<String, CliErro
     Ok(text)
 }
 
-fn endpoint(raw: Option<String>) -> Result<Option<EnrollmentEndpoint>, CliError> {
+pub(crate) fn endpoint(raw: Option<String>) -> Result<Option<EnrollmentEndpoint>, CliError> {
     raw.map(|r| EnrollmentEndpoint::parse(&r).map_err(|e| invalid_args(format!("`{r}`: {e}"))))
         .transpose()
 }
 
 /// `ENTITY_HEX@HOST:PORT#NOISE_PUBKEY_HEX`, then `+relay=HOST:PORT` when it is
 /// also on a relay. The address is empty for a hub on a relay only.
-fn format_hub(hub: &HubContact) -> String {
+pub(crate) fn format_hub(hub: &HubContact) -> String {
     let addr = hub.endpoint.as_ref().map_or("", |e| e.as_str());
     let mut out = format!(
         "{}@{addr}#{}",
@@ -289,10 +289,10 @@ fn format_hub(hub: &HubContact) -> String {
     out
 }
 
-fn parse_hub(raw: &str) -> Result<HubContact, CliError> {
+pub(crate) fn parse_hub(raw: &str) -> Result<HubContact, CliError> {
     let bad = || {
         invalid_args(format!(
-            "--hub `{raw}`: expected ENTITY_HEX@HOST:PORT#NOISE_PUBKEY_HEX, \
+            "hub `{raw}`: expected ENTITY_HEX@HOST:PORT#NOISE_PUBKEY_HEX, \
              with +relay=HOST:PORT if it has a relay"
         ))
     };
