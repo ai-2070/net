@@ -1,0 +1,23 @@
+net/crates/net/tests/rendezvous_introduce_validation.rs
+  s_778d92749f7a73::t_44d90ac6d35534 313-314,316-318,322-333,336-342,344-345,347-350,352-359
+  s_778d92749f7a73::t_6244e111a9a9ac 312,315,319-321,334-335,343,346,351,360-361
+docs/internal/plans/PUBLIC_MESH_JOIN_PLAN.md
+  s_778d92749f7a73::t_6244e111a9a9ac 6-8
+  s_778d92749f7a73::t_bc5b9425516f45 488-513
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bd4f855117657d4b72901fbbaa8d3113fa039e4a",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
