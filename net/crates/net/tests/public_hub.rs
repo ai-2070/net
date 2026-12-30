@@ -540,6 +540,9 @@ async fn a_member_carries_only_from_one_colleague_to_another() {
             // Not even to somebody who was told its key.
             assert!(!attempt(outsider, member, &relay).await);
             assert!(!attempt(member, outsider, &relay).await);
+            // Nor is one way carried: whoever is asked would hold a session.
+            assert!(member.peer_session_id(outsider.node_id()).is_none());
+            assert!(outsider.peer_session_id(member.node_id()).is_none());
         }
     }
     assert!(!attempt(&stranger, &foreign, &relay).await);

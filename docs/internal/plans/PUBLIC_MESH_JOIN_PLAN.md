@@ -464,16 +464,30 @@ Each `wrap` and `mcp serve` has an identity of its own, so each has to be adopte
 `wrap --public` is refused on an adopted node that accepts only members, since no
 stranger could reach the tool.
 
-**Slice 11: anyone can run a hub.** The descriptor becomes first contact only.
-Hubs announce themselves; a joiner finds them, prefers the nearest and keeps
-more than one. An organization's node picks only among hubs whose organization
-it accepts. Joining announces the node, so that it can be answered from behind
-another hub. Needs slice 5.
-*Proof:* hubs under two operators in `natsim-enroll`, one certified by the
-project and one listed directly: a consumer that serves nothing calls across
-them, and keeps working when the first hub stops. Revoking the certified hub
-reaches another organization's node and ends its session; the spike did not
-cover that.
+**Slice 11: anyone can run a hub.** Nobody approves one. The descriptor is first
+contact only.
+
+- *Running one:* `up --mesh <mesh> --hub --public-addr <host:port>`. The node
+  carries for everybody and says in its signed announcement that it is a hub and
+  where. It attaches to the descriptor's hubs like any member, and to the other
+  hubs it hears of, so that no hub is needed for two others to reach each other.
+- *Whom to believe:* a member names the hubs it is attached to in its own signed
+  announcement. A node takes a way to N from a hub it did not choose only when N
+  itself names that hub. A hub that lies can drop what it was given to carry. It
+  cannot draw anybody's traffic to itself.
+- *Using one:* a node tries the descriptor's hubs, then those it remembers, the
+  longest known first, so that somebody who announces a thousand hubs gets behind
+  the honest ones. It remembers them on disk, so the mesh outlives the project's
+  hubs. `--via <contact>` names one for a first join when none of the
+  descriptor's answers.
+- *Organizations:* a node of an organization is refused by, and refuses, hubs whose
+  organization it does not list. It goes on to the next one.
+
+*Proof:* two hubs of different operators, neither in the descriptor, with a member
+each: the members call each other, and go on when the descriptor's hub stops and
+when they restart after that. A hub that claims a way to a node that does not name
+it gets nothing. Revoking the certified hub reaches another organization's node and
+ends its session; the spike did not cover that.
 
 **Slice 12: a private mesh in parallel.** `up --mesh <name> --private`. Opt-in,
 never started by a public join. No relay unless named. An identity already used
