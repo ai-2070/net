@@ -1,0 +1,25 @@
+net/crates/net/cli/src/commands/open_mesh.rs
+  s_778d92749f7a73::t_33adfb9d7809b5 289-290
+net/crates/net/cli/src/commands/lifecycle.rs
+  s_778d92749f7a73::t_33adfb9d7809b5 3604-3607
+net/crates/net/cli/tests/open_mesh.rs
+  s_778d92749f7a73::t_33adfb9d7809b5 748-756,763,768,770,822-823,825-827
+net/crates/net/sdk/src/enrollment/open_mesh.rs
+  s_778d92749f7a73::t_33adfb9d7809b5 191-198,200,203
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ebbeda6312f8dbcfdbf10a02ed7b5ec72a0307fe",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
