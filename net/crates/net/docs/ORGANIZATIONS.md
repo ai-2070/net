@@ -194,6 +194,14 @@ early (never less than 60 s). An announcement lives 300 s and is renewed at half
 of that, so a member loses sight of its providers now and then once its clock is
 ahead of theirs by more than 150 s and the tolerance together.
 
+What this costs: a provider that is gone stays listed for the tolerance longer,
+so for up to 600 s, also where all clocks agree. A call to it fails as it would
+have before. Restart a member after raising its tolerance: it has remembered
+withdrawn services for the old one only, and a peer that sends the old
+announcements again could have them listed for up to another 300 s. Neither gives
+anybody access, as the provider decides about each call. The tolerance does not
+apply to services found through a grant of another organization.
+
 ## Revocation floors, and why they persist
 
 An in-memory monotone merge of `OrgRevocationBundle` floors is **not enough.**

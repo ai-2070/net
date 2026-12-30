@@ -4113,3 +4113,67 @@ async fn a_proof_ttl_outside_the_ceiling_fails_locally() {
         .expect("a TTL at the ceiling admits");
     assert_eq!(calls.load(Ordering::SeqCst), 1, "only the valid TTL called");
 }
+
+/// A running provider has admitted these very credentials several times, small
+/// calls and large ones, and refuses them as soon as it holds a revocation.
+#[tokio::test]
+async fn a_caller_that_was_admitted_is_refused_once_it_is_revoked() {
+    use net::adapter::net::behavior::org_grant_revocation::{
+        OrgGrantRevocationBundle, RevokedGrant,
+    };
+    const CALLER: [u8; 32] = [0x3a; 32];
+    for by_floor in [true, false] {
+        let server = build_node_with(EntityKeypair::generate()).await;
+        let caller = build_node_with(EntityKeypair::from_bytes(CALLER)).await;
+        bring_up(&caller, &server).await;
+        let tag = if by_floor {
+            "known-floor"
+        } else {
+            "known-grant"
+        };
+        let (org, _dir) = install_authority(&server, tag);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler = DarkHandler {
+            calls: calls.clone(),
+        };
+        let _serve = server
+            .serve_rpc_protected(
+                "svc",
+                Arc::new(handler),
+                OrgAdmission::OwnerDelegated,
+                Arc::new(|_| true),
+            )
+            .expect("serve");
+        let keys = EntityKeypair::from_bytes(CALLER);
+        let intent = owner_delegated_intent(keys, &org, server.entity_id().clone(), "svc");
+        let call = |size: usize| {
+            let opts = CallOptions {
+                org_proof_intent: Some(intent.clone()),
+                deadline: Some(Instant::now() + Duration::from_secs(5)),
+                ..Default::default()
+            };
+            caller.call(server.node_id(), "svc", Bytes::from(vec![7; size]), opts)
+        };
+        const LARGE: usize = 100_000;
+        for size in [1, 1, LARGE, 1] {
+            call(size).await.expect("admitted");
+        }
+        let store = server.org_revocation_store().expect("store");
+        if by_floor {
+            let floors = std::collections::BTreeMap::from([(caller.entity_id().clone(), 2u32)]);
+            let bundle = OrgRevocationBundle::try_issue(&org, &floors).unwrap();
+            store.apply_bundle(&bundle).unwrap();
+        } else {
+            let withdrawn = [RevokedGrant::dispatcher(&intent.dispatcher)];
+            let bundle = OrgGrantRevocationBundle::try_issue(&org, withdrawn).unwrap();
+            store.apply_grant_revocations(&bundle).unwrap();
+        }
+        for size in [1, LARGE] {
+            match call(size).await.expect_err("refused") {
+                RpcError::ServerError { status, .. } => assert_eq!(status, 0x0009),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "by floor: {by_floor}");
+    }
+}

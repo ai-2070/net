@@ -19,9 +19,21 @@ plan was read. It is `behavior/org_verified.rs`. What a reviewer needs to know:
 - **Measured** on the testbed's G90 (M1 Max, loopback, same-org): the median
   protected call went from about 320 us to 120 us, and a public one takes 45.
 - **All eight witnesses have a test**, in `org_admission.rs`, `org_authority.rs` and
-  `org_verified.rs`. They are not pinned by name in `ci.yml`.
-- **Still missing before it may merge:** the independent review against I1 to I7
-  (D8), the leaf's half, and CC0's benchmark.
+  `org_verified.rs`. Since 2026-12-30 they are pinned by name in `ci.yml`.
+- **It merged with #1839 before the review that D8 asks for.** The leaf's half and
+  CC0's benchmark are still missing. The leaf verifies everything, so that is safe.
+
+**2026-12-30: reviewed after the merge, at `10be7a9b2`, by an AI agent that had not
+written it.** Whether that is the review D8 asks for is the owner's decision. It
+found no call that is admitted now and was refused before. I1, I3, I4, I5 and I6
+hold; I2 and I7 are about CC2 and CC3, which do not exist. What it found missing:
+
+| Finding | Answer |
+|---|---|
+| The window of either grant, the start of the membership's and the end of the proof could each go unchecked for known credentials, and every test passed. | `each_window_holds_for_known_credentials` |
+| No test revoked a caller that a running provider had already admitted. | `a_caller_that_was_admitted_is_refused_once_it_is_revoked` |
+| Nothing was pinned. | Two steps in `ci.yml` |
+| A higher clock tolerance keeps a provider listed for longer, and raising it at runtime can list withdrawn services again. No access follows from either. | Documented in `ORGANIZATIONS.md` |
 
 **Updated 2026-12-16 (what moved).** Between the two heads, none of the files
 holding the admission engine, the proof codec or the credential types changed

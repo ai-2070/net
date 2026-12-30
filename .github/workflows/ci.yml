@@ -1034,6 +1034,36 @@ jobs:
           done
           echo "capability entry witnesses: $n passed (min $MIN); all named security witnesses present"
 
+      # A provider remembers the callers' credentials whose signatures it has
+      # verified (docs/internal/plans/ORG_CALL_CREDENTIAL_CACHE_PLAN.md). These
+      # hold that it remembers nothing else: windows, revocations and freshness
+      # are checked on every call, and an altered credential is not a known one.
+      # The last three are about the clocks that discovery allows for. The suite
+      # above runs them; this fails when one is renamed or gone.
+      - name: Remembered credential witnesses
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          REQUIRED="known_credentials_are_still_refused_for_everything_else
+          known_credentials_still_need_fresh_revocations
+          each_window_holds_for_known_credentials
+          one_credential_does_not_stand_for_another
+          a_known_and_a_verified_credential_get_the_same_answer
+          an_altered_credential_is_not_a_known_one
+          a_known_owner_certificate_is_still_held_to_its_standing
+          it_is_bounded_and_keeps_what_is_used
+          a_sealed_repair_opens_only_for_a_current_member_asking_directly
+          a_member_whose_clock_is_ahead_holds_services_for_the_tolerance_too
+          a_floored_provider_is_forgotten_at_the_next_housekeeping"
+          out=$(cargo test --lib --features "$UNIT_FEATURES" -- $REQUIRED \
+                  2>&1 | tee /dev/stderr)
+          for required in $REQUIRED; do
+            if ! grep -qE "^test ([A-Za-z0-9_]+::)*${required} \.\.\. ok$" <<<"$out"; then
+              echo "::error::required credential witness missing: $required"
+              exit 1
+            fi
+          done
+
       # Doctests live in `///` comment blocks across `src/` and `sdk/src/`.
       # `cargo test --lib` does not execute them — they need a separate
       # `cargo test --doc` invocation. Same broad feature set so doc
@@ -1751,6 +1781,16 @@ jobs:
           --test queue_group_dispatch
           --test aggregator_fold_query
           --test aggregator_registry_rpc
+
+      # The same property on running nodes: a caller whose credentials the
+      # provider remembers is refused once it is revoked. `--no-tests=fail` makes
+      # this fail when the test is renamed or gone.
+      - name: A remembered caller is refused once revoked
+        if: ${{ !cancelled() }}
+        run: >
+          cargo nextest run --no-tests=fail --features "cortex tool fixtures"
+          --test integration_nrpc_protected
+          -E 'test(=a_caller_that_was_admitted_is_refused_once_it_is_revoked)'
 
       # Capability announcement parts: the second matrix arm of the two
       # announce-contract binaries. Slice 5 added it with parts ON, when they

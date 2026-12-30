@@ -1947,6 +1947,104 @@ mod tests {
         assert_eq!(refused, AdmissionDenied::MembershipInvalid);
     }
 
+    /// Each credential's own window and the proof's end hold for known
+    /// credentials, late and after the clock stepped back. One at a time: with
+    /// all of them over, the first check would hide that another is missing.
+    #[test]
+    fn each_window_holds_for_known_credentials() {
+        let clock = ClockSample::now();
+        let now = clock.wall_secs();
+        let floors = empty_floors();
+        // Which of the three ends in a minute; the others go on for an hour.
+        let proof = |short: usize| {
+            let from = |i: usize| now - if i == short { 50 } else { 100 };
+            let until = |i: usize| now + if i == short { 60 } else { 3_600 };
+            let (caller, a, b) = (caller(), org_a(), org_b());
+            let id = caller.entity_id().clone();
+            let (from0, until0) = (from(0), until(0));
+            let member = OrgMembershipCert::issue_at(&a, id.clone(), 1, from0, until0, 7);
+            let scope = DispatcherScope::Exact(cap());
+            let dispatcher = OrgDispatcherGrant::issue_at(&a, id, scope, from(1), until(1), 7);
+            let grant = OrgCapabilityGrant::issue_at(
+                &b,
+                [5; 32],
+                a.org_id(),
+                cap(),
+                GrantRights::INVOKE,
+                GrantTargetScope::ExactNode(provider()),
+                None,
+                from(2),
+                until(2),
+                7,
+            );
+            let expires = (now + 20) * 1_000_000_000;
+            OrgCallProof::sign_for_call(
+                &caller,
+                member,
+                dispatcher,
+                Some(grant),
+                a.org_id(),
+                b.org_id(),
+                provider(),
+                CALL_ID,
+                cap(),
+                expires,
+                REQ,
+            )
+        };
+        for (short, reason) in [
+            (0, AdmissionDenied::MembershipInvalid),
+            (1, AdmissionDenied::DispatcherGrantInvalid),
+            (2, AdmissionDenied::CapabilityGrantInvalid),
+            (3, AdmissionDenied::ProofExpired),
+        ] {
+            let proof = proof(short);
+            let header = proof.encode().expect("encode");
+            let key = CredentialKey::of_caller(
+                &proof.caller_membership,
+                &proof.dispatcher_grant,
+                proof.capability_grant.as_ref(),
+            );
+            let verified = VerifiedCredentials::default();
+            let at = |seconds: i64| {
+                let mut then = clock;
+                let moved = seconds.unsigned_abs() * 1_000_000_000;
+                then.wall_ns = match seconds < 0 {
+                    true => then.wall_ns - moved,
+                    false => then.wall_ns + moved,
+                };
+                let ctx = cross_org_ctx(&floors).with_verified(&verified);
+                precheck_org_admission(&ctx, &[&header], then)
+            };
+            at(0).expect("admitted");
+            assert!(verified.knows(&key));
+            assert_eq!(at(61), Err(reason), "credential {short}, late");
+            if short < 3 {
+                assert_eq!(at(-60), Err(reason), "credential {short}, early");
+            }
+            assert!(verified.knows(&key), "from memory each time");
+            at(0).expect("and in between it is good");
+        }
+    }
+
+    /// What verified as one kind of credential, or as part of a set, is not
+    /// known as another.
+    #[test]
+    fn one_credential_does_not_stand_for_another() {
+        let proof = cross_org_proof();
+        let (member, dispatcher) = (&proof.caller_membership, &proof.dispatcher_grant);
+        let whole =
+            || CredentialKey::of_caller(member, dispatcher, proof.capability_grant.as_ref());
+        let part = || CredentialKey::of_caller(member, dispatcher, None);
+        let own = || CredentialKey::of_certificate(member);
+        for (i, held) in [whole(), part(), own()].into_iter().enumerate() {
+            let verified = VerifiedCredentials::default();
+            verified.remember(held);
+            let known = [whole(), part(), own()].map(|key| verified.knows(&key));
+            assert_eq!(known, [i == 0, i == 1, i == 2]);
+        }
+    }
+
     /// A provider that requires fresh revocation material asks for it of known
     /// credentials too.
     #[test]
