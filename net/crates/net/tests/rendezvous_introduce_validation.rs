@@ -309,6 +309,56 @@ async fn unsolicited_introduce_uncached_counterpart_still_punches() {
     );
 }
 
+/// On an open mesh anybody has a session, so a member's introduction would let
+/// a stranger aim B's packets at a third party. Only a hub that B chose
+/// introduces, and only to the address that the counterpart signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_an_open_mesh_only_a_chosen_hub_introduces_to_a_signed_address() {
+    let open = |config: MeshNodeConfig| async {
+        let config = config.with_public_psk(true);
+        let node = MeshNode::new(EntityKeypair::generate(), config).await;
+        Arc::new(node.expect("MeshNode::new"))
+    };
+    let announced: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+    let a = open(test_config().with_reflex_override(announced)).await;
+    let (b, x) = (open(test_config()).await, open(test_config()).await);
+    connect_pair(&a, &b).await;
+    connect_pair(&x, &b).await;
+    for node in [&a, &b, &x] {
+        node.start();
+    }
+    let announce = a.announce_capabilities(CapabilitySet::new()).await;
+    announce.expect("A announce");
+    let heard = || b.peer_reflex_addr(a.node_id()) == Some(announced);
+    assert!(wait_for(Duration::from_secs(3), heard).await);
+
+    let victim = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let introduce = |peer: u64| {
+        let intro = PunchIntroduce {
+            peer,
+            peer_reflex: victim.local_addr().unwrap(),
+            fire_at_ms: now_unix_ms(),
+        };
+        inject_introduce(&x, b.local_addr(), intro)
+    };
+    let unknown = 0xF00D_BEEF_DEAD_0002;
+    let quiet = Duration::from_millis(1200);
+
+    introduce(a.node_id()).await;
+    let sent = train_fired(&victim, quiet).await;
+    assert!(!sent, "a member's introduction sent packets");
+
+    b.trust_carrier(x.node_id());
+    introduce(unknown).await;
+    let sent = train_fired(&victim, quiet).await;
+    assert!(!sent, "a hub aimed packets at an address nobody signed");
+
+    // What B refused from a member, from a hub that it chose.
+    introduce(a.node_id()).await;
+    let sent = train_fired(&victim, Duration::from_millis(1500)).await;
+    assert!(sent, "a chosen hub's introduction must still punch");
+}
+
 /// The temporary per-source cap engages: a single session peer that
 /// floods unsolicited introduces for uncached counterparts gets only
 /// the first few trains (cap = 4 / 10 s window), not all of them.

@@ -3,10 +3,9 @@
 ## Status
 
 **In progress** (planned 2026-12-18). No target release assigned. Branch
-`LZL0/public-net`. Slices 2 to 4, 6, 9, 10 and 12 are built, and slice 1 in part: it found holes that
-stay open and block deployment ("What a stranger can do"). Slice 7 is written, except
-what needs a deployed mesh, and slice 8 is a design. Slices 0, 5 and 11 are not
-started. Of the ten decisions in "The design",
+`LZL0/public-net`, PR #1845. Slices 1 to 4, 6 and 8 to 12 are built; what each leaves
+open is said there. Slice 7 is written, except what needs a deployed mesh. Slices 0
+and 5 are not started. Of the ten decisions in "The design",
 the owner settled 7 to 10 on 2026-12-28 and then said to start, which is taken as
 accepting the recommendations of 1 to 4 and 6. Decision 5, hosting, is open and
 blocks deployment.
@@ -486,11 +485,32 @@ contact only.
 - *Organizations:* a node of an organization is refused by, and refuses, hubs whose
   organization it does not list. It goes on to the next one.
 
-*Proof:* two hubs of different operators, neither in the descriptor, with a member
-each: the members call each other, and go on when the descriptor's hub stops and
-when they restart after that. A hub that claims a way to a node that does not name
-it gets nothing. Revoking the certified hub reaches another organization's node and
-ends its session; the spike did not cover that.
+*Built.* Core: `hubs.rs`, `carriage.rs`, `publishers.rs`. SDK: `hub_book.rs` and
+`HubLink`. CLI: `up --hub`, and `--via` on `up`, `join`, `wrap` and `mcp serve`.
+
+| What was to be proven | Witness |
+|---|---|
+| Hubs of two operators connect their members, and one that lies between them gets nothing | `hubs_of_two_operators_carry_for_the_nodes_that_name_them` |
+| Two hubs that no descriptor lists find each other, and serve a newcomer when the listed one is gone | `unlisted_hubs_find_each_other_and_do_without_the_listed_one` |
+| The same through the CLI, with a tool called from behind the other hub, and a restart without the listed one | `anybody_runs_a_hub_and_the_mesh_outlives_the_listed_one` |
+| Somebody who announces many hubs comes after one that worked | `many_new_hubs_come_after_the_one_that_works_and_survive_a_restart` |
+
+The second one found that a hub dropped the pingwaves of peers that attached by a
+routed handshake, as the SDK and CLI do. Routes between the members of two hubs then
+lasted 90 s, and announcements came every 150 s. Fixed on open meshes. A private mesh
+with several hubs has the same gap, and is unchanged.
+
+*Not built:*
+
+- Revoking a certified hub does not reach other organizations' nodes by itself.
+  Revocations of another organization travel with its members' calls, and a hub makes
+  none. Its operator can push one, to nodes that name that organization in
+  `--require-fresh-revocations`. Until then the certificate's expiry is what ends it,
+  so certify hubs for a short time. `--no-hub-org` drops them all at once.
+- More than eight hubs beside its own that a hub connects to. A mesh with more needs
+  the hubs its members chose to be connected some other way, such as through one that
+  many attach to.
+- Choosing the nearest hub.
 
 **Slice 12: a private mesh in parallel.** `up --mesh <name> --private`. Opt-in,
 never started by a public join. No relay unless named. An identity already used
