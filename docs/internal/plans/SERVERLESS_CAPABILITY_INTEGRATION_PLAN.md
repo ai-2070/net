@@ -19,10 +19,8 @@ HTTP/authentication dependencies are gated below, not silently selected here.
 
 ## Status
 
-**Draft — G1 proposed 2026-12-16 (§3). On 2026-12-30 the owner kept that
-proposal intact and added six decisions (next section). The formal G1 approval
-that Stage 0 asks for is still to be recorded. Not implementation-ready: G2–G5
-remain open.**
+**Draft — G1 approved by the owner on 2026-12-30 (§3), together with the
+decisions in the next section. Not implementation-ready: G2–G5 remain open.**
 
 **Baseline: `master` at `a49b58e3a70e1d42f1412c3ac009857f9a160f9a`
 (re-checked 2026-12-17).** The plan was first refreshed on 2026-12-16 to
@@ -113,6 +111,17 @@ browser-control-plane A/B/C proposal solves a different problem.
    optional, for providers that are always on. (§2)
 6. **One breaker per organization.** Killing the forward kills every identity it
    hosts. No orphan identities. (§7)
+
+Approved the same day, after review of the first draft of §7 and §8:
+
+7. **G1 is approved** as proposed: a real identity for every deployment, the shared
+   identity for simple HTTP callers only.
+8. **The kill switch** is a roster signed by the organization root plus a revocation
+   bundle signed in advance and stored away from the forward. The bundle is the
+   active kill; short certificates are the passive one. (§7)
+9. **Capability targets are exact names or prefixes only.** Provable and boring
+   beats expressive and unprovable. (§8)
+10. **The forward creates child tokens.** Holders do not make them offline. (§8)
 
 "Forward" and "adapter" name the same process in this plan.
 
@@ -310,7 +319,7 @@ prove that an arbitrary client is the adapter. The endpoint must not provide a
 public bypass around Net admission. Runtime delivery authentication and the
 provider's own business policy remain separate checks.
 
-#### G1 proposal (2026-12-16) — awaiting owner approval
+#### G1 proposal (2026-12-16) — approved 2026-12-30
 
 **What the current source forces.** Three facts at the refreshed baseline
 decide the shape:
@@ -541,7 +550,7 @@ different operations:
 - **Kill.** The organization revokes every hosted identity, the shared one
   included. It is final: new service needs newly issued certificates.
 
-Proposed mechanism, with no change to the core:
+Mechanism (decision 8), with no change to the core:
 
 1. **A roster signed by the organization root** lists every identity the forward
    may host. The forward refuses to start an identity that is not on it. The
@@ -555,6 +564,19 @@ Proposed mechanism, with no change to the core:
 3. **A kill** stops the forward and applies that bundle to the organization's
    nodes. Each node that applies it ends its sessions with those identities and
    refuses new ones.
+4. **Hosted identities get short certificates**, so that a node the bundle never
+   reached stops accepting them too. This does not happen by itself: `net org
+   issue-cert` defaults to 365 days and allows two years. Only grants are short
+   today, 7 days by default and 30 at most (`cli/src/commands/org.rs:52`,
+   `src/adapter/net/behavior/org_grant.rs:72`, read at `3ada1a163`). That bounds
+   what a revived identity can call, but not its membership or what it can serve.
+   The forward therefore refuses to host an identity whose certificate is valid for
+   longer than a set maximum. Proposed: 30 days, so that one signing session renews
+   certificates and grants together. G3 sets the number.
+
+The cost of short certificates is that the organization root has to sign renewals
+at least that often. If a renewal is missed, the deployment's sessions end when its
+certificate does. The forward must warn well before that.
 
 **What "instantly" means.** At the forward, revoking a token or stopping the
 process takes effect at once. On other nodes a kill takes effect when each has
@@ -575,8 +597,8 @@ Both credential types use one scope grammar. G3 freezes the encoding.
 - **Verbs:** `call`, `query`, `offer`, `delegate`. `call` needs the INVOKE right
   and `query` the DISCOVER right of the identity that is used. Neither implies the
   other.
-- **Targets:** organization, subnet, and capability. Proposed for v1: a capability
-  target is an exact name or a prefix. With richer patterns, "narrower than" is
+- **Targets:** organization, subnet, and capability. A capability target is an exact
+  name or a prefix, nothing richer (decision 9): with patterns, "narrower than" is
   hard to decide and hard to prove.
 - **Endpoint hosts**, for `offer` only: exact host names (§2).
 - **Limits:** expiry, rate and concurrency.
@@ -592,9 +614,14 @@ Then all of them are charged, or none is. When a call ends, each gets its slot b
 exactly once.
 
 **New type.** The bearer token is not a `PermissionToken` and does not extend it.
-G3 also decides whether children are made offline by the holder or by the forward.
-Since only one forward ever verifies them, making them at the forward is the simpler
-option and the recommended one.
+
+**The forward creates every child token** (decision 10). A holder with the
+`delegate` verb presents its token and the narrower scope it wants. The forward
+checks it, records the child and its parent in the ledger, and returns the child. A
+token the forward did not record is refused. So every ancestor is known before a
+child is first used, which is what charging all of them relies on, and revoking a
+token reaches everything derived from it. The price is that nobody can delegate
+while the forward is down.
 
 **Theorems**, in `net/crates/net/proofs/token`, next to `delegation_never_escalates`:
 
@@ -712,7 +739,7 @@ or public npm exports before this gate. No dependence on unmerged WebRTC work.
 **Progress (2026-12-16 revision).** Done: baseline re-read and diffed
 (Status); SDK selection traced through admission (§3 G1 proposal, §5);
 reusable HTTP and credential dependencies inventoried (Context table); G1
-proposed for owner approval. Remaining before Stage 0 can exit: G1 approval;
+approved (2026-12-30). Remaining before Stage 0 can exit:
 G2 (first platform, runtime, invocation mode, endpoint and workload
 authentication); G3 (HTTP schema and bounds, registration persistence, the
 target-org selection seam, dispatcher-scope policy, the workload replay
@@ -722,8 +749,8 @@ asynchronous invocation retries on its own; and request and response bounds
 must sit inside the platform's synchronous payload limit.
 
 **Added 2026-12-30.** Stage 0 also freezes the scope grammar, the bearer token
-type and who makes child tokens (§8), the lease lengths (§2), and the roster and
-kill bundle (§7).
+type (§8), the lease lengths (§2), and the formats of the roster and kill bundle and
+the longest certificate the forward accepts (§7).
 
 ### Stage 1 — Portable contract and npm client
 
@@ -759,7 +786,8 @@ process, stated from a measurement, not assumed.
 Also required for this exit (decisions 4–6): a lease that is not renewed is
 withdrawn, and a late renewal does not revive it; a host outside the `offer` scope
 is refused at registration, at update and at delivery; the forward refuses an
-identity that is not on the roster; and after a kill, every identity on the roster
+identity that is not on the roster or whose certificate is valid for too long; and
+after a kill, every identity on the roster
 is refused by the organization's nodes **even when it is started again from a copy
 of the forward's state**.
 
@@ -906,9 +934,9 @@ per probe; docs-only planning requires no Cargo build.
 
 | Gate | Required decision | Blocks |
 |---|---|---|
-| G1 | Caller authority, provider identity/representation, signed or delegated HTTP-to-mesh binding. **Proposed 2026-12-16 (§3): custodial per-deployment identities hosted by the adapter. Kept intact by the owner on 2026-12-30, with a shared identity for simple callers only; formal approval still to be recorded** | Any production bridge or security claim |
+| G1 | Caller authority, provider identity/representation, signed or delegated HTTP-to-mesh binding. **Approved 2026-12-30 (§3): custodial per-deployment identities hosted by the adapter, with a shared identity for simple callers only** | Any production bridge or security claim |
 | G2 | First platform, supported runtime, endpoint auth and invocation mode. AWS Lambda remains the candidate; synchronous invocation only (§6); workload key vs platform-native identity | Platform wrapper and hosted acceptance; not a portable contract draft |
-| G3 | Exact HTTP schema/bounds, registration persistence, target-org selection seam; dispatcher scope per deployment (`Exact` per capability vs `Any`); workload-request replay window across adapter restart; supported deployments per adapter; scope encoding, bearer token format and maximum lifetime, who makes child tokens, quota counters across restart (§8); lease lengths (§2); roster and kill-bundle format (§7) | Public exports, registry and request execution |
+| G3 | Exact HTTP schema/bounds, registration persistence, target-org selection seam; dispatcher scope per deployment (`Exact` per capability vs `Any`); workload-request replay window across adapter restart; supported deployments per adapter; scope encoding, bearer token format and maximum lifetime, quota counters across restart (§8); lease lengths (§2); roster and kill-bundle format, longest certificate for a hosted identity (§7) | Public exports, registry and request execution |
 | G4 | Latency observation/ranking seam and unknown fallback | Latency-selection claim; not basic fallback-only invocation |
 | G5 | Hosted account/resource/cost approval and secret provisioning | Cloud deployment/hosted tests, never satisfied by publishing credentials in a report |
 
@@ -979,3 +1007,9 @@ bounded; do not convert every optional follow-on into a prerequisite.
   capability targets, and child tokens made at the forward. Only the citations
   marked `3ada1a163` were read at that commit; the others were not re-checked.
   Documentation only; no build, test or proof was run.
+- 2026-12-30 owner approvals: G1; the roster and prepared kill bundle; exact or
+  prefix capability targets; child tokens created by the forward. This settles what
+  the entry above lists as not yet decided. Added a maximum certificate lifetime for
+  hosted identities, because the 365-day default would leave expiry of little use as
+  the passive kill. The 30 days are a proposal for G3. Documentation only; no build,
+  test or proof was run.
