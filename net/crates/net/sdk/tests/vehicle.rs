@@ -324,16 +324,38 @@ async fn every_sensor_is_read_beside_cameras_and_an_update() {
     let car = Car::start(topology, G90.policy, 1, &BTreeMap::new(), Some(network)).await;
     let car = Arc::new(car.expect("the car starts"));
     let update = loads::Beside::named("update").expect("a load");
+    let dropped = dropped_by_linux();
     let driven = loads::drive(&car, &G90, update, Duration::from_secs(1)).await;
     let driven = driven.expect("the car drives");
     println!("{driven}");
     assert_eq!(driven.failed, 0);
     assert!(driven.control.count() > 0 && driven.update_bytes > 0);
     // A camera does not wait, and this build is slow: some pictures are refused.
-    // What was taken arrives.
+    // What was taken arrives, unless Linux dropped packets that a node was too
+    // slow to read: a camera's are not sent again.
     let taken = driven.pictures_sent - driven.pictures_refused;
-    assert!(driven.pictures_whole > 0);
-    assert_eq!(driven.pictures_whole, taken, "a picture was lost");
+    let dropped = dropped_by_linux() - dropped;
+    println!("dropped by Linux: {dropped} packets");
+    assert!(driven.pictures_sent > 0);
+    if dropped == 0 {
+        assert!(driven.pictures_whole > 0);
+        assert_eq!(driven.pictures_whole, taken, "a picture was lost");
+    }
+}
+
+/// How many datagrams Linux threw away so far because their socket's buffer
+/// was full. Zero elsewhere.
+fn dropped_by_linux() -> u64 {
+    let counters = std::fs::read_to_string("/proc/net/snmp").unwrap_or_default();
+    let mut udp = (counters.lines())
+        .filter_map(|line| line.strip_prefix("Udp: "))
+        .map(str::split_whitespace);
+    let (Some(mut names), Some(mut values)) = (udp.next(), udp.next()) else {
+        return 0;
+    };
+    let at = names.position(|name| name == "RcvbufErrors");
+    let value = at.and_then(|at| values.nth(at));
+    value.map_or(0, |value| value.parse().expect("a count"))
 }
 
 #[test]

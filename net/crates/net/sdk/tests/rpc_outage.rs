@@ -161,7 +161,14 @@ async fn a_host_that_shuts_down_says_so() {
         .expect("shut down");
     let (_, error) = drain(&mut answer, Duration::from_secs(5)).await;
     let error = error.expect("the call must not look complete");
-    assert!(error.contains("the service stopped"), "{error}");
+    // The call's own end and the node's goodbye leave together, and either may
+    // arrive first. Both say what the caller has to know.
+    let ends = [
+        "the service stopped",
+        "the session the call was opened on is gone",
+    ];
+    assert!(ends.iter().any(|end| error.contains(end)), "{error}");
+    assert!(error.contains("it may have run") || error.contains("the call may have run"));
 }
 
 /// Two sites, and the one that was serving vanishes without a word. Its last
