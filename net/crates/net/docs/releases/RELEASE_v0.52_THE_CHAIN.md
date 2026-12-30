@@ -87,7 +87,7 @@ A new example, `vehicle`, runs the computers of a BMW G90 and a Mercedes W214 on
 - **Lost announcements are repaired sooner.** On Linux, one lost packet could hide a service for minutes.
 - **Asking for a channel that does not exist yet** no longer counts as a failed login. It could lock a caller out for 30 seconds.
 - **Clocks may differ by up to 15 seconds** in protected calls and in discovery. A clock that was 20 ms ahead had every protected call refused.
-- **Large protected requests may take their time.** All of one had to arrive within 30 seconds, which for 4 MiB needs about 1.2 Mbit/s. Now its first packet has to come in time, and the rest may take up to five minutes. This holds in the browser too.
+- **Large protected requests may take their time.** All of one had to arrive within 30 seconds, which for 4 MiB needs about 1.2 Mbit/s. Now its first packet has to come in time, and the rest may take up to five minutes. A request of which nothing arrives for 40 seconds is dropped. This holds in the browser too.
 - **`close_stream_gracefully`** in Rust closes a stream once everything on it has arrived.
 
 | Measured on an M1 Max, one run each | Before | After |
