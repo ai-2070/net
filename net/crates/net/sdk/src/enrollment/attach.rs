@@ -98,6 +98,11 @@ pub async fn attach_contact(
             .await;
             match attempt {
                 Ok(Ok(_)) => return Ok(AttachPath::Direct),
+                // It has no more room for this address. The relay has another.
+                Ok(Err(e)) if contact.relay.is_some() && e.is_refused_for_room() => {
+                    direct_failure = Some(format!("direct {addr}: {e}"));
+                    break;
+                }
                 // The contact itself answered, and says the same over the relay.
                 Ok(Err(e @ AdapterError::SessionRefused(_))) => {
                     return Err(AttachError(format!("direct {addr}: {e}")))
@@ -370,13 +375,15 @@ impl Keeper {
         let others: Vec<_> = others.collect();
         let chosen = named.into_iter().chain(self.listed.iter().cloned());
         let chosen: Vec<_> = chosen.collect();
-        let tried = |hub: &HubContact, ok| self.book.lock().tried(hub, ok, unix_now());
+        let mut results = Vec::new();
+        let tried = |hub: &HubContact, ok| results.push((hub.clone(), ok));
         let wait = match (round, u32::try_from(chosen.len() + others.len())) {
             (1.., Ok(hubs)) => self.wait.max(HUB_WAIT * hubs),
             _ => self.wait,
         };
         let attempt = attach_chosen(node, chosen, others, wait, tried).await;
         let attached = attempt.as_ref().ok().copied().flatten();
+        self.book.lock().round(&results, false, unix_now());
         if attached.is_some() {
             // Others take the way through the hub from it only once this node
             // has named it.
@@ -458,12 +465,15 @@ impl Keeper {
                 });
             }
         }
+        let mut results = Vec::new();
         while let Some(done) = dials.join_next().await {
             if let Ok((hub, ok)) = done {
-                self.book.lock().tried(&hub, ok, unix_now());
-                live += usize::from(ok);
+                results.push((hub, ok));
             }
         }
+        let online = live > 0 || attached.is_some_and(|hub| is_live(node, hub));
+        self.book.lock().round(&results, online, unix_now());
+        live += results.iter().filter(|(_, ok)| *ok).count();
         self.state.lock().peer_hubs = live;
     }
 }

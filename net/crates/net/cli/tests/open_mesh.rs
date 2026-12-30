@@ -1305,3 +1305,23 @@ fn a_member_remembers_where_its_descriptor_moved_to() {
     *body.lock().unwrap() = "<html>Bad gateway</html>".to_string();
     up(&moved);
 }
+
+/// One directory with a broken descriptor is that mesh's trouble only.
+#[cfg(unix)]
+#[test]
+fn a_broken_descriptor_does_not_stop_other_meshes() {
+    let fx = Fx::new();
+    let root = fx.root("root.toml");
+    for name in ["street", "office"] {
+        fx.join_alone(&[&fx.descriptor(&root, name, "1d")]);
+    }
+    let broken = Path::new(&home_dir(&fx, "office")).join("descriptor");
+    assert!(broken.exists());
+    std::fs::write(broken, "nonsense").unwrap();
+    for mesh in [&["--mesh", "street"][..], &["--mesh", "home", "--private"]] {
+        drop(fx.node(&[&["up"], mesh, &LOCAL].concat()));
+    }
+    let why = fx.refused(&["up", "--mesh", "office"]);
+    assert!(why.contains("no mesh called `office`"), "{why}");
+    assert!(why.contains("unusable mesh descriptor"), "{why}");
+}

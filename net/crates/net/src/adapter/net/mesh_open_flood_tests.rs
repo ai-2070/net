@@ -10,7 +10,12 @@ use super::*;
 const PSK: [u8; 32] = [0x4F; 32];
 
 async fn node() -> Arc<MeshNode> {
+    node_with(|config| config).await
+}
+
+async fn node_with(set: impl FnOnce(MeshNodeConfig) -> MeshNodeConfig) -> Arc<MeshNode> {
     let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), PSK).with_public_psk(true);
+    let config = set(config);
     let node = MeshNode::new(EntityKeypair::generate(), config).await;
     let node = Arc::new(node.expect("node"));
     node.start();
@@ -179,4 +184,27 @@ async fn an_identity_can_be_proven_again_on_the_same_session() {
     proof.expect("proven again");
     assert!(known());
     assert_eq!(caller.peer_session_id(provider.node_id()), session);
+}
+
+/// A session whose first message had a forged address stays for minutes. They get
+/// half of the places, and the rest is for those who receive at their address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forged_addresses_do_not_take_every_place() {
+    const MOST: usize = 10;
+    let target = node_with(|config| config.with_max_sessions(MOST)).await;
+    let ctx = target.dispatch_ctx();
+    for n in 0..4 * MOST as u32 {
+        let (packet, header) = msg1(&target);
+        let parsed = ParsedPacket::parse(packet, forged(n)).unwrap();
+        MeshNode::schedule_routed_handshake(parsed, header, forged(n), &ctx);
+        // Far slower than what the handshake budget would stop.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let taken = target.peers.len();
+    assert!((MOST / 2..MOST).contains(&taken), "{taken} of {MOST}");
+    let newcomer = node().await;
+    newcomer
+        .connect_via(target.local_addr(), target.public_key(), target.node_id())
+        .await
+        .expect("a newcomer gets in");
 }

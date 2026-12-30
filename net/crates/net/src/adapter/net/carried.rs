@@ -44,7 +44,7 @@ impl Carried {
     /// Whether to pass on a handshake of `from` for `to` that came from
     /// `source`; `None` when a hub that this node chose let it through.
     /// `is_from`: whether `from` is known to have sent it. Anybody can write
-    /// another's id on one, so only then is an answer expected.
+    /// another's id on one, so only then is an answer expected, or is it one.
     pub(super) fn take(
         &mut self,
         from: u64,
@@ -59,7 +59,8 @@ impl Carried {
             self.from = Tally::default();
             self.asked.retain(|_, (_, until)| *until > now);
         }
-        if let Some((left, until)) = self.asked.get_mut(&(to, from)) {
+        let answers = self.asked.get_mut(&(to, from)).filter(|_| is_from);
+        if let Some((left, until)) = answers {
             if *left > 0 && *until > now {
                 *left -= 1;
                 return true;
@@ -124,6 +125,10 @@ mod tests {
         assert!(carried.take(1, 2, at("192.0.2.1:1"), true, now));
         assert!(carried.take(1, 4, at("192.0.2.3:1"), false, now));
         while carried.take(9, 1, None, true, now) {}
+        // Somebody else in the name of the one that was asked.
+        for _ in 0..2 * ANSWERS {
+            assert!(!carried.take(2, 1, at("192.0.2.4:1"), false, now));
+        }
         for _ in 0..ANSWERS {
             assert!(carried.take(2, 1, at("192.0.2.2:1"), true, now));
         }

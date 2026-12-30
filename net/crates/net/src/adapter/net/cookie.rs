@@ -3,7 +3,8 @@
 //!
 //! Source addresses in UDP can be forged, so on an open mesh one machine could
 //! use up the handshakes a node answers each second, and no limit per address
-//! would notice. A node that has spent half of them answers the rest with a
+//! would notice. A node that has spent half of them, or has sessions in half of
+//! the places it has for them, answers the rest with a
 //! [`Packet::Challenge`]: a cookie, for which it does no Noise work and keeps no
 //! state. The initiator sends its handshake again behind the cookie
 //! ([`Packet::Answer`]). Only somebody who gets mail at the address can do that,

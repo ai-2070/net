@@ -115,7 +115,8 @@ let anyone use, and run it in a container or under another account if in doubt.
   total is the limit that holds, and one person can use all of it up.
 
 `--public` cannot be combined with `--allow` or `--owner-root`. To offer some tools
-to everybody and others to a few, run `wrap` twice. If the server adds a tool while
+to everybody and others to a few, run `wrap` twice. On an open mesh one node can offer
+about 125 tools, public or not, and `wrap` says so when there are more. If the server adds a tool while
 it runs, that one is public too.
 
 ## Credential status

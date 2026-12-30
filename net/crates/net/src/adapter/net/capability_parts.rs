@@ -1301,6 +1301,11 @@ impl CapabilityParts {
         plane
     }
 
+    /// What this node keeps of one publisher, and others on its mesh do too.
+    pub(super) fn profile(&self) -> ReceiverProfile {
+        self.profile
+    }
+
     /// The plane with explicit budgets.
     pub(crate) fn with_budgets(verify_budget: u32, serve_budget: u32, cache_bytes: usize) -> Self {
         Self {
@@ -3052,10 +3057,12 @@ impl MeshNode {
     /// set must be expressible as entries, no entry may be larger than a
     /// native receiver buffers ([`ReceiverProfile::NATIVE`]), and the
     /// bodies together must fit a receiver's per-origin store budget
-    /// ([`EntryStoreLimits::DEFAULT`]). Packet size no longer matters:
-    /// what does not fit one packet goes out as parts.
+    /// ([`EntryStoreLimits::DEFAULT`]). On an open mesh receivers keep far less
+    /// of one publisher, as this node does itself: that is `receiver`. Packet
+    /// size no longer matters: what does not fit one packet goes out as parts.
     pub(super) fn check_parts_announceable(
         ann: &CapabilityAnnouncement,
+        receiver: ReceiverProfile,
     ) -> Result<(), crate::error::AdapterError> {
         use crate::error::{AdapterError, AnnounceRefusal};
         let entries = entries_from_announcement(ann).map_err(|e| {
@@ -3063,8 +3070,20 @@ impl MeshNode {
                 reason: e.to_string(),
             })
         })?;
-        let max_entry = ReceiverProfile::NATIVE.max_entry_bytes;
-        let budget = EntryStoreLimits::DEFAULT.max_bytes_per_origin;
+        let max_entry = receiver.max_entry_bytes;
+        let budget =
+            (EntryStoreLimits::DEFAULT.max_bytes_per_origin).min(receiver.max_stream_bytes);
+        let tags: usize = entries.iter().map(CapabilityEntry::tag_count).sum();
+        let count = tags.max(entries.len());
+        if count > receiver.max_entries_per_stream {
+            return Err(AdapterError::AnnounceRefused(
+                AnnounceRefusal::TooManyTags {
+                    self_indexed: false,
+                    count,
+                    max: receiver.max_entries_per_stream,
+                },
+            ));
+        }
         let mut total = 0usize;
         for entry in &entries {
             let body = entry.encode_body();

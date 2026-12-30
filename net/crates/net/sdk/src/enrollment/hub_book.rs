@@ -28,6 +28,8 @@ const NEW_AT_ONCE: usize = 4;
 /// Without this, whoever fills the book first keeps out all that come later, and
 /// a node that stays attached tries none.
 const KEPT_FOR: u64 = 600;
+/// Until a hub is tried again after a round in which none answered.
+const AFTER_NONE: u64 = 30;
 /// Attempts after which a hub is forgotten: one that never answered, and one
 /// that once did.
 const FORGET_UNREACHED: u32 = 3;
@@ -201,10 +203,28 @@ impl HubBook {
         self.held(hub).is_none_or(|entry| entry.retry_at <= now)
     }
 
+    /// How the attempts of one round ended. When no hub answered and nothing
+    /// else says that this node is `online`, it probably is not, and that is
+    /// held against none of them.
+    pub(super) fn round(&mut self, results: &[(HubContact, bool)], online: bool, now: u64) {
+        let online = online || results.iter().any(|(_, attached)| *attached);
+        for (hub, attached) in results {
+            if online {
+                self.tried(hub, *attached, now);
+            } else if let Some(entry) = self.entry(hub) {
+                entry.retry_at = now + AFTER_NONE;
+            }
+        }
+    }
+
+    fn entry(&mut self, hub: &HubContact) -> Option<&mut Entry> {
+        let id = hub.entity.as_bytes();
+        self.hubs.iter_mut().find(|h| h.entity == *id)
+    }
+
     /// How an attempt to attach to `hub` ended.
-    pub(super) fn tried(&mut self, hub: &HubContact, attached: bool, now: u64) {
-        let id = *hub.entity.as_bytes();
-        let Some(entry) = self.hubs.iter_mut().find(|h| h.entity == id) else {
+    fn tried(&mut self, hub: &HubContact, attached: bool, now: u64) {
+        let Some(entry) = self.entry(hub) else {
             return;
         };
         if attached {
@@ -314,6 +334,32 @@ mod tests {
         let at = book.ranked().1[0].endpoint.clone().unwrap();
         assert_eq!(at.as_str(), "192.0.2.99:1");
         assert!(book.is_due(&contact(2), 20));
+    }
+
+    #[test]
+    fn a_node_that_is_offline_forgets_no_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = hub(200).entity;
+        let mut book = HubBook::open(dir.path());
+        book.note(&[hub(1), hub(2)], &own, &[], 10);
+        let none = [(contact(1), false), (contact(2), false)];
+        for now in 0..100 {
+            book.round(&none, false, 100 * now);
+        }
+        assert_eq!(book.len(), 2);
+        assert!(
+            !book.is_due(&contact(1), 9_901),
+            "nor calls it all the time"
+        );
+        // One that does not answer while another does is gone in the end.
+        for now in 0..u64::from(FORGET_UNREACHED) {
+            book.round(&[none[0].clone(), (contact(2), true)], false, now);
+        }
+        assert_eq!(book.ranked().1, [contact(2)]);
+        for now in 0..u64::from(FORGET_REACHED) {
+            book.round(&none[1..], true, now);
+        }
+        assert_eq!(book.len(), 0, "this node is online by other means");
     }
 
     #[test]

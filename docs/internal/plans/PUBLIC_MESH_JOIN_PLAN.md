@@ -203,6 +203,18 @@ itself. The session authenticates neither.
 | `up --private --join` took the key of an open mesh. | Refused before the invite is redeemed. | `a_private_mesh_takes_no_public_key_and_no_shared_identity` |
 | A call that timed out made room for another while the server still worked on it. | It counts until the server answers, or for another 60 s. | `a_call_that_was_given_up_is_held_until_the_server_answers` |
 
+**Fixed after a fourth review**, 2026-12-30.
+
+| What went wrong | Fix | Witness |
+|---|---|---|
+| Slow handshakes from forged addresses took every session of a node, for 15 minutes each. | Once half are taken, a newcomer has to answer a cookie. | `forged_addresses_do_not_take_every_place` |
+| A copy of an organization's announcement from a peer that is not believed made the hub's own copy a duplicate. | Belief comes before the record of duplicates. | `a_copy_from_somebody_not_believed_keeps_nobody_elses_out` |
+| A forged handshake used up the allowance for an answer that was passed on. | Only the node that was asked can use it. | `an_answer_gets_through_when_nothing_else_does` |
+| A publisher with more than others keep on an open mesh was partly invisible, and was not told. | The announcement is refused with the reason: 256 tags, 128 KiB. | `what_an_open_mesh_does_not_keep_is_not_announced` |
+| A node without a network forgot its hubs. | A round in which nobody answers counts against none of them. | `a_node_that_is_offline_forgets_no_hub` |
+| A hub with no room for an address was not tried through its relay. | It is. Other refusals are final as before. | `a_hub_with_no_room_for_an_address_is_reached_through_its_relay` |
+| One broken descriptor on disk stopped the commands for other meshes. | That one is passed over, with a warning. | `a_broken_descriptor_does_not_stop_other_meshes` |
+
 What remains:
 
 - A flood that fills the link itself. That is for the hosting provider.

@@ -516,7 +516,7 @@ impl std::fmt::Display for Refusal {
             Self::NotCurrent => "the membership has expired or was revoked",
             Self::UnprovenNode => "the node did not prove which node it is",
             Self::OtherTime => "the clocks of the two nodes differ by more than five minutes",
-            Self::Full => "it has no room for another session from that address",
+            Self::Full => crate::error::NO_ROOM,
         })
     }
 }
@@ -594,6 +594,16 @@ mod tests {
         let payload = with_membership(vec![LOCAL_FLAGS], Carrier::Other, Some(&shown));
         same(decode_membership(&payload, Carrier::Other));
         assert_eq!(decode_refusal(&payload), None);
+    }
+
+    /// The one refusal that another way to the node may get past.
+    #[test]
+    fn a_refusal_for_room_is_told_apart() {
+        let refused = |r: Refusal| {
+            crate::error::AdapterError::SessionRefused(format!("node 0x1 refused: {r}"))
+        };
+        assert!(refused(Refusal::Full).is_refused_for_room());
+        assert!(!refused(Refusal::UnprovenNode).is_refused_for_room());
     }
 
     #[test]

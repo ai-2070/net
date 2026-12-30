@@ -847,6 +847,19 @@ pub fn decide_scoped_relay(
     gate: &ScopedAnnRelayGate,
     now_secs: u64,
 ) -> Option<ScopedRelayAdmit> {
+    decide_scoped_relay_from(frame_bytes, from_node, gate, now_secs, |_| true)
+}
+
+/// [`decide_scoped_relay`] where `from_node` may not be believed about every
+/// provider: `believes` is asked about the provider's node id when that is
+/// another one. A frame it refuses leaves nothing behind in `gate`.
+pub fn decide_scoped_relay_from(
+    frame_bytes: &[u8],
+    from_node: u64,
+    gate: &ScopedAnnRelayGate,
+    now_secs: u64,
+    believes: impl FnOnce(u64) -> bool,
+) -> Option<ScopedRelayAdmit> {
     // A session-authenticated peer is always a real node id; 0 is the
     // unresolved sentinel and must never prime the gate or be forwarded from.
     if from_node == 0 {
@@ -857,6 +870,10 @@ pub fn decide_scoped_relay(
     // dropped. Nothing here is remembered, so an unverified frame still
     // cannot prime the gate.
     let claimed = ScopedCapabilityAnnouncement::claimed_identity(frame.envelope)?;
+    let provider = claimed.provider.node_id();
+    if provider != from_node && !believes(provider) {
+        return None;
+    }
     let parts = claimed.parts;
     let claimed = RelayDedupKey {
         provider: claimed.provider,
@@ -1338,6 +1355,25 @@ mod tests {
         assert_eq!(gate.len(), 0);
         // The provider's own session admits it.
         assert!(decide_scoped_relay(&frame, provider_node, &gate, 1_000).is_some());
+    }
+
+    /// A copy from a peer that is not believed about the provider does not turn
+    /// the one that comes after it into a duplicate.
+    #[test]
+    fn a_copy_from_somebody_not_believed_keeps_nobody_elses_out() {
+        let gate = ScopedAnnRelayGate::new();
+        let (frame, provider_node) = build_owner_frame(1, 0x24, 1, 1_000_000);
+        let from = |peer, believed| {
+            let believes = |about| {
+                assert_eq!(about, provider_node);
+                believed
+            };
+            decide_scoped_relay_from(&frame, peer, &gate, 1_000, believes).is_some()
+        };
+        assert!(!from(0xBAD, false));
+        assert_eq!(gate.len(), 0);
+        assert!(from(0xABCD, true));
+        assert!(!from(0xABCE, true), "that is one");
     }
 
     #[test]

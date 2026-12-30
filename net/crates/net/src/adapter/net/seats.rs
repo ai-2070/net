@@ -162,6 +162,12 @@ impl Seats {
         })
     }
 
+    /// Whether half the seats are taken. From then on they are for those who
+    /// receive at their address, or a flood of forged ones would take them all.
+    pub(super) fn are_low(&self) -> bool {
+        self.taken.lock().total >= self.most / 2
+    }
+
     #[cfg(test)]
     fn is_unused(&self) -> bool {
         let taken = self.taken.lock();

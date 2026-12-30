@@ -38129,8 +38129,8 @@ impl MeshNode {
 
     /// `receives`: whether the sender proved that it receives at `source`. On an
     /// open mesh only such a one, or one this node asked, may use the second
-    /// half of what is answered in a second; the others are told how
-    /// ([`cookie`]).
+    /// half of what is answered in a second, and of the sessions this node has
+    /// room for; the others are told how ([`cookie`]).
     fn pace_routed_handshake(
         parsed: ParsedPacket,
         routing_header: RoutingHeader,
@@ -38161,7 +38161,11 @@ impl MeshNode {
             let admitted = pacer.check_and_record(initiator);
             (Paced::Initiator(initiator), admitted)
         } else {
-            among_all(Paced::Source(seats::Source::of(source)), ALL / 2)
+            let of_source = Paced::Source(seats::Source::of(source));
+            match ctx.seats.are_low() {
+                true => (of_source, false),
+                false => among_all(of_source, ALL / 2),
+            }
         };
         if !admitted {
             if matches!(paced, Paced::Source(_)) {
@@ -40112,11 +40116,15 @@ impl MeshNode {
                 }
                 // Decode the relay frame, outer-verify, bind the direct origin,
                 // check expiry, and dedup — a pure decision, no I/O (OA3-5 §3.2).
-                let Some(admit) = super::behavior::org_scoped_relay::decide_scoped_relay(
+                // Not from a node this one does not believe about the provider,
+                // whose copy must not make a later one a duplicate.
+                let believes = |origin| ctx.carriage.believes_about(from_node, origin);
+                let Some(admit) = super::behavior::org_scoped_relay::decide_scoped_relay_from(
                     &payload,
                     from_node,
                     &ctx.scoped_relay_gate,
                     now_secs,
+                    believes,
                 ) else {
                     continue;
                 };
@@ -40124,9 +40132,6 @@ impl MeshNode {
                 // hop cap — an authority-less relay forwards even though it can
                 // never open or store the envelope.
                 let origin = admit.envelope.provider().node_id();
-                if origin != from_node && !ctx.carriage.believes_about(from_node, origin) {
-                    continue;
-                }
                 if let Some(frame) = admit.forward {
                     if ctx.carriage.serves(origin) {
                         Self::forward_scoped_announcement(frame, origin, from_node, ctx);
@@ -57765,7 +57770,7 @@ impl MeshNode {
     /// broke sets that announced fine on 0.47).
     fn check_emission_fits(&self, ann: &CapabilityAnnouncement) -> Result<(), AdapterError> {
         if self.config.capability_parts {
-            match Self::check_parts_announceable(ann) {
+            match Self::check_parts_announceable(ann, self.capability_parts.profile()) {
                 Err(AdapterError::AnnounceRefused(crate::error::AnnounceRefusal::NotEntries {
                     ..
                 })) if Self::check_announcement_fits(ann).is_ok() => Ok(()),
@@ -67434,6 +67439,41 @@ mod fold_publisher_helpers_tests {
         node.announcement_bytes_for_send().expect("published");
         let (third_era, _) = node.capability_parts.own().current().expect("a new era");
         assert!(third_era > first_era);
+    }
+
+    /// On an open mesh others keep little of one publisher and drop the rest
+    /// without a word, so the publisher is told.
+    #[tokio::test]
+    async fn what_an_open_mesh_does_not_keep_is_not_announced() {
+        use crate::error::AnnounceRefusal;
+        let tags = |n: usize| {
+            let tags = (0..n).map(|i| format!("t{i}"));
+            tags.fold(CapabilitySet::new(), CapabilitySet::add_tag)
+        };
+        let large = || {
+            let keys = (0..4).map(|i| format!("k{i}"));
+            keys.fold(CapabilitySet::new(), |set, key| {
+                set.with_metadata(key, "x".repeat(40_000))
+            })
+        };
+        for open in [false, true] {
+            let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let config = MeshNodeConfig::new(addr, [0x42; 32]).with_public_psk(open);
+            let node = MeshNode::new(EntityKeypair::generate(), config);
+            let node = Arc::new(node.await.expect("node"));
+            for (set, kind) in [
+                (tags(100), None),
+                (tags(400), Some("too_many_tags")),
+                (large(), Some("over_origin_budget")),
+            ] {
+                let answer = node.announce_capabilities(set).await;
+                let refused = answer.err().map(|e| {
+                    let refusal = e.announce_refusal().map(AnnounceRefusal::kind);
+                    refusal.expect("a refusal")
+                });
+                assert_eq!(refused, kind.filter(|_| open), "open: {open}");
+            }
+        }
     }
 
     /// Capability parts slice 6: every announce-time refusal is the typed

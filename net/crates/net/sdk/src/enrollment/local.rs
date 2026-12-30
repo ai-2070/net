@@ -517,6 +517,7 @@ pub fn find(
 }
 
 /// Every mesh of `profile` beside its own, with the descriptor of an open one.
+/// One whose descriptor cannot be read is left out, with a warning.
 pub fn meshes(profile: &str) -> Result<Vec<(PathBuf, Option<MeshDescriptor>)>> {
     let own = node_state::state_dir(profile).map_err(|e| refused(e.to_string()))?;
     let Some(nodes) = own.parent() else {
@@ -535,8 +536,14 @@ pub fn meshes(profile: &str) -> Result<Vec<(PathBuf, Option<MeshDescriptor>)>> {
             continue;
         }
         if let Ok(text) = std::fs::read_to_string(dir.join(DESCRIPTOR_FILE)) {
-            let descriptor = MeshDescriptor::inspect(&text).map_err(|e| failed(&dir, e))?;
-            found.push((dir, Some(descriptor)));
+            match MeshDescriptor::inspect(&text) {
+                Ok(descriptor) => found.push((dir, Some(descriptor))),
+                // It is no reason to refuse work on the others.
+                Err(e) => tracing::warn!(
+                    "passing over {}, which has an unusable mesh descriptor: {e}",
+                    dir.display()
+                ),
+            }
         } else if is_private(&dir) {
             found.push((dir, None));
         }
