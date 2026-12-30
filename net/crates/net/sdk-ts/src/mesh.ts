@@ -36,6 +36,7 @@
  * ```
  */
 
+import type { JoinOpenOptions, OpenMeshStatus } from '@net-mesh/core';
 import { NetMesh as NapiNetMesh, announceRefusalKind as nativeAnnounceRefusalKind } from '@net-mesh/core';
 import type {
   IslandCriteria,
@@ -695,6 +696,46 @@ export class MeshNode {
       ...subnetOptions,
     });
     return new MeshNode(native);
+  }
+
+  /**
+   * Put this program on an open mesh: find or make its identity there, start
+   * its node and attach it to a hub. The node it returns is started. Rejects
+   * when no hub answers.
+   *
+   * The mesh key is public, so anyone may be on the other end: whatever the
+   * node serves, strangers can call.
+   *
+   * ```typescript
+   * const node = await MeshNode.joinOpen({ mesh: 'street', app: 'my-app' });
+   * ```
+   */
+  static async joinOpen(options: JoinOpenOptions): Promise<MeshNode> {
+    return new MeshNode(await NapiNetMesh.joinOpen(options));
+  }
+
+  /** How a {@link joinOpen} node stands on its mesh; `null` for any other. */
+  openMeshStatus(...args: Parameters<NapiNetMesh['openMeshStatus']>): OpenMeshStatus | null {
+    return this.native.openMeshStatus(...args);
+  }
+
+  /**
+   * Make sure there is a session with `nodeId` before talking to it: a node
+   * learned of through a hub is reachable even though none was ever opened.
+   * Tries it directly, then through the hub, within `timeoutMs` (default:
+   * 10000).
+   */
+  ensureSession(...args: Parameters<NapiNetMesh['ensureSession']>): ReturnType<NapiNetMesh['ensureSession']> {
+    return this.native.ensureSession(...args);
+  }
+
+  /**
+   * Prove to `peerNodeId`, on the current session, that this node holds its
+   * identity's key. A provider that lets in only the callers it lists needs it
+   * before a direct call; a new session needs it again.
+   */
+  proveIdentityTo(...args: Parameters<NapiNetMesh['proveIdentityTo']>): Promise<void> {
+    return this.native.proveIdentityTo(...args);
   }
 
   /** 32-byte ed25519 entity id for this mesh. */

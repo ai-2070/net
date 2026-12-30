@@ -54,6 +54,20 @@ instructions below end with exactly that.
 Receiving events back needs an adapter that retains them (Redis, JetStream) or the
 mesh transport between two nodes. That is a separate decision, not a default.
 
+## The command line
+
+`net-mesh` runs nodes, joins meshes and wraps tools without any code of yours. It
+is a separate binary, the same one from each ecosystem:
+
+```sh
+cargo install net-cli
+npm i -g @net-mesh/cli
+pip install net-mesh-cli
+```
+
+[Join an open mesh](/docs/start/join-a-mesh) is one command from there. See the
+[CLI reference](/docs/reference/cli) for the rest.
+
 ## Deck, the operator TUI
 
 A separate binary that nothing else depends on. Install it from whichever

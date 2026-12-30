@@ -1,5 +1,6 @@
 """Type stubs for net native module."""
 
+import os
 from typing import Iterator, Optional
 
 class IngestResult:
@@ -1509,6 +1510,46 @@ class NetMesh:
         on the shard derived from its stream id, so a consumer polls
         every shard. `StoredEvent.raw` is the payload itself."""
         ...
+
+    @staticmethod
+    def join_open(
+        mesh: str,
+        app: str,
+        *,
+        profile: Optional[str] = None,
+        state_dir: Optional[Union[str, os.PathLike[str]]] = None,
+        bind_addr: Optional[str] = None,
+        wait_ms: Optional[int] = None,
+    ) -> "NetMesh":
+        """Put this program on an open mesh: find or make its identity there,
+        start its node and attach it to a hub.
+
+        `mesh` is the name of a mesh joined on this machine (by the CLI too),
+        or ``<descriptor file or text>#<root key>``. `app` names the program
+        there, in 1-64 characters of ``[A-Za-z0-9._-]``; the identity is kept
+        under that name and used the next time. The mesh key is public, so
+        anyone may be on the other end: whatever the node serves, strangers can
+        call. Raises ``ValueError`` when `mesh` or `app` cannot be used, and
+        ``RuntimeError`` when no hub answers within `wait_ms` (20 seconds) or
+        another process runs as `app`."""
+
+    def open_mesh_status(self) -> Optional[Dict[str, Any]]:
+        """How a `join_open` node stands on its mesh: the ``mesh``'s name, the
+        node id of the ``hub`` it is attached to (``None`` while there is
+        none) and the last ``error``. ``None`` for any other node."""
+
+    def ensure_session(self, node_id: int, timeout_ms: int = 10_000) -> str:
+        """Make sure there is a session with `node_id` before talking to it: a
+        node learned of through a hub is reachable even though none was ever
+        opened. Tries it directly, then through the hub. Returns
+        ``"existing"``, ``"direct"`` or ``"relayed"``. The node has to have
+        announced its Noise key, as every node on an open mesh does."""
+
+    def prove_identity_to(self, peer_node_id: int) -> None:
+        """Prove to `peer_node_id`, on the current session, that this node
+        holds its identity's key. A provider that lets in only the callers
+        it lists needs it before a direct call; the capability gateway does
+        it by itself. A new session needs it again."""
 
     def announce_capabilities(self, caps: dict) -> None:
         """Broadcast `caps` to every directly-connected peer and
@@ -4282,6 +4323,8 @@ class AsyncNetMesh:
         max_inflight: Optional[int] = None,
         max_wait_ms: Optional[int] = None,
     ) -> Dict[str, Any]: ...
+    async def ensure_session(self, node_id: int, timeout_ms: int = 10_000) -> str: ...
+    async def prove_identity_to(self, peer_node_id: int) -> None: ...
     async def announce_capabilities(self, caps: Dict[str, Any]) -> None: ...
     def open_stream(
         self,

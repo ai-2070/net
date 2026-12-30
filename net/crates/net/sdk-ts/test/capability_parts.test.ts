@@ -11,11 +11,6 @@ import { announceRefusalKind, MeshNode } from '../src/mesh';
 
 const PSK = '42'.repeat(32);
 
-let portSeed = 29_700;
-function nextAddr(): string {
-  return `127.0.0.1:${portSeed++}`;
-}
-
 const nodes: MeshNode[] = [];
 afterEach(async () => {
   while (nodes.length > 0) {
@@ -28,7 +23,7 @@ afterEach(async () => {
 });
 
 async function node(capabilityParts?: boolean): Promise<MeshNode> {
-  const n = await MeshNode.create({ bindAddr: nextAddr(), psk: PSK, capabilityParts });
+  const n = await MeshNode.create({ bindAddr: '127.0.0.1:0', psk: PSK, capabilityParts });
   nodes.push(n);
   return n;
 }

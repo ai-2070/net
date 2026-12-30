@@ -899,7 +899,7 @@ impl MembershipInvite {
     }
 }
 
-fn check_trust_domain_name(name: &str) -> Result<(), InviteError> {
+pub(super) fn check_trust_domain_name(name: &str) -> Result<(), InviteError> {
     let ok = !name.is_empty()
         && name.len() <= MAX_TRUST_DOMAIN_NAME
         && name

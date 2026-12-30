@@ -283,6 +283,11 @@ pub struct MeshBuilder {
     #[cfg(feature = "cortex")]
     protected_call_limits: Option<ProtectedCallLimits>,
     session_membership: SessionMembership,
+    public_psk: bool,
+    carry: Option<bool>,
+    hub_addr: Option<String>,
+    sessions_per_source: Option<usize>,
+    max_sessions: Option<usize>,
 }
 
 impl MeshBuilder {
@@ -328,6 +333,11 @@ impl MeshBuilder {
             #[cfg(feature = "cortex")]
             protected_call_limits: None,
             session_membership: SessionMembership::default(),
+            public_psk: false,
+            carry: None,
+            hub_addr: None,
+            sessions_per_source: None,
+            max_sessions: None,
         })
     }
 
@@ -702,6 +712,48 @@ impl MeshBuilder {
         self
     }
 
+    /// Say that the mesh key is public, as on an open mesh. Anybody can then
+    /// connect and claim any node id, so this node sends calls to a node it
+    /// knows by id only on a session that authenticates it.
+    pub fn public_psk(mut self, public: bool) -> Self {
+        self.public_psk = public;
+        self
+    }
+
+    /// Whether this node carries for others: relays their packets and
+    /// announcements, and introduces them to each other. By default it does for
+    /// everybody on a private mesh. Where the key is public it does only between
+    /// members of its own organization; there `true` makes a hub, which anybody
+    /// may run, and `false` carries for nobody.
+    pub fn carry(mut self, carry: bool) -> Self {
+        self.carry = Some(carry);
+        self
+    }
+
+    /// Where others reach this hub (`host:port`), announced where the key is
+    /// public so that they find it. Only with [`Self::carry`] `true`.
+    pub fn hub_addr(mut self, addr: impl Into<String>) -> Self {
+        self.hub_addr = Some(addr.into());
+        self
+    }
+
+    /// Where the key is public, the most sessions others may open to this node
+    /// from one IPv4 address or IPv6 /64. Default 64. Raise it for a hub that
+    /// serves many people behind one address. See
+    /// `MeshNodeConfig::sessions_per_source`.
+    pub fn sessions_per_source(mut self, sessions: usize) -> Self {
+        self.sessions_per_source = Some(sessions);
+        self
+    }
+
+    /// Where the key is public, the most sessions others may open to this node:
+    /// by default 16,384 for a hub and 1,024 for any other. A full node refuses
+    /// newcomers and closes nobody's session. See `MeshNodeConfig::max_sessions`.
+    pub fn max_sessions(mut self, sessions: usize) -> Self {
+        self.max_sessions = Some(sessions);
+        self
+    }
+
     /// Whose sessions this node accepts, and whom it connects to, once it
     /// belongs to an organization. By default only current members of that
     /// organization: list the others it works with in
@@ -830,6 +882,15 @@ impl MeshBuilder {
             config = config.with_admission_replay_config(replay);
         }
         config = config.with_session_membership(self.session_membership);
+        config = config.with_public_psk(self.public_psk);
+        if let Some(sessions) = self.sessions_per_source {
+            config = config.with_sessions_per_source(sessions);
+        }
+        if let Some(sessions) = self.max_sessions {
+            config = config.with_max_sessions(sessions);
+        }
+        config.carry = self.carry;
+        config.hub_addr = self.hub_addr;
         #[cfg(feature = "cortex")]
         if let Some(limits) = self.protected_call_limits {
             config = config.with_protected_call_limits(limits);
@@ -1079,6 +1140,21 @@ impl Mesh {
         budget: std::time::Duration,
     ) -> Result<net::adapter::net::SessionPath> {
         Ok(self.node.ensure_session(node_id, budget).await?)
+    }
+
+    /// Whether the session with `node_id` is known to be that node's own.
+    /// Always so for a live session, unless the mesh key is public
+    /// ([`MeshBuilder::public_psk`]).
+    pub fn peer_session_authenticated(&self, node_id: u64) -> bool {
+        self.node.peer_session_authenticated(node_id)
+    }
+
+    /// Prove to `node_id`, on the current session, that this node holds its
+    /// identity's key. A service that lets in only certain callers can then
+    /// recognize this one (`RpcContext::proven_caller`). Cheap when already
+    /// done; a new session needs it again.
+    pub async fn prove_identity_to(&self, node_id: u64) -> Result<()> {
+        Ok(self.node.prove_identity_to(node_id).await?)
     }
 
     /// Keep `node_id` attached: redial it whenever its session is missing,
@@ -2280,6 +2356,12 @@ impl Mesh {
     /// the same state.
     pub fn node_arc(&self) -> Arc<MeshNode> {
         self.node.clone()
+    }
+
+    /// The channel registry that the node of [`Self::node_arc`] uses, for the
+    /// same bindings.
+    pub fn channel_configs_arc(&self) -> Arc<ChannelConfigRegistry> {
+        self.channel_configs.clone()
     }
 
     /// Construct a `Mesh` that shares an existing `MeshNode` with

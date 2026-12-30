@@ -78,7 +78,9 @@ net = ["net/net", "dep:hex"]
 # the existing surface changes). Framing (plan §5): traversal
 # is an optimization, not a connectivity requirement. See the
 # `NAT_TRAVERSAL_PLAN.md` top-of-doc framing rules.
-nat-traversal = ["net", "net/nat-traversal"]
+# `net-sdk?/`: joining an open mesh is SDK code, and it reaches a hub behind a
+# relay only with this on.
+nat-traversal = ["net", "net/nat-traversal", "net-sdk?/nat-traversal"]
 # Port mapping — opportunistic UPnP-IGD / NAT-PMP / PCP at
 # startup. Exposes `tryPortMapping?: boolean` on `MeshOptions`.
 # Builds on `nat-traversal`.
@@ -214,15 +216,15 @@ a2a = ["delegation", "cortex"]
 payments-http = ["payments", "net-payments/http-facilitator", "dep:base64"]
 
 [dependencies]
-net = { package = "net-mesh", version = "0.51.0", path = "../..", default-features = false }
-net-sdk = { package = "net-mesh-sdk", version = "0.51.0", path = "../../sdk", default-features = false, optional = true }
+net = { package = "net-mesh", version = "0.52.0", path = "../..", default-features = false }
+net-sdk = { package = "net-mesh-sdk", version = "0.52.0", path = "../../sdk", default-features = false, optional = true }
 # The MCP bridge adapter, for the two pure helpers only (feature `mcp`).
-net-mcp = { package = "net-mesh-mcp", version = "0.51.0", path = "../../adapters/mcp", optional = true }
+net-mcp = { package = "net-mesh-mcp", version = "0.52.0", path = "../../adapters/mcp", optional = true }
 # The payments caller flow (feature `payments`): the spend engine + gateway
 # payment gate paid capabilities clear through. `mesh` brings the SDK mesh
 # surface (`MeshPaymentChannel`, `net-sdk/net`+`cortex`); `mcp-gate` the
 # `gated_invoke` payment seam.
-net-payments = { version = "0.51.0", path = "../../payments", optional = true, features = ["mcp-gate", "mesh"] }
+net-payments = { version = "0.52.0", path = "../../payments", optional = true, features = ["mcp-gate", "mesh"] }
 # The outbound HTTP-402 client base64-encodes the byte-preserved settlement
 # response for audit. Optional + `payments-http`-gated (already in the lock via
 # net-payments).

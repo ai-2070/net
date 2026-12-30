@@ -255,13 +255,14 @@ pub use mesh::SensingOffLockObservation;
 pub use mesh::UpgradeAttemptGuard;
 pub use mesh::{
     CapabilityPartStats, ControlPlaneStats, GrantedSensingRegistration, GrantedSensingUnavailable,
-    MeshNode, MeshNodeConfig, NoiseStaticKey, OrgCallInFlight, OrgLeaderMetrics,
+    KnownHub, MeshNode, MeshNodeConfig, NoiseStaticKey, OrgCallInFlight, OrgLeaderMetrics,
     OrgSensingRoutingCounters, PartitionFilter, PublishChainConflict, SensingLeaseReleaseRefused,
     SensingReadinessOverlay, SensingRegistrationError, SessionPath, StartRefused,
     StreamInboundEvent, StreamInboundSink, StreamInbox, StreamTerminal, StreamTerminalSink,
     StreamTerminals, SubnetFloorQueryError, UnregisteredChannelPolicy, ACK_RANGES_CAPABILITY_TAG,
     DEFAULT_MAX_DATAGRAM_BYTES, EVENT_PIECES_CAPABILITY_TAG, LEAST_MAX_DATAGRAM_BYTES,
-    NOISE_STATIC_KEY_CONTEXT, SHARED_DATAGRAM_CAPABILITY_TAG, TRANSFER_CHUNK_IDLE_TIMEOUT,
+    MAX_HUB_ADDR, NOISE_STATIC_KEY_CONTEXT, SHARED_DATAGRAM_CAPABILITY_TAG,
+    TRANSFER_CHUNK_IDLE_TIMEOUT,
 };
 /// Exported only so the fixtures-gated ordered-egress accessors have nameable
 /// types in integration tests; each is `#[doc(hidden)]` at its definition and
@@ -665,6 +666,12 @@ impl<K: std::hash::Hash + Eq> HandshakePacer<K> {
     /// See the type doc for why an over-budget source is throttled
     /// against a shared reserve rather than dropped outright.
     pub(crate) fn check_and_record(&mut self, source: K) -> bool {
+        self.check_within(source, self.aggregate_per_window)
+    }
+
+    /// [`Self::check_and_record`] for a source that may use only the first
+    /// `ceiling` of the admissions that all share.
+    pub(crate) fn check_within(&mut self, source: K, ceiling: u32) -> bool {
         let now = std::time::Instant::now();
         // Amortized GC: only run the O(n) `retain` sweep when one
         // of two thresholds trips:
@@ -718,7 +725,7 @@ impl<K: std::hash::Hash + Eq> HandshakePacer<K> {
         // The aggregate ceiling binds first and binds everyone: it is
         // the only one a flood cannot walk around by spoofing a fresh
         // source address per datagram.
-        if self.shared.1 >= self.aggregate_per_window {
+        if self.shared.1 >= ceiling.min(self.aggregate_per_window) {
             return false;
         }
 

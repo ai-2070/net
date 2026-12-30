@@ -339,3 +339,71 @@ async fn failures_are_not_rerouted_without_cause() {
     assert_eq!(core.stats().splices_opened.load(Ordering::Relaxed), 0);
     task.abort();
 }
+
+/// With several hubs each has a short share of the wait. A direct address that
+/// does not answer leaves enough of it for the relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_wait_still_reaches_a_hub_through_its_relay() {
+    use net_sdk::enrollment::attach::{attach_hubs, AttachPath};
+    use net_sdk::enrollment::descriptor::HubContact;
+
+    let (relay, _core, _relay) = relay().await;
+    let node = async || {
+        let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42; 32]);
+        let node = MeshNode::new(EntityKeypair::generate(), config).await;
+        let node = Arc::new(node.unwrap());
+        node.start();
+        node
+    };
+    let (hub, member) = (node().await, node().await);
+    let _registration = hub.relay_register(relay).await.unwrap();
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = |addr: SocketAddr| Some(EnrollmentEndpoint::parse(&addr.to_string()).unwrap());
+    let contact = HubContact {
+        entity: hub.entity_id().clone(),
+        noise_pubkey: *hub.public_key(),
+        endpoint: at(silent.local_addr().unwrap()),
+        relay: at(relay),
+    };
+    let attached = attach_hubs(&member, &[contact], Duration::from_secs(4)).await;
+    let attached = attached.expect("attached").expect("a hub");
+    assert_eq!(attached.path, AttachPath::Relay);
+}
+
+/// A hub counts sessions by address. A node behind a crowded one still has the
+/// relay, where it comes from another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_with_no_room_for_an_address_is_reached_through_its_relay() {
+    use net_sdk::enrollment::attach::{attach_hubs, AttachPath};
+    use net_sdk::enrollment::descriptor::HubContact;
+
+    let (relay, _core, _relay) = relay().await;
+    let node = async |sessions| {
+        let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42; 32])
+            .with_public_psk(true)
+            .with_sessions_per_source(sessions);
+        let node = MeshNode::new(EntityKeypair::generate(), config).await;
+        let node = Arc::new(node.unwrap());
+        node.start();
+        node
+    };
+    let (hub, first, second) = (node(1).await, node(64).await, node(64).await);
+    let _registration = hub.relay_register(relay).await.unwrap();
+    let at = |addr: SocketAddr| Some(EnrollmentEndpoint::parse(&addr.to_string()).unwrap());
+    let contact = HubContact {
+        entity: hub.entity_id().clone(),
+        noise_pubkey: *hub.public_key(),
+        endpoint: at(hub.local_addr()),
+        relay: at(relay),
+    };
+    let attach = async |node| {
+        let hubs = std::slice::from_ref(&contact);
+        let attached = attach_hubs(node, hubs, Duration::from_secs(20)).await;
+        attached.expect("attached").expect("a hub").path
+    };
+    assert_eq!(attach(&first).await, AttachPath::Direct);
+    let began = std::time::Instant::now();
+    assert_eq!(attach(&second).await, AttachPath::Relay);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(5), "at once: {took:?}");
+}

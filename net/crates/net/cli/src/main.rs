@@ -168,6 +168,11 @@ enum Command {
     /// erase the delivered credentials and keep the device identity.
     Leave(commands::lifecycle::LeaveArgs),
 
+    /// Run an open mesh that anybody may join: hub contacts and the signed
+    /// descriptor.
+    #[command(subcommand)]
+    Mesh(commands::mesh::MeshCommand),
+
     /// Run a blind UDP relay (the fallback path for unreachable devices).
     #[command(subcommand)]
     Relay(commands::relay::RelayCommand),
@@ -288,8 +293,25 @@ fn no_color_from_env() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
 }
 
+/// The stack the commands run on. Windows gives the main thread 1 MiB, and a
+/// debug build needs more than that to write the man page of every command.
+const STACK: usize = 8 * 1024 * 1024;
+
+fn main() -> ExitCode {
+    let commands = std::thread::Builder::new().stack_size(STACK).spawn(run);
+    match commands.map(std::thread::JoinHandle::join) {
+        Ok(Ok(code)) => code,
+        // It has said why it panicked; this is the code a panic exits with.
+        Ok(Err(_)) => ExitCode::from(101),
+        Err(e) => {
+            eprintln!("net-mesh: cannot start a thread: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
-async fn main() -> ExitCode {
+async fn run() -> ExitCode {
     let mut cli = Cli::parse();
     cli.no_color |= no_color_from_env();
     // Before dispatch, and therefore before any subcommand resolves a
@@ -383,6 +405,7 @@ async fn dispatch_inner(cli: Cli, deadline: Option<deadline::Deadline>) -> Resul
             commands::enrollment::run_enrollment(cmd, output, profile).await
         }
         Command::Invite(cmd) => commands::enrollment::run_invite(cmd, output, profile).await,
+        Command::Mesh(cmd) => commands::mesh::run(cmd, output, profile).await,
         Command::Relay(cmd) => commands::relay::run(cmd, output).await,
         Command::Join(args) => {
             Box::pin(commands::enrollment::run_join(args, output, profile)).await

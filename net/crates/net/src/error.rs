@@ -33,6 +33,9 @@ pub enum IngestionError {
     Serialization(#[from] serde_json::Error),
 }
 
+/// How a node that has no more room for an address refuses a session.
+pub(crate) const NO_ROOM: &str = "it has no room for another session from that address";
+
 /// Errors that can occur in adapter operations.
 #[derive(Debug, Error)]
 pub enum AdapterError {
@@ -278,6 +281,12 @@ pub fn classify_announce_refused_wire(wire: &str) -> Option<&'static str> {
 }
 
 impl AdapterError {
+    /// Whether the other node refused a session only because it has no room for
+    /// another from the address this one came from. Another way there may do.
+    pub fn is_refused_for_room(&self) -> bool {
+        matches!(self, Self::SessionRefused(why) if why.ends_with(NO_ROOM))
+    }
+
     /// The typed announce refusal this error carries, if it is one.
     pub fn announce_refusal(&self) -> Option<&AnnounceRefusal> {
         match self {

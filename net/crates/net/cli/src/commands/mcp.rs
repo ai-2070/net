@@ -115,8 +115,29 @@ pub struct ServeArgs {
     /// `join` / `up`): its identity, mesh PSK and the node it enrolled with,
     /// instead of `--identity` and a remote peer. `up` must not be running
     /// on it.
-    #[arg(long, value_name = "DIR", conflicts_with = "identity")]
+    #[arg(
+        long,
+        value_name = "DIR",
+        group = "membership_state",
+        conflicts_with = "identity"
+    )]
     pub joined: Option<PathBuf>,
+
+    /// Run on an open mesh, joining it first if needed: the name of one joined
+    /// before, or `<FILE or https:// address>#<ROOT_HEX>`. It has an identity
+    /// of its own there, so it runs beside `net-mesh up --mesh`.
+    #[arg(
+        long,
+        value_name = "MESH",
+        group = "membership_state",
+        conflicts_with = "identity"
+    )]
+    pub mesh: Option<String>,
+
+    /// Where `--mesh` keeps that identity, instead of a directory of its own
+    /// for `mcp serve`; a second one at the same time needs it.
+    #[arg(long, value_name = "DIR", requires = "mesh")]
+    pub state_dir: Option<PathBuf>,
 
     /// Whom that device connects to.
     #[command(flatten)]
@@ -170,6 +191,24 @@ async fn run_serve(
         let (mesh, _path, guard) = crate::deadline::run_optional(
             deadline,
             crate::commands::joined::attach(dir, &bind, peer, accepts),
+        )
+        .await?;
+        let mesh = Arc::new(mesh);
+        let shim = build_shim(&args, &mesh)?;
+        return serve_shim(mesh, shim, Some(guard)).await;
+    }
+    if let Some(mesh) = &args.mesh {
+        crate::commands::open_mesh::refuse_peer(&args.remote)?;
+        let (mesh, _path, guard) = crate::deadline::run_optional(
+            deadline,
+            crate::commands::open_mesh::attach_role(
+                mesh,
+                args.state_dir.clone(),
+                profile_name,
+                "mcp",
+                args.remote.bind.as_deref(),
+                &args.joined_policy,
+            ),
         )
         .await?;
         let mesh = Arc::new(mesh);

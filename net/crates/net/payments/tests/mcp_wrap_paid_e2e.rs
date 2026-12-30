@@ -341,6 +341,12 @@ async fn a_wrapped_paid_tool_serves_once_and_only_once_across_the_mesh() {
     // covers only the reply-channel first-reply race.
     let add_body = serde_json::to_vec(&json!({ "a": 2, "b": 3 })).unwrap();
 
+    // The tool is its owner's, and goes by the identity a caller has proven.
+    caller_mesh
+        .prove_identity_to(provider_id)
+        .await
+        .expect("the caller proves who it is");
+
     // (1) UNPAID invoke → refused before the invoker, with the
     //     `missing_quote` admission schematic on the reply header.
     let refusal = invoke_tool(&caller_mesh, provider_id, "add", &add_body, vec![])

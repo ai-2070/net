@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Any, Callable, List, Literal, Optional, TypedDict
+from typing import Any, Callable, Dict, List, Literal, Optional, TypedDict
 
 from net_sdk.capability import CapabilitySnapshot
 from net_sdk.island_claim import ExclusiveIsland
@@ -303,6 +303,57 @@ class MeshNode:
             protected_call_limits=protected_call_limits,
             admission_replay=admission_replay,
         )
+
+    @classmethod
+    def join_open(
+        cls,
+        mesh: str,
+        app: str,
+        *,
+        profile: Optional[str] = None,
+        state_dir: Optional[str] = None,
+        bind_addr: Optional[str] = None,
+        wait_ms: Optional[int] = None,
+    ) -> "MeshNode":
+        """Put this program on an open mesh: find or make its identity there,
+        start its node and attach it to a hub.
+
+        ``mesh`` is the name of a mesh joined on this machine (by the CLI too),
+        or ``<descriptor file or text>#<root key>``. ``app`` names the program
+        there; its identity is kept under that name and used the next time. The
+        mesh key is public, so anyone may be on the other end: whatever the
+        node serves, strangers can call. Raises ``ValueError`` when ``mesh`` or
+        ``app`` cannot be used, and ``RuntimeError`` when no hub answers within
+        ``wait_ms`` (20 seconds) or another process runs as ``app``.
+        """
+        node = cls.__new__(cls)
+        node._native = _NetMesh.join_open(
+            mesh,
+            app,
+            profile=profile,
+            state_dir=state_dir,
+            bind_addr=bind_addr,
+            wait_ms=wait_ms,
+        )
+        return node
+
+    def open_mesh_status(self) -> Optional[Dict[str, Any]]:
+        """How a :meth:`join_open` node stands on its mesh: the ``mesh``'s
+        name, the node id of the ``hub`` it is attached to (``None`` while
+        there is none) and the last ``error``. ``None`` for any other node."""
+        return self._native.open_mesh_status()
+
+    def ensure_session(self, node_id: int, timeout_ms: int = 10_000) -> str:
+        """Make sure there is a session with ``node_id`` before talking to it:
+        a node learned of through a hub is reachable even though none was ever
+        opened. Returns ``"existing"``, ``"direct"`` or ``"relayed"``."""
+        return self._native.ensure_session(node_id, timeout_ms)
+
+    def prove_identity_to(self, peer_node_id: int) -> None:
+        """Prove to ``peer_node_id``, on the current session, that this node
+        holds its identity's key. A provider that lets in only the callers it
+        lists needs it before a direct call; a new session needs it again."""
+        self._native.prove_identity_to(peer_node_id)
 
     def serve_subnet_exported(
         self,
@@ -1283,6 +1334,14 @@ class AsyncMeshNode:
     @property
     def local_addr(self) -> str:
         return self._sync.local_addr
+
+    async def ensure_session(self, node_id: int, timeout_ms: int = 10_000) -> str:
+        """:meth:`MeshNode.ensure_session`."""
+        return await self._native.ensure_session(node_id, timeout_ms)
+
+    async def prove_identity_to(self, peer_node_id: int) -> None:
+        """:meth:`MeshNode.prove_identity_to`."""
+        await self._native.prove_identity_to(peer_node_id)
 
     def start(self) -> None:
         self._native.start()

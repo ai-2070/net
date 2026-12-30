@@ -216,7 +216,10 @@ fn org_error_code(e: &OrgSdkError) -> c_int {
 ///   - **0x0003** — `net_org_prepare`. ADDITIVE.
 ///   - **0x0004** — `net_org_set_session_membership` and
 ///     `net_org_present_membership`. ADDITIVE.
-pub const NET_ORG_ABI_VERSION: u32 = 0x0004;
+///   - **0x0005** — `net_org_join_open_mesh`, `net_org_open_mesh_status`,
+///     `net_org_open_mesh_free`, `net_org_ensure_session` and
+///     `net_org_prove_identity`. ADDITIVE.
+pub const NET_ORG_ABI_VERSION: u32 = 0x0005;
 
 /// Return the ABI version this cdylib was built with.
 #[unsafe(no_mangle)]
@@ -2588,6 +2591,7 @@ pub extern "C" fn net_subnet_serve_exported(
 
 // Capability sensing (SENSING_OLB_COMPLETION_PLAN B2). Declared after the
 // `ffi_guard!` macro and the helpers above, which it uses.
+mod open_mesh;
 mod sensing;
 pub use sensing::*;
 #[cfg(test)]
@@ -2619,10 +2623,11 @@ mod tests {
     ///     0x0001 symbol kept its signature and semantics.
     ///   - 0x0003 — `net_org_prepare`. ADDITIVE.
     ///   - 0x0004 — the session membership calls. ADDITIVE.
+    ///   - 0x0005 — the open mesh, session and identity proof calls. ADDITIVE.
     #[test]
     fn abi_version_is_independent_and_exact() {
-        assert_eq!(net_org_abi_version(), 0x0004);
-        assert_eq!(net_org_check_abi_version(0x0004), NET_ORG_OK);
+        assert_eq!(net_org_abi_version(), 0x0005);
+        assert_eq!(net_org_check_abi_version(0x0005), NET_ORG_OK);
         // The additive bump still requires consumers to rebuild against the
         // current headers: an older expectation is refused, never waved on.
         assert_eq!(net_org_check_abi_version(0x0001), NET_ORG_ERR_NULL);

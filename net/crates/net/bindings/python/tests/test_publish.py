@@ -158,6 +158,42 @@ def test_publish_tools_default_scope_denies_remote_callers():
                 pass
 
 
+def test_a_listed_caller_gets_in_once_it_proves_who_it_is():
+    provider = net.NetMesh("127.0.0.1:0", PSK, permissive_channels=True)
+    seed = b"\x51" * 32
+    consumer = net.NetMesh(
+        "127.0.0.1:0", PSK, permissive_channels=True, identity_seed=seed
+    )
+
+    async def echo_handler(name, args_json):
+        return args_json
+
+    handle = None
+    try:
+        _handshake(consumer, provider)
+        provider.start()
+        consumer.start()
+        handle = provider.publish_tools(
+            [("echo", None, ECHO_SCHEMA)],
+            echo_handler,
+            owner_origin=net.Identity.from_seed(seed).origin_hash,
+        )
+        rpc = net.MeshRpc(consumer)
+        body = json.dumps({"message": "hi"}).encode("utf-8")
+        with pytest.raises(Exception, match="owner scope"):
+            _call_retry(rpc, provider.node_id, "echo", body, attempts=3)
+        consumer.prove_identity_to(provider.node_id)
+        assert b"hi" in _call_retry(rpc, provider.node_id, "echo", body)
+    finally:
+        if handle is not None:
+            handle.stop()
+        for m in (consumer, provider):
+            try:
+                m.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def test_publish_tools_accepts_int_as_bool_result_flags():
     """`(text, 1)` / `(text, 0)` — int-as-bool, idiomatic Python — must map to
     the tool-level is_error flag, not be rejected as a transport error that

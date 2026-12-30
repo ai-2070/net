@@ -24,6 +24,9 @@ def node(monkeypatch: pytest.MonkeyPatch):
 # straight forward. The blob/tool/rpc/aggregation methods go through
 # module-level helpers and are covered below.
 ROWS = [
+    ("open_mesh_status", (), "open_mesh_status", ()),
+    ("ensure_session", (5, 9), "ensure_session", (5, 9)),
+    ("prove_identity_to", (5,), "prove_identity_to", (5,)),
     ("discovered_nodes", (), "discovered_nodes", ()),
     ("traversal_stats", (), "traversal_stats", ()),
     ("connect_direct", (5, "ab" * 32, 9), "connect_direct", (5, "ab" * 32, 9)),
@@ -48,6 +51,16 @@ ROWS = [
     ("push_to", ("1.2.3.4:5", "{}"), "push_to", ("1.2.3.4:5", "{}")),
     ("add_route", (9, "1.2.3.4:5"), "add_route", (9, "1.2.3.4:5")),
 ]
+
+
+def test_join_open_wraps_the_node_it_joined(monkeypatch: pytest.MonkeyPatch) -> None:
+    native = MagicMock(name="NetMesh")
+    monkeypatch.setattr(mesh_mod, "_NetMesh", native)
+    joined = mesh_mod.MeshNode.join_open("street", "app", wait_ms=5)
+    native.join_open.assert_called_once_with(
+        "street", "app", profile=None, state_dir=None, bind_addr=None, wait_ms=5
+    )
+    assert joined._native is native.join_open.return_value
 
 
 def test_unset_optionals_are_omitted_not_forwarded_as_none(node) -> None:

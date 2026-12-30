@@ -504,6 +504,7 @@ mod tests {
             cancellation: RpcCancellationToken::new(),
             trace_context: None,
             org_admission: None,
+            proven_caller: None,
         };
 
         // Valid List → Ok status, body decodes to an (empty) Transfers reply.
@@ -573,6 +574,7 @@ mod tests {
                     cancellation: RpcCancellationToken::new(),
                     trace_context: None,
                     org_admission: None,
+                    proven_caller: None,
                 };
                 let resp = handler.call(ctx).await.expect("handler ok");
                 postcard::from_bytes::<TransferRpcResponse>(&resp.body).expect("decode resp")

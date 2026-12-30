@@ -1,10 +1,10 @@
 //! Delegated-invoke verification gate (`HERMES_INTEGRATION_PLAN.md` Phase 3,
 //! Slice B).
 //!
-//! A wrapped tool's owner-scope gate checks the AEAD-verified `caller_origin`
-//! — but `origin_hash` is **spoofable inside a channel** (`identity/origin.rs`:
-//! any peer admitted to the channel can mint packets under an arbitrary
-//! origin). So an invoke that wants *same-root delegation* instead carries, in
+//! A wrapped tool's owner-scope gate admits callers one by one, by the identity
+//! each has proven on its session. A call's own `origin_hash` is **spoofable
+//! inside a channel** (`identity/origin.rs`: any peer admitted to the channel
+//! can mint packets under an arbitrary origin) and proves nothing. An invoke that wants *same-root delegation* instead carries, in
 //! request headers:
 //!
 //!   * [`HDR_DELEGATION`]     — a serialized [`DelegationChain`] (`root → … → leaf`)

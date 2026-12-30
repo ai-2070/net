@@ -109,6 +109,17 @@ impl MembershipGate {
         Some((ended.owner_org, ended.verification_skew_secs))
     }
 
+    /// The organization that adopted this node, while it is a member.
+    pub(super) fn own_org(&self) -> Option<OrgId> {
+        self.authority.load().as_ref().map(|a| a.owner_org())
+    }
+
+    /// The organization that `peer`'s session was accepted on. `None` where this
+    /// node does not ask.
+    pub(super) fn admitted_org(&self, peer: u64) -> Option<OrgId> {
+        self.admitted.get(&peer).map(|a| a.cert.org_id)
+    }
+
     pub(super) fn set_credential(&self, cert: OrgMembershipCert) {
         self.credential.store(Some(Arc::new(cert)));
     }

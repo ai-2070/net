@@ -17,7 +17,7 @@ both.
 | `net_mcp.h` | 22 | 20 | 20 |
 | `net_meshdb.h` | 28 | 25 | 25 |
 | `net_meshos.h` | 23 | 22 | 22 |
-| `net_org.h` | 33 | 19 | 23 |
+| `net_org.h` | 38 | 19 | 27 |
 | `net_rpc.h` | 85 | 10 | 17 |
 | `net_sensing.h` | 16 | 0 | 0 |
 | `net_subnet.h` | 4 | 3 | 3 |
@@ -161,7 +161,7 @@ both.
 | `net_island_claim_wait_lost` | exclusive_island | – | – |
 | `net_mesh_accept` | consumer_util | – | failover, jobqueue, liveconfig, net_org_streaming, objectstore, registry, tokenchannel |
 | `net_mesh_announce_capabilities` | exclusive_island, islands, subnet | – | registry |
-| `net_mesh_arc_clone` | compute, org_call, rpc_callbacks, subnet | – | failover, jobqueue, net_org_streaming |
+| `net_mesh_arc_clone` | compute, org_call, rpc_callbacks, subnet | – | failover, jobqueue, net_org_streaming, openmesh |
 | `net_mesh_arc_free` | – | – | – |
 | `net_mesh_attached_peers` | – | – | – |
 | `net_mesh_blob_adapter_exists` | – | – | – |
@@ -197,14 +197,14 @@ both.
 | `net_mesh_find_capabilities` | – | – | – |
 | `net_mesh_find_nodes` | – | – | registry |
 | `net_mesh_find_nodes_scoped` | – | – | – |
-| `net_mesh_free` | compute, exclusive_island, islands, lifecycle, mesh_opaque, org_call, rpc_callbacks, streams, subnet, transfer | leak_fetch_blob | jobqueue, liveconfig, net_org_streaming, objectstore, registry, tokenchannel |
+| `net_mesh_free` | compute, exclusive_island, islands, lifecycle, mesh_opaque, org_call, rpc_callbacks, streams, subnet, transfer | leak_fetch_blob | jobqueue, liveconfig, net_org_streaming, objectstore, openmesh, registry, tokenchannel |
 | `net_mesh_keep_attached` | – | – | – |
 | `net_mesh_keep_attached_via` | – | – | – |
 | `net_mesh_match_islands` | exclusive_island, islands | – | – |
 | `net_mesh_max_event_size` | streams | – | – |
 | `net_mesh_nat_type` | – | – | – |
 | `net_mesh_new` | consumer_util, lifecycle, org_call, subnet | – | failover, jobqueue, liveconfig, net_org_streaming, objectstore, registry, tokenchannel |
-| `net_mesh_node_id` | consumer_util, lifecycle, mesh_opaque, rpc_callbacks, streams, transfer | double_free_fetch_blob, leak_fetch_blob | failover, jobqueue, liveconfig, net_org_streaming, objectstore, registry, tokenchannel |
+| `net_mesh_node_id` | consumer_util, lifecycle, mesh_opaque, rpc_callbacks, streams, transfer | double_free_fetch_blob, leak_fetch_blob | failover, jobqueue, liveconfig, net_org_streaming, objectstore, openmesh, registry, tokenchannel |
 | `net_mesh_open_stream` | streams | – | – |
 | `net_mesh_open_stream_inbox` | streams | – | – |
 | `net_mesh_open_stream_terminals` | – | – | – |
@@ -225,7 +225,7 @@ both.
 | `net_mesh_send_blocking` | – | – | – |
 | `net_mesh_send_with_retry` | – | – | – |
 | `net_mesh_set_reflex_override` | – | – | – |
-| `net_mesh_shutdown` | compute, exclusive_island, islands, lifecycle, mesh_opaque, org_call, rpc_callbacks, streams, subnet, transfer | leak_fetch_blob | failover, jobqueue, liveconfig, net_org_streaming, objectstore, registry, tokenchannel |
+| `net_mesh_shutdown` | compute, exclusive_island, islands, lifecycle, mesh_opaque, org_call, rpc_callbacks, streams, subnet, transfer | leak_fetch_blob | failover, jobqueue, liveconfig, net_org_streaming, objectstore, openmesh, registry, tokenchannel |
 | `net_mesh_start` | compute, exclusive_island, islands, lifecycle, mesh_opaque, org_call, rpc_callbacks, streams, subnet, transfer | double_free_fetch_blob, leak_fetch_blob | failover, jobqueue, liveconfig, net_org_streaming, objectstore, registry, tokenchannel |
 | `net_mesh_stream_free` | streams | – | – |
 | `net_mesh_stream_inbox_close` | streams | – | – |
@@ -629,15 +629,20 @@ both.
 | `net_org_call_exported` | subnet | – | – |
 | `net_org_call_streaming` | – | – | net_org_streaming |
 | `net_org_cancel_call` | – | – | – |
-| `net_org_check_abi_version` | org_call, subnet | – | net_org_streaming |
+| `net_org_check_abi_version` | org_call, subnet | – | net_org_streaming, openmesh |
 | `net_org_client_free` | org_call, subnet | – | net_org_streaming |
 | `net_org_credentials_free` | org_call | – | – |
 | `net_org_credentials_new` | org_call, subnet | – | net_org_streaming |
-| `net_org_free_cstring` | org_call, subnet | – | net_org_streaming |
+| `net_org_ensure_session` | – | – | openmesh |
+| `net_org_free_cstring` | org_call, subnet | – | net_org_streaming, openmesh |
 | `net_org_install_authority` | org_call, subnet | – | net_org_streaming |
 | `net_org_install_provider_grant_audience` | org_call | – | net_org_streaming |
+| `net_org_join_open_mesh` | – | – | openmesh |
+| `net_org_open_mesh_free` | – | – | openmesh |
+| `net_org_open_mesh_status` | – | – | openmesh |
 | `net_org_prepare` | – | – | – |
 | `net_org_present_membership` | – | – | – |
+| `net_org_prove_identity` | – | – | – |
 | `net_org_reserve_cancel_token` | org_call | – | – |
 | `net_org_reserve_handler_id` | org_call, subnet | – | net_org_streaming |
 | `net_org_response_free` | org_call, subnet | – | – |

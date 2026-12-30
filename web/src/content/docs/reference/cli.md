@@ -49,6 +49,9 @@ through its lifetime lock and authenticated control endpoint. The mesh PSK
 is generated and kept on first start, or supplied with `--psk-from
 file:<path>` or `stdin`, never on the command line.
 
+`up --join <token> --yes` redeems a private mesh's link and runs, and the same
+command runs again later without redeeming anything.
+
 With `up --enroll` the node hands out `netmesh-join_` links (bearer secrets
 unless bound with `--for`). A clean device runs `join <token>` and then
 `up`. It attaches direct first and falls back to a relay started with
@@ -566,6 +569,98 @@ net-mesh org leave --state-dir <DIR>
 ```
 
 Records the departure durably, then stops the running node; its next `up` runs on the mesh without the org. Local only: the org still accepts the certificate until `org remove`, and leaving is not revocation. Rejoining takes a new link approved with the org root.
+
+## `net-mesh mesh`
+
+Prepare an **open mesh**, one that anybody may join. Its join material is a **mesh descriptor**: the mesh key, the hubs and an expiry, signed by a mesh root key that stays offline. A descriptor is public, so the mesh key in it identifies the network and authenticates nobody. Never put a private mesh's key in one.
+
+### Join and run
+
+```
+net-mesh up --mesh <DESCRIPTOR>#<ROOT_HEX>
+```
+
+One command joins and runs, and the same one runs again later. `<DESCRIPTOR>` is a file, an `https://` address or the `netmesh-open_` text. The root key is always given with it: a descriptor signed by another root is refused, so whoever serves it is not trusted, and there is nothing to confirm. After the first time the mesh's name is enough (`up --mesh street`), and an address that cannot be reached is not needed: the node uses the descriptor it has.
+
+| Command | What it does |
+|---|---|
+| `up --mesh <MESH>` | Join if needed, then run a node on it. |
+| `join <DESCRIPTOR>#<ROOT_HEX>` | Join and check that a hub answers, without running a node. Reports the node's `origin_hash`, which a provider's `wrap --allow` takes. |
+| `wrap <NAME> --mesh <MESH> -- <COMMAND>` | Provide tools on it. Still owner-only unless `--allow` or `--owner-root` widens that, or `--public` opens them to everybody ([what that means](/docs/guides/wrap-mcp-server#open-a-tool-to-strangers)). |
+| `mcp serve --mesh <MESH>` | Use what others provide. |
+| `node status / down / leave --mesh <NAME>` | The node of that mesh. `leave` needs it stopped, is recorded on this machine only, and `join <NAME> --rejoin` undoes it. |
+
+Each mesh has its own state directory, so its node has its own identity and runs beside your other nodes. `wrap` and `mcp serve` have one each as well; a second `mcp serve` at the same time needs its own `--state-dir`. A state directory never holds both an open and a private mesh.
+
+Everybody on an open mesh can see what a node announces and the address it connects from. Joining gives nobody the right to call your tools; only `wrap --public` does.
+
+A node that loses its hub tries the ones you named with `--via`, then the descriptor's in order, then others that announced themselves, the longest known first. It keeps those in `known-hubs.json` beside its join.
+
+| Flag | What it does |
+|---|---|
+| `--hub <HOST:PORT>` | Run a hub that others reach at this public address. It carries for everybody and announces itself; nobody has to approve it. Binds that port unless `--bind` says otherwise. Give it at every start |
+| `--via <CONTACT>` | Use this hub first, as `open_mesh.contact` in the `ready` line of its `up --hub` gives it. Remembered, so once is enough. `join`, `wrap` and `mcp serve` take it too |
+
+A hub that belongs to an organization also needs `--accept-non-members`, or it serves only its own and partner members.
+
+To list a hub in a descriptor you sign, print its contact first (`hub-contact`, below), then run `up --mesh` there with the same `--state-dir` and a fixed `--bind`. A listed hub needs no `--hub`.
+
+#### With an organization
+
+A node of an organization accepts its own members, and on an open mesh the organization that certifies the hubs, which the descriptor names. Strangers on the same hub get no session with it. Adopt the node after `join`, which prints its `device`:
+
+```
+net-mesh join <DESCRIPTOR>#<ROOT_HEX> --state-dir <DIR>
+net-mesh node adopt --cert <CERT> --entity <DEVICE> --authority-dir <DIR>/authority --audience <AUDIENCE>
+net-mesh up --mesh <MESH> --state-dir <DIR>
+```
+
+- `--partner-org <ORG>` adds an organization, such as one that runs a hub of its own. `--no-hub-org` drops the one that certifies the mesh's hubs; the node then needs a hub that `--partner-org` lists. `up`, `wrap` and `mcp serve` take both, each time they start.
+- Anyone on the mesh can see which organization the node belongs to. It says so when it starts. Use a private mesh if that must not be known.
+- A provider with an organization is out of reach for strangers, so `wrap --public` is refused there unless `--accept-non-members` is given too.
+- A hub that belongs to an organization needs `--accept-non-members`, or it turns strangers away.
+
+### A private mesh beside it
+
+```
+net-mesh up --mesh <NAME> --private [--enroll | --join <TOKEN>]
+```
+
+Runs a private mesh of your own next to the others. It is off unless you ask for it: joining an open mesh never starts one. It has its own key and its own identity, and nothing crosses between the two. Later `up --mesh <NAME>` is enough. `--enroll` lets you invite others, and `--join <TOKEN>` joins somebody else's instead of starting your own.
+
+- It uses no relay unless `--relay` names one. The relay in your profile and any built-in default are ignored, because a relay learns the address of every node that uses it.
+- `--identity` is refused and the profile's identity is not used, because an identity seen on both meshes would link them.
+- A key that an open mesh known here has published is refused.
+
+Both meshes use this machine's IP address, so somebody who sees traffic to both can still connect them.
+
+`net-mesh node status --all` lists the profile's own node and every other mesh it has here.
+
+### `hub-contact`
+
+```
+net-mesh mesh hub-contact --addr <HOST:PORT> [--relay <HOST:PORT>] [--state-dir <DIR>]
+```
+
+Prints how others reach this node as a hub, as `ENTITY_HEX@HOST:PORT#NOISE_PUBKEY_HEX`, with `+relay=HOST:PORT` when it is also on a relay. It creates the node's identity on first use, without a mesh key. Run it while the node is stopped. At least one of `--addr` and `--relay` is required.
+
+### `descriptor sign`
+
+```
+net-mesh mesh descriptor sign --root-identity <PATH> (--name <NAME> | --previous <PATH>)
+                              --hub <CONTACT>... [--hub-org <ORG_HEX>] [--new-key]
+                              [--valid-for <DURATION>] --out <PATH>
+```
+
+The root is an identity file from `net-mesh identity generate`. The first descriptor gets a new mesh key and serial 1. With `--previous`, the name, the mesh key and the hub organization are kept and the serial goes up by one; the hubs are always given again. `--new-key` replaces the mesh key, which cuts off every member until it has the new descriptor. `--valid-for` defaults to `365d`. An existing `--out` file is never replaced.
+
+### `descriptor inspect`
+
+```
+net-mesh mesh descriptor inspect <FILE | - | TEXT> [--root <ROOT_HEX>]
+```
+
+Checks the signature and shows the contents. Anybody can sign a descriptor with a root of their own, so the signature alone does not show that it is the right mesh. `--root` fails unless that root signed it and it has not expired.
 
 ## `net-mesh subnet`
 

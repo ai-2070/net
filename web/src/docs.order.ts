@@ -93,7 +93,7 @@ export const DOCS_ORDER: DocsOrderConfig = {
       "right-and-wrong-use-cases",
       "how-net-compares",
     ],
-    start: ["what-is-net", "install", "quickstart", "claude-skills"],
+    start: ["what-is-net", "join-a-mesh", "install", "quickstart", "claude-skills"],
     concepts: [
       "architecture",
       "webrtc-transport",
@@ -175,6 +175,7 @@ export const DOCS_ORDER: DocsOrderConfig = {
     ],
     // Releases — newest first.
     releases: [
+      "RELEASE_v0.52_THE_CHAIN",
       "RELEASE_v0.51_DOOM_DANCE",
       "RELEASE_v0.50_FREE_BIRD",
       "RELEASE_v0.49_INTO_THE_FIRE",

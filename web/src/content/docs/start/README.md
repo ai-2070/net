@@ -8,7 +8,13 @@ description: "Understand Net's capability model, run the first program, and choo
 Begin with [What is Net?](/docs/start/what-is-net) for the capability, authority,
 and execution model.
 
-Then choose a path:
+To put this machine on a mesh right away, [join an open mesh](/docs/start/join-a-mesh):
+
+```sh
+net-mesh up --mesh <DESCRIPTOR>#<ROOT_KEY>
+```
+
+To write a program, choose a path:
 
 1. The [SDK quickstarts](/docs/sdk) announce, discover, and invoke a capability in
    Rust, TypeScript, Python, or Go.

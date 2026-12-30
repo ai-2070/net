@@ -6839,6 +6839,7 @@ impl MeshNode {
         };
         let fold = Arc::new(Mutex::new(
             RpcServerFold::new(handler as Arc<dyn RpcHandler>, emit)
+                .with_proven_callers(self.proven_callers())
                 .with_metrics(metrics_handle)
                 .with_large_response_emitter(large_emit),
         ));
@@ -7367,6 +7368,7 @@ impl MeshNode {
         let metrics_for_bridge = Arc::clone(&metrics_handle);
         let fold = Arc::new(Mutex::new(
             RpcServerStreamingFold::new(handler as Arc<dyn RpcStreamingHandler>, emit)
+                .with_proven_callers(self.proven_callers())
                 .with_public_calls(PublicStreamOwner::new(
                     self.rpc_public_streams(),
                     MeshNode::publish_stream_id(&ChannelId::new(request_channel.clone())),
@@ -10082,6 +10084,15 @@ impl MeshNode {
         reply_channel: ChannelName,
         reply_hash: ChannelHash,
     ) -> Result<(), RpcError> {
+        // Every call comes through here before it sends anything.
+        if !self.may_call_over_session(target_node_id) {
+            return Err(RpcError::NoRoute {
+                target: target_node_id,
+                reason: "the peer has not proven that it is this node; \
+                         `ensure_session` opens a session that does"
+                    .into(),
+            });
+        }
         let registry = self.rpc_reply_subscriptions_arc();
         let service_hash = xxhash_rust::xxh3::xxh3_64(service.as_bytes());
         if reply_subscription_covers(&registry, target_node_id, service_hash, service) {

@@ -19,7 +19,7 @@ wrong; picking the wrong library is not a mistake you can make.
 | `net_meshdb.h` | `NET_MESHDB_H` | Federated queries | `libnet` |
 | `net_meshos.h` | `NET_MESHOS_H` | Daemon authoring | `libnet` |
 | `net_deck.h` | `NET_DECK_H` | Operator surface | `libnet` |
-| `net_org.h` | `NET_ORG_H` | Organization capability auth, unary through duplex (own ABI stamp `NET_ORG_ABI_VERSION` `0x0004`) | `libnet` |
+| `net_org.h` | `NET_ORG_H` | Organization capability auth, unary through duplex (own ABI stamp `NET_ORG_ABI_VERSION` `0x0005`) | `libnet` |
 | `net_subnet.h` | `NET_SUBNET_H` | Subnet authority — exported serve, gateway provisioning | `libnet` |
 | `net_sensing.h` | `NET_SENSING_H` | Capability sensing — value provider, watch, sensed service call | `libnet` |
 | `net_mcp.h` | `NET_MCP_H` | MCP bridge, consent / pin surface | `libnet` |
@@ -130,7 +130,7 @@ bytes with `NET_ERR_BUFFER_TOO_SMALL` **without advancing the cursor** — size 
 ## Protected services (org)
 
 The org surface carries its **own ABI stamp**, `NET_ORG_ABI_VERSION`
-(`0x0004`), independent of `net_rpc.h`'s, checked with
+(`0x0005`), independent of `net_rpc.h`'s, checked with
 `net_org_check_abi_version(NET_ORG_ABI_VERSION)`. Pin it at init and hard-fail
 on a mismatch: the check is exact-equality, so a consumer built against an older
 header is refused, never waved on — rebuild against the current headers.

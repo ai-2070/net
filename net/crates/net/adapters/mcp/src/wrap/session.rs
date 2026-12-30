@@ -42,10 +42,13 @@ use net_sdk::tool::description_metadata_key;
 use parking_lot::Mutex;
 
 use super::catalog::{build_catalog, shared_catalog, CatalogPart, DescribeHandler, SharedCatalog};
-use super::credentials::{classify, ClassifyError, CredentialOverride, WrapEnv};
+use super::credentials::{
+    check_public, classify, ClassifyError, CredentialOverride, CredentialStatus, WrapEnv,
+};
 use super::delegation::DelegationGate;
 use super::descriptor::{
-    lower_tool, schema_hash, schema_hash_key, LoweredTool, LoweringContext, Substitutability,
+    invocation_scope_key, lower_tool, schema_hash, schema_hash_key, visibility_key, LoweredTool,
+    LoweringContext, Substitutability, INVOCATION_SCOPE_ANYONE, VISIBILITY_PUBLIC,
 };
 use super::invoke::{OwnerScope, ToolInvoker, WrapInvokeHandler};
 use super::policy::InvokePolicy;
@@ -386,6 +389,25 @@ struct Contribution {
     scope: OwnerScope,
 }
 
+impl Contribution {
+    /// `lowered`, announced as what `scope` makes of it. Lowering itself says
+    /// owner-only: the bindings share its output.
+    fn new(mut lowered: Vec<LoweredTool>, scope: OwnerScope) -> Self {
+        if scope.is_public() {
+            for tool in &mut lowered {
+                let id = tool.descriptor.tool_id.clone();
+                let meta = &mut tool.bridge_metadata;
+                meta.insert(visibility_key(&id), VISIBILITY_PUBLIC.to_string());
+                meta.insert(
+                    invocation_scope_key(&id),
+                    INVOCATION_SCOPE_ANYONE.to_string(),
+                );
+            }
+        }
+        Self { lowered, scope }
+    }
+}
+
 /// The per-mesh state every publication of a [`ServerPublisher`] shares.
 struct PublisherShared {
     /// Live contributions keyed by publication id. `BTreeMap` so the merged
@@ -597,10 +619,21 @@ impl ServerPublisher {
             config.credential_override,
             config.force,
         )?;
+        let info = config.client_info.clone();
 
-        // Connect and discover.
-        let client =
-            Arc::new(StdioMcpClient::spawn(program, args, envs, config.client_info.clone()).await?);
+        // Connect and discover. A server that strangers call does not get the
+        // secrets this process happens to have in its environment.
+        let client = Arc::new(if config.scope.is_public() {
+            let env = WrapEnv {
+                program,
+                args,
+                envs,
+            };
+            check_public(&env, config.credential_override, config.force)?;
+            StdioMcpClient::spawn_with_minimal_env(program, args, envs, info).await?
+        } else {
+            StdioMcpClient::spawn(program, args, envs, info).await?
+        });
         let init = client.initialize().await?;
 
         let ctx = LoweringContext {
@@ -645,13 +678,8 @@ impl ServerPublisher {
             shared: Arc::clone(&self.shared),
             id,
         };
-        self.shared.insert(
-            id,
-            Contribution {
-                lowered: lowered.clone(),
-                scope: config.scope.clone(),
-            },
-        );
+        self.shared
+            .insert(id, Contribution::new(lowered.clone(), config.scope.clone()));
 
         // Announce the merged set + swap the catalog, then make sure the
         // describe service is up so demand-side gateways can read the bridged
@@ -784,6 +812,10 @@ impl ServerPublisher {
             });
         }
 
+        if config.scope.is_public() && ctx.credential_status != CredentialStatus::None {
+            return Err(ClassifyError::PublicWithUnknownCredentials.into());
+        }
+
         let (lowered, skipped) = lower_local_tools(tools, &ctx);
 
         if !ctx.pricing.is_empty() {
@@ -813,13 +845,8 @@ impl ServerPublisher {
             shared: Arc::clone(&self.shared),
             id,
         };
-        self.shared.insert(
-            id,
-            Contribution {
-                lowered: lowered.clone(),
-                scope: config.scope.clone(),
-            },
-        );
+        self.shared
+            .insert(id, Contribution::new(lowered.clone(), config.scope.clone()));
 
         // Announce the merged set + swap the catalog, then make sure the
         // describe service is up. Any failure rolls this contribution back out
@@ -1071,13 +1098,7 @@ impl PublicationHandle {
         // advertising this publication's new tool set with no live handler —
         // and a sibling publication's later re-announce would keep propagating
         // it. `publish_server` already rolls back the same way.
-        let prior = shared.swap(
-            id,
-            Contribution {
-                lowered: lowered.clone(),
-                scope: self.scope.clone(),
-            },
-        );
+        let prior = shared.swap(id, Contribution::new(lowered.clone(), self.scope.clone()));
         // MCP-02: armed until the refresh commits. A refresh dropped at one
         // of its awaits puts the prior contribution back, as its explicit
         // failures do; it used to stay swapped, advertising tools with no
@@ -1280,13 +1301,7 @@ impl LocalPublicationHandle {
 
         // Swap in the new contribution, keeping the prior one so any failure
         // past this point can restore it (mirrors `PublicationHandle::refresh`).
-        let prior = shared.swap(
-            id,
-            Contribution {
-                lowered: lowered.clone(),
-                scope: self.scope.clone(),
-            },
-        );
+        let prior = shared.swap(id, Contribution::new(lowered.clone(), self.scope.clone()));
         // MCP-02: armed until the refresh commits. A refresh dropped at one
         // of its awaits puts the prior contribution back, as its explicit
         // failures do; it used to stay swapped, advertising tools with no
@@ -1530,8 +1545,8 @@ mod tests {
         assert_eq!(parts[0].catalog.tools[0].tool_id, "echo");
         assert_eq!(parts[1].catalog.tools[0].tool_id, "add");
         // Each part keeps its own publication's scope (distinct origins here).
-        assert!(parts[0].scope.allows(0) && !parts[0].scope.allows(1));
-        assert!(parts[1].scope.allows(1) && !parts[1].scope.allows(0));
+        assert!(parts[0].scope.allows(Some(0)) && !parts[0].scope.allows(Some(1)));
+        assert!(parts[1].scope.allows(Some(1)) && !parts[1].scope.allows(Some(0)));
     }
 
     #[test]
@@ -1576,10 +1591,7 @@ mod tests {
         // merged view goes live with the new tools.
         let prior = shared.swap(
             0,
-            Contribution {
-                lowered: lowered(&[("write", "writes")]),
-                scope: OwnerScope::owner_only(0),
-            },
+            Contribution::new(lowered(&[("write", "writes")]), OwnerScope::owner_only(0)),
         );
         assert!(prior.is_some(), "swap returns the prior contribution");
         let (caps, _) = shared.merged().expect("merge");
@@ -1597,10 +1609,7 @@ mod tests {
         // so a first-time refresh that fails leaves nothing advertised.
         let none_prior = shared.swap(
             9,
-            Contribution {
-                lowered: lowered(&[("temp", "temp")]),
-                scope: OwnerScope::owner_only(9),
-            },
+            Contribution::new(lowered(&[("temp", "temp")]), OwnerScope::owner_only(9)),
         );
         assert!(none_prior.is_none());
         shared.restore(9, none_prior);
@@ -1808,5 +1817,35 @@ mod tests {
             "the cancelled refresh left its tool set in place"
         );
         assert_eq!(publication.tools(), ["echo".to_string()]);
+    }
+
+    /// The library refuses it too, whoever calls it, before a server starts.
+    #[tokio::test]
+    async fn a_public_publication_needs_a_server_without_credentials() {
+        let mesh = local_mesh(0x6b).await;
+        let publisher = ServerPublisher::new(Arc::clone(&mesh));
+        let info = Implementation {
+            name: "t".into(),
+            version: "1".into(),
+        };
+        let mut config = WrapConfig::owner_only(info, mesh.origin_hash());
+        config.scope = OwnerScope::public(Default::default());
+        let started = publisher.publish_server("/no/such/server", &[], &[], config.clone());
+        assert!(matches!(started.await, Err(WrapError::Classify(_))));
+
+        let echo = [tool("echo", "says it again")];
+        let mut ctx = local_ctx();
+        ctx.credential_status = CredentialStatus::Unknown;
+        let refused = publisher.publish_tools(&echo, Arc::new(Answers), ctx, config.clone());
+        assert!(matches!(refused.await, Err(WrapError::Classify(_))));
+
+        let served = publisher.publish_tools(&echo, Arc::new(Answers), local_ctx(), config);
+        let served = served.await.expect("a tool without credentials");
+        let info = publisher.shared.catalog.read().await[0].catalog.tools[0].clone();
+        assert_eq!(
+            (&*info.visibility, &*info.invocation_scope),
+            ("public", "anyone")
+        );
+        served.withdraw().await.unwrap();
     }
 }

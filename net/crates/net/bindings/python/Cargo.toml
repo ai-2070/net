@@ -112,7 +112,9 @@ net = ["net/net", "dep:hex"]
 # default — the routed-handshake path reaches every peer
 # regardless of this feature. Framing (plan §5): traversal is
 # an optimization, not a connectivity requirement.
-nat-traversal = ["net", "net/nat-traversal"]
+# `net-sdk?/`: joining an open mesh is SDK code, and it reaches a hub behind a
+# relay only with this on.
+nat-traversal = ["net", "net/nat-traversal", "net-sdk?/nat-traversal"]
 # Port mapping — opportunistic UPnP / NAT-PMP / PCP. Exposes
 # `try_port_mapping=None` as a `NetMesh.__init__` kwarg. Builds
 # on `nat-traversal`.
@@ -248,13 +250,13 @@ publish = ["mcp", "delegation", "cortex"]
 a2a = ["delegation", "cortex"]
 
 [dependencies]
-net = { package = "net-mesh", version = "0.51.0", path = "../..", default-features = false }
-net-sdk = { package = "net-mesh-sdk", version = "0.51.0", path = "../../sdk", default-features = false, optional = true }
+net = { package = "net-mesh", version = "0.52.0", path = "../..", default-features = false }
+net-sdk = { package = "net-mesh-sdk", version = "0.52.0", path = "../../sdk", default-features = false, optional = true }
 # The MCP bridge adapter, for the two pure helpers only (feature `mcp`).
-net-mcp = { package = "net-mesh-mcp", version = "0.51.0", path = "../../adapters/mcp", optional = true }
+net-mcp = { package = "net-mesh-mcp", version = "0.52.0", path = "../../adapters/mcp", optional = true }
 # The payments layer (feature `payments`): the caller flow + spend
 # engine the gateway's payment gate clears paid capabilities through.
-net-payments = { version = "0.51.0", path = "../../payments", optional = true, features = ["mcp-gate", "mesh"] }
+net-payments = { version = "0.52.0", path = "../../payments", optional = true, features = ["mcp-gate", "mesh"] }
 dashmap = { version = "6", optional = true }
 parking_lot = "0.13"
 arc-swap = { version = "1.7", optional = true }

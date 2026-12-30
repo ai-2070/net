@@ -30,6 +30,11 @@
 # edited: net_mesh_claim_island_exclusive and net_island_claim_{island,fencing_token,check,wait_lost,release,free} added by hand (intended C-ABI addition, EXCLUSIVE_ISLAND_CLAIM_PLAN.md: an island held by one node at a time)
 # edited: net_org_set_session_membership added by hand (intended C-ABI addition: whose sessions a node accepts)
 # edited: net_org_present_membership added by hand (intended C-ABI addition: the certificate a client shows)
+# edited: net_org_join_open_mesh added by hand (intended C-ABI addition: join an open mesh with its public descriptor)
+# edited: net_org_open_mesh_status added by hand (intended C-ABI addition: how that node stands on its mesh)
+# edited: net_org_open_mesh_free added by hand (intended C-ABI addition: free what net_org_join_open_mesh returned)
+# edited: net_org_ensure_session added by hand (intended C-ABI addition: a session with a node beyond the hub)
+# edited: net_org_prove_identity added by hand (intended C-ABI addition: prove this node's identity to a peer)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -461,11 +466,16 @@ net_org_check_abi_version
 net_org_client_free
 net_org_credentials_free
 net_org_credentials_new
+net_org_ensure_session
 net_org_free_cstring
 net_org_install_authority
 net_org_install_provider_grant_audience
+net_org_join_open_mesh
+net_org_open_mesh_free
+net_org_open_mesh_status
 net_org_prepare
 net_org_present_membership
+net_org_prove_identity
 net_org_reserve_cancel_token
 net_org_reserve_handler_id
 net_org_response_free

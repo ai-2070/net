@@ -49,7 +49,7 @@ use crate::wrap::descriptor::{
     credential_status_key, schema_hash, schema_hash_key, substitutability_key,
 };
 use crate::wrap::invoke::{
-    ERR_BAD_REQUEST, ERR_DELEGATION, ERR_OWNER_SCOPE, ERR_PAYMENT, ERR_POLICY, ERR_TOOL,
+    ERR_BAD_REQUEST, ERR_BUSY, ERR_DELEGATION, ERR_OWNER_SCOPE, ERR_PAYMENT, ERR_POLICY, ERR_TOOL,
     ERR_UPSTREAM,
 };
 use crate::wrap::DelegationSigner;
@@ -57,6 +57,10 @@ use crate::wrap::DelegationSigner;
 /// The most one provider call spends opening a session to a provider it
 /// learned of through a hub (direct first, then relayed).
 const ENSURE_SESSION_MAX: Duration = Duration::from_secs(5);
+/// How long a proof of our identity is left at that. One that a provider did not
+/// take is offered again after this, and one that it took when it refuses us as
+/// somebody it does not know.
+const PROOF_RETRY: Duration = Duration::from_secs(30);
 
 /// How many times a bounded call is sent before giving up (covers the
 /// reply-channel first-reply race).
@@ -153,6 +157,9 @@ pub struct MeshGateway {
     /// `provider node -> catalog`, so that a repeated `search` does not cost
     /// a round trip per provider. Holds only providers the last search found.
     catalogs: parking_lot::Mutex<HashMap<u64, Catalog>>,
+    /// The providers that this node has proven its identity to, or tried to, so
+    /// that not every call does.
+    proofs: parking_lot::Mutex<Proofs>,
     /// Catalog requests sent ([`Self::catalog_requests`]).
     catalog_requests: AtomicU64,
     /// Per-attempt deadline for an invoke (default [`DEFAULT_INVOKE_TIMEOUT`]).
@@ -180,6 +187,7 @@ impl MeshGateway {
         Self {
             mesh,
             fingerprints: Mutex::new(HashMap::new()),
+            proofs: parking_lot::Mutex::default(),
             described: parking_lot::Mutex::new(HashMap::new()),
             catalogs: parking_lot::Mutex::new(HashMap::new()),
             catalog_requests: AtomicU64::new(0),
@@ -347,7 +355,7 @@ impl MeshGateway {
         headers: Vec<(String, Vec<u8>)>,
     ) -> Result<Bytes, RpcError> {
         let started = tokio::time::Instant::now();
-        self.open_session(node, timeout).await;
+        self.open_session(node, timeout).await?;
         let timeout = timeout.saturating_sub(started.elapsed());
         self.send_once(node, service, body, timeout, headers).await
     }
@@ -355,11 +363,42 @@ impl MeshGateway {
     /// A provider discovered through a hub has no session with this
     /// node yet: open one (direct first, then relayed) through the SDK,
     /// bounded by the `timeout` of the call it is for. The session is the
-    /// provider's own, endpoint-authenticated — never the hub's. A failure is
-    /// left to the call, which reports the missing route itself.
-    async fn open_session(&self, node: u64, timeout: Duration) {
+    /// provider's own, endpoint-authenticated — never the hub's. Without one,
+    /// nothing is sent: somebody else may be answering to the provider's id.
+    async fn open_session(&self, node: u64, timeout: Duration) -> Result<(), RpcError> {
         let budget = (timeout / 2).min(ENSURE_SESSION_MAX);
-        let _ = self.mesh.ensure_session(node, budget).await;
+        let started = tokio::time::Instant::now();
+        if let Err(e) = self.mesh.ensure_session(node, budget).await {
+            if !self.mesh.peer_session_authenticated(node) {
+                return Err(RpcError::NoRoute {
+                    target: node,
+                    reason: e.to_string(),
+                });
+            }
+        }
+        // A provider lets in the callers it lists only once they have proven
+        // who they are. Whether it asks for that is its own business.
+        let Some(session) = self.mesh.node().peer_session_id(node) else {
+            return Ok(());
+        };
+        if (self.proofs.lock()).settled(node, session, tokio::time::Instant::now()) {
+            return Ok(());
+        }
+        let left = budget.saturating_sub(started.elapsed());
+        let proof = tokio::time::timeout(left, self.mesh.prove_identity_to(node)).await;
+        let taken = matches!(proof, Ok(Ok(())));
+        let now = tokio::time::Instant::now();
+        self.proofs.lock().note(node, session, taken, now);
+        Ok(())
+    }
+
+    /// Whether `e` may only mean that the provider forgot who this node is, as
+    /// one does that heard nothing from it for a while. The next
+    /// [`Self::open_session`] proves it again, so the call is worth repeating. It
+    /// was refused before anything was done with it.
+    fn may_have_forgotten(&self, node: u64, e: &RpcError) -> bool {
+        matches!(e, RpcError::ServerError { status, .. } if *status == ERR_OWNER_SCOPE)
+            && (self.proofs.lock()).forget_old(node, tokio::time::Instant::now())
     }
 
     /// [`Self::call_once`] over whatever session there is.
@@ -417,6 +456,7 @@ impl MeshGateway {
                 .await
             {
                 Ok(bytes) => return Ok(bytes),
+                Err(e) if self.may_have_forgotten(node, &e) => last = Some(e),
                 Err(e) if retriable(&e) => {
                     last = Some(e);
                     if attempt + 1 < MAX_ATTEMPTS {
@@ -448,6 +488,12 @@ impl MeshGateway {
                             send_at = send_at.min(tokio::time::Instant::now() + RETRY_BACKOFF);
                         }
                     }
+                    Err(e) if sent < MAX_ATTEMPTS && self.may_have_forgotten(node, &e) => {
+                        last = Some(e);
+                        if asks.is_empty() {
+                            send_at = tokio::time::Instant::now();
+                        }
+                    }
                     answer => return answer,
                 },
                 () = tokio::time::sleep_until(send_at), if sent < MAX_ATTEMPTS => {
@@ -455,7 +501,12 @@ impl MeshGateway {
                     // Not beside another attempt: two handshakes with one peer
                     // would undo each other.
                     if asks.is_empty() {
-                        self.open_session(node, left()).await;
+                        if let Err(e) = self.open_session(node, left()).await {
+                            sent += 1;
+                            send_at = tokio::time::Instant::now() + RETRY_BACKOFF;
+                            last = Some(e);
+                            continue;
+                        }
                     }
                     sent += 1;
                     send_at = tokio::time::Instant::now() + DESCRIBE_RESEND;
@@ -723,7 +774,9 @@ fn map_invoke_server_error(
             .unwrap_or_else(|_| CallToolResult::text_error(message))),
         // The bridge couldn't reach the tool, or the request was malformed
         // (should not happen — we pre-validate). Surface in-band.
-        ERR_UPSTREAM | ERR_BAD_REQUEST => Ok(CallToolResult::text_error(message)),
+        // So is a public tool that has had its share of calls: the message says
+        // when to try again.
+        ERR_UPSTREAM | ERR_BAD_REQUEST | ERR_BUSY => Ok(CallToolResult::text_error(message)),
         _ => Ok(CallToolResult::text_error(format!(
             "provider error {status:#06x}: {message}"
         ))),
@@ -1029,6 +1082,42 @@ fn retriable_send_safe(e: &RpcError) -> bool {
     matches!(e, RpcError::NoRoute { .. })
 }
 
+/// The outcome of the last proof of this node's identity to each provider.
+#[derive(Default)]
+struct Proofs(HashMap<u64, Proof>);
+
+struct Proof {
+    session: u64,
+    taken: bool,
+    at: tokio::time::Instant,
+}
+
+impl Proofs {
+    /// Outcomes remembered. Past it, old ones go; the next call proves it again.
+    const MOST: usize = 1_024;
+
+    /// Whether another proof on `session` would say nothing new.
+    fn settled(&self, node: u64, session: u64, now: tokio::time::Instant) -> bool {
+        self.0.get(&node).is_some_and(|proof| {
+            proof.session == session && (proof.taken || now - proof.at < PROOF_RETRY)
+        })
+    }
+
+    fn note(&mut self, node: u64, session: u64, taken: bool, at: tokio::time::Instant) {
+        if self.0.len() >= Self::MOST {
+            self.0.retain(|_, proof| at - proof.at < PROOF_RETRY);
+        }
+        let proof = Proof { session, taken, at };
+        self.0.insert(node, proof);
+    }
+
+    /// Forget a proof that `node` took, unless it was just now.
+    fn forget_old(&mut self, node: u64, now: tokio::time::Instant) -> bool {
+        let old = |proof: &Proof| proof.taken && now - proof.at >= PROOF_RETRY;
+        self.0.get(&node).is_some_and(old) && self.0.remove(&node).is_some()
+    }
+}
+
 /// Map a describe-call error to a gateway error.
 fn map_describe_error(e: RpcError, node: u64) -> GatewayError {
     match e {
@@ -1089,6 +1178,22 @@ fn parse_node(provider: &str) -> Result<u64, GatewayError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A provider that forgot who this node is refuses it, and is told again.
+    /// One that knows it and refuses it is not asked twice every time.
+    #[test]
+    fn an_identity_is_proven_again_to_a_provider_that_forgot() {
+        let (mut proofs, now) = (Proofs::default(), tokio::time::Instant::now());
+        assert!(!proofs.settled(1, 7, now) && !proofs.forget_old(1, now));
+        proofs.note(1, 7, true, now);
+        let later = now + PROOF_RETRY;
+        assert!(proofs.settled(1, 7, later) && !proofs.settled(1, 8, now));
+        assert!(!proofs.forget_old(1, now), "just proven");
+        assert!(proofs.forget_old(1, later) && !proofs.settled(1, 7, later));
+        proofs.note(1, 7, false, now);
+        assert!(proofs.settled(1, 7, now) && !proofs.settled(1, 7, later));
+        assert!(!proofs.forget_old(1, later), "it never took one");
+    }
 
     /// A remembered descriptor is reused only while the announcement bears out
     /// every field the gate reads, and an announcement that omits one does not.

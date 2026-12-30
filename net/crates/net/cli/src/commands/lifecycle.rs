@@ -49,6 +49,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::Args;
 use net::adapter::net::behavior::enrollment_storage::{EnrollmentStorage, StorageError};
 use net_sdk::bootstrap_credential::Psk;
+use net_sdk::enrollment::node_state::{self, NodeStateError};
+pub(crate) use net_sdk::enrollment::node_state::{
+    org_left_marker, NodeSecrets, AUTHORITY_SUBDIR, NODE_SUBDIR,
+};
 use net_sdk::identity::Identity;
 use net_sdk::mesh::SessionMembership;
 use serde::{Deserialize, Serialize};
@@ -60,12 +64,8 @@ use crate::error::{connection_failure, generic, invalid_args, timeout, CliError}
 use crate::prelude::{emit_stream_row, emit_value, OutputFormat};
 use crate::secret::{zeroize_slice, ScrubbedBytes};
 
-pub(crate) const NODE_SUBDIR: &str = "node";
 const LOCK_FILE: &str = "up.lock";
 const CONTROL_FILE: &str = "control.json";
-const SECRETS_MAGIC: [u8; 4] = *b"NMUP";
-const SECRETS_VERSION: u16 = 3;
-const SECRETS_CHECKSUM: &str = "net-mesh up node secrets v1";
 const CONTROL_MAGIC: [u8; 4] = *b"NMCT";
 const MAX_CONTROL_FRAME: usize = 16 * 1024;
 /// Client-side bound on an ordinary control exchange.
@@ -220,8 +220,6 @@ type SharedMemberships =
 
 /// Directory (under the state root) holding standalone subnet memberships.
 const SUBNETS_SUBDIR: &str = "subnets";
-/// This node's adopted org authority (under the state root).
-pub(crate) const AUTHORITY_SUBDIR: &str = "authority";
 /// Standalone org links awaiting operator approval (under the state root).
 const ORGS_PENDING_SUBDIR: &str = "orgs-pending";
 /// Clock skew accepted when adopting an org membership.
@@ -263,13 +261,6 @@ pub(crate) fn adopt_org_membership(
         "adopted": true,
         "audience": if audience.is_some() { "org" } else { "node-local (no private discovery with other members)" },
     }))
-}
-
-/// The durable record that this node LEFT its org (`org leave`), kept beside
-/// the authority directory (`<authority>.left`) so the authority files —
-/// revocation floors included — stay intact for a later authorized rejoin.
-pub(crate) fn org_left_marker(authority_dir: &Path) -> PathBuf {
-    authority_dir.with_extension("left")
 }
 
 /// The recorded departure, if this node left its org.
@@ -898,6 +889,7 @@ fn adopt_and_install_org(
     let adopted = adopt_org_membership(state_root, cert, node.entity_id(), audience.as_ref())?;
     net_sdk::org::install_org_authority_node(node, &state_root.join(AUTHORITY_SUBDIR))
         .map_err(|e| format!("installing the org authority: {e}"))?;
+    super::open_mesh::note_public_org(state_root, node);
     Ok(adopted)
 }
 
@@ -1273,7 +1265,9 @@ fn spawn_joined_link(
                     });
                     super::channel_link::lost_session(&node, &c.cred, track, &c.link);
                 }
-                match super::enrollment::attach_contact(&node, &contact, JOIN_ATTACH_WAIT).await {
+                match net_sdk::enrollment::attach::attach_contact(&node, &contact, JOIN_ATTACH_WAIT)
+                    .await
+                {
                     Ok(path) => {
                         let mut l = link.lock();
                         l.attached = true;
@@ -1430,6 +1424,30 @@ pub struct UpArgs {
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
 
+    /// Run on an open mesh, joining it first if needed: the name of one joined
+    /// before, or `<FILE or https:// address>#<ROOT_HEX>`. It has its own
+    /// state directory and identity, so it runs beside this profile's node.
+    /// The same command runs it again later. With `--private` it names a
+    /// private mesh instead.
+    #[arg(long, value_name = "MESH")]
+    pub mesh: Option<String>,
+
+    /// Run a private mesh of your own beside the others, called what `--mesh`
+    /// says: its own key and identity, and no relay unless `--relay` names
+    /// one. Off unless given. Later `--mesh <NAME>` is enough. Add `--enroll`
+    /// to invite others, or `--join` to join somebody else's.
+    #[arg(long, requires = "mesh", conflicts_with = "identity")]
+    pub private: bool,
+
+    /// Redeem this join token first, unless it already was, then run (`-`
+    /// reads it from stdin). The same command runs the node again later.
+    #[arg(long, value_name = "TOKEN", conflicts_with_all = ["psk_from", "identity", "enroll"])]
+    pub join: Option<String>,
+
+    /// Skip the confirmation of `--join` (scripts and services).
+    #[arg(long, requires = "join")]
+    pub yes: bool,
+
     /// Mesh bind address (IP:port). Defaults to the profile `bind`, else
     /// `0.0.0.0:0`.
     #[arg(long, value_name = "ADDR")]
@@ -1540,6 +1558,35 @@ pub struct UpArgs {
     /// device that joins is not a member yet.
     #[arg(long)]
     pub accept_non_members: bool,
+
+    /// On an open mesh, do not accept the organization that certifies its
+    /// hubs. This node then needs a hub that `--partner-org` lists.
+    #[arg(long, requires = "mesh", conflicts_with_all = ["accept_non_members", "private"])]
+    pub no_hub_org: bool,
+
+    /// Run a hub of the open mesh, which others reach at this public address:
+    /// it carries for everybody and announces itself. Anybody may, and nobody
+    /// has to approve it. It binds this port unless `--bind` says otherwise. A
+    /// hub that belongs to an organization also needs `--accept-non-members`
+    /// to serve strangers.
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        requires = "mesh",
+        conflicts_with = "private"
+    )]
+    pub hub: Option<String>,
+
+    /// Use this hub of an open mesh first, as its operator's `up --hub` prints
+    /// it; repeat for several. A way in when none of the listed hubs answers.
+    /// It is remembered, so once is enough.
+    #[arg(
+        long,
+        value_name = "CONTACT",
+        requires = "mesh",
+        conflicts_with = "private"
+    )]
+    pub via: Vec<String>,
 }
 
 impl UpArgs {
@@ -1582,6 +1629,10 @@ pub struct DownArgs {
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
 
+    /// The open mesh of that node, by name, instead of `--state-dir`.
+    #[arg(long, value_name = "NAME", conflicts_with = "state_dir")]
+    pub mesh: Option<String>,
+
     /// How long to wait for the node to release its lifetime lock after it
     /// accepts the shutdown request.
     #[arg(long, value_name = "DURATION", default_value = "15s", value_parser = crate::humantime::parse_duration)]
@@ -1595,6 +1646,10 @@ pub struct LeaveArgs {
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
 
+    /// The open mesh of that node, by name, instead of `--state-dir`.
+    #[arg(long, value_name = "NAME", conflicts_with = "state_dir")]
+    pub mesh: Option<String>,
+
     /// How long to wait for a running joined node to release its lifetime
     /// lock after it records the departure.
     #[arg(long, value_name = "DURATION", default_value = "15s", value_parser = crate::humantime::parse_duration)]
@@ -1607,25 +1662,21 @@ pub struct StatusArgs {
     /// Node state directory (as given to `net-mesh up`).
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
+
+    /// The open mesh of that node, by name, instead of `--state-dir`.
+    #[arg(long, value_name = "NAME", conflicts_with = "state_dir")]
+    pub mesh: Option<String>,
+
+    /// List this profile's own node and every other mesh it has here.
+    #[arg(long, conflicts_with_all = ["state_dir", "mesh"])]
+    pub all: bool,
 }
 
 pub(crate) fn state_dir(explicit: Option<PathBuf>, profile: &str) -> Result<PathBuf, CliError> {
     if let Some(dir) = explicit {
         return Ok(dir);
     }
-    let usable = !profile.is_empty()
-        && !profile.starts_with('.')
-        && profile
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-    if !usable {
-        return Err(invalid_args(
-            "profile name is not usable as a directory name; pass --state-dir",
-        ));
-    }
-    dirs::data_local_dir()
-        .map(|d| d.join("net-mesh").join("nodes").join(profile))
-        .ok_or_else(|| invalid_args("no platform data directory is available; pass --state-dir"))
+    node_state::state_dir(profile).map_err(|e| invalid_args(format!("{e} (--state-dir)")))
 }
 
 pub(crate) fn now_unix() -> u64 {
@@ -1639,129 +1690,6 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N], CliError> {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).map_err(|_| generic("operating-system CSPRNG unavailable"))?;
     Ok(b)
-}
-
-// ---- node secrets (identity seed, PSK, issuer seed, Noise key) -------------
-
-pub(crate) struct NodeSecrets {
-    seed: [u8; 32],
-    psk: Option<[u8; 32]>,
-    /// Auto-provisioned enrollment issuer seed (`up --enroll` without
-    /// `--issuer-identity`). Distinct from the node identity.
-    pub(crate) issuer: Option<[u8; 32]>,
-    /// Fixed enrollment port chosen on first `up --enroll` with port 0.
-    pub(crate) enroll_port: Option<u16>,
-    /// The node's Noise static private key, generated on first start and
-    /// reused: invites and bundles pin its public half, so a fresh key per
-    /// start would strand every node that enrolled here.
-    noise: Option<[u8; 32]>,
-}
-
-impl Drop for NodeSecrets {
-    fn drop(&mut self) {
-        zeroize_slice(&mut self.seed);
-        if let Some(psk) = self.psk.as_mut() {
-            zeroize_slice(psk);
-        }
-        if let Some(issuer) = self.issuer.as_mut() {
-            zeroize_slice(issuer);
-        }
-        if let Some(noise) = self.noise.as_mut() {
-            zeroize_slice(noise);
-        }
-    }
-}
-
-// v3: MAGIC | u16 3 | seed[32] | u8 has_psk [32] | u8 has_issuer [32] |
-//     u16 enroll_port (0 = none) | u8 has_noise [32] | blake3 checksum[32].
-// v2 (still read): v3 without the Noise key.
-// v1 (still read): MAGIC | u16 1 | seed[32] | u8 has_psk [32] | checksum[32].
-impl NodeSecrets {
-    fn encode(&self) -> ScrubbedBytes {
-        let mut out = Vec::with_capacity(4 + 2 + 32 + 33 + 33 + 2 + 33 + 32);
-        out.extend_from_slice(&SECRETS_MAGIC);
-        out.extend_from_slice(&SECRETS_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.seed);
-        for field in [&self.psk, &self.issuer] {
-            match field {
-                Some(bytes) => {
-                    out.push(1);
-                    out.extend_from_slice(bytes);
-                }
-                None => out.push(0),
-            }
-        }
-        out.extend_from_slice(&self.enroll_port.unwrap_or(0).to_le_bytes());
-        match &self.noise {
-            Some(bytes) => {
-                out.push(1);
-                out.extend_from_slice(bytes);
-            }
-            None => out.push(0),
-        }
-        let sum = blake3::derive_key(SECRETS_CHECKSUM, &out);
-        out.extend_from_slice(&sum);
-        ScrubbedBytes::new(out)
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, CliError> {
-        let corrupt = || {
-            generic("node state is corrupt or from an unsupported version; refusing to replace it")
-        };
-        let body_len = bytes.len().checked_sub(32).ok_or_else(corrupt)?;
-        let (body, sum) = bytes.split_at(body_len);
-        if blake3::derive_key(SECRETS_CHECKSUM, body) != sum
-            || body.len() < 4 + 2 + 32 + 1
-            || body[..4] != SECRETS_MAGIC
-        {
-            return Err(corrupt());
-        }
-        let version = u16::from_le_bytes([body[4], body[5]]);
-        let mut secrets = Self {
-            seed: [0u8; 32],
-            psk: None,
-            issuer: None,
-            enroll_port: None,
-            noise: None,
-        };
-        secrets.seed.copy_from_slice(&body[6..38]);
-        let mut pos = 38;
-        let take32 = |pos: &mut usize| -> Option<Option<[u8; 32]>> {
-            match *body.get(*pos)? {
-                0 => {
-                    *pos += 1;
-                    Some(None)
-                }
-                1 => {
-                    let raw = body.get(*pos + 1..*pos + 33)?;
-                    let mut out = [0u8; 32];
-                    out.copy_from_slice(raw);
-                    *pos += 33;
-                    Some(Some(out))
-                }
-                _ => None,
-            }
-        };
-        secrets.psk = take32(&mut pos).ok_or_else(corrupt)?;
-        match version {
-            1 => {}
-            2 | 3 => {
-                secrets.issuer = take32(&mut pos).ok_or_else(corrupt)?;
-                let port = body.get(pos..pos + 2).ok_or_else(corrupt)?;
-                let port = u16::from_le_bytes([port[0], port[1]]);
-                secrets.enroll_port = (port != 0).then_some(port);
-                pos += 2;
-                if version == 3 {
-                    secrets.noise = take32(&mut pos).ok_or_else(corrupt)?;
-                }
-            }
-            _ => return Err(corrupt()),
-        }
-        if pos != body.len() {
-            return Err(corrupt());
-        }
-        Ok(secrets)
-    }
 }
 
 fn storage_error(dir: &Path, e: StorageError) -> CliError {
@@ -1785,37 +1713,46 @@ fn already_running(dir: &Path) -> CliError {
     ))
 }
 
-/// Open or initialize the node store, taking its exclusive lock. A generated
-/// PSK is committed in the same initial snapshot, before any bind.
-fn acquire(dir: &Path, generate_psk: bool) -> Result<(EnrollmentStorage, NodeSecrets), CliError> {
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let secrets = NodeSecrets {
-                seed: random()?,
-                psk: if generate_psk { Some(random()?) } else { None },
-                issuer: None,
-                enroll_port: None,
-                noise: Some(random()?),
-            };
-            let storage = EnrollmentStorage::create(dir, secrets.encode().as_slice()).map_err(
-                |e| match e {
-                    StorageError::AlreadyExists => generic(format!(
-                        "another `net-mesh up` is initializing {}",
-                        dir.display()
-                    )),
-                    other => storage_error(dir, other),
-                },
-            )?;
-            Ok((storage, secrets))
-        }
-        Err(e) => Err(generic(format!("node state {}: {e}", dir.display()))),
-        Ok(_) => {
-            let storage = EnrollmentStorage::open(dir).map_err(|e| storage_error(dir, e))?;
-            let bytes = ScrubbedBytes::new(storage.read().map_err(|e| storage_error(dir, e))?);
-            let secrets = NodeSecrets::decode(bytes.as_slice())?;
-            Ok((storage, secrets))
-        }
+fn node_state_error(dir: &Path, e: NodeStateError) -> CliError {
+    match e {
+        NodeStateError::Storage(StorageError::AlreadyExists) => generic(format!(
+            "another `net-mesh up` is initializing {}",
+            dir.display()
+        )),
+        NodeStateError::Storage(e) => storage_error(dir, e),
+        e @ (NodeStateError::Profile | NodeStateError::NoDataDir) => invalid_args(e.to_string()),
+        e @ NodeStateError::Random => generic(e.to_string()),
+        e => generic(format!("node state {}: {e}", dir.display())),
     }
+}
+
+/// [`node_state::acquire`], saying who holds the state when it is taken.
+fn acquire(dir: &Path, generate_psk: bool) -> Result<(EnrollmentStorage, NodeSecrets), CliError> {
+    node_state::acquire(dir, generate_psk).map_err(|e| node_state_error(dir, e))
+}
+
+/// The public keys the node of `state` runs with, creating its identity on
+/// first use. No mesh key is made: which mesh it joins is decided later.
+pub(crate) fn hub_keys(state: &Path) -> Result<(net_sdk::identity::EntityId, [u8; 32]), CliError> {
+    std::fs::create_dir_all(state)
+        .map_err(|e| generic(format!("create state directory {}: {e}", state.display())))?;
+    let dir = state.join(NODE_SUBDIR);
+    let (mut storage, mut secrets) = acquire(&dir, false)?;
+    let noise = match secrets.noise {
+        Some(key) => key,
+        // State from before v3 has no Noise key.
+        None => {
+            let key = random()?;
+            secrets.noise = Some(key);
+            storage
+                .replace(secrets.encode().as_slice())
+                .map_err(|e| storage_error(&dir, e))?;
+            key
+        }
+    };
+    let entity = Identity::from_seed(secrets.seed).entity_id().clone();
+    let noise = net::adapter::net::NoiseStaticKey::from_private(noise).public_key();
+    Ok((entity, noise))
 }
 
 /// Take the lifetime lock that `down` / `node status` probe. The store lock is
@@ -2296,6 +2233,9 @@ struct NodeReport {
     enrollment: Option<super::enrollment::EnrollmentReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     joined: Option<JoinedReport>,
+    /// The open mesh this node is on, as it stood at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_mesh: Option<super::open_mesh::OpenMeshReport>,
     /// The org this node is a member of (its installed, adopted authority).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     org: Option<String>,
@@ -2338,6 +2278,8 @@ struct ControlState {
     joined: Option<Arc<parking_lot::Mutex<Option<net_sdk::enrollment::device::DeviceJoin>>>>,
     /// Live link of a joined node (see [`spawn_joined_link`]).
     link: Option<Arc<parking_lot::Mutex<JoinedLink>>>,
+    /// Live link of a node on an open mesh.
+    open_link: Option<Arc<super::open_mesh::NodeLink>>,
     /// Standalone subnet memberships of a joined node, and where they live.
     memberships: Option<SharedMemberships>,
     subnets_dir: PathBuf,
@@ -3156,7 +3098,13 @@ async fn control_session(
                 "state": if draining { "draining" } else { "ready" },
                 "node": state.report,
                 "subnet_expires_at": subnet_expires_at,
-                "link": state.link.as_ref().map(|l| l.lock().clone()),
+                "link": match &state.open_link {
+                    Some(open) => serde_json::to_value(open.report()).ok(),
+                    None => state
+                        .link
+                        .as_ref()
+                        .and_then(|l| serde_json::to_value(l.lock().clone()).ok()),
+                },
                 "org": state.node.node_authority().map(|a| hex::encode(a.owner_org().0)),
                 "org_pending": state.pending_orgs.lock().len(),
                 "channel": joined_channel_link(state),
@@ -3428,30 +3376,115 @@ pub async fn run_up(
     let profile = crate::context::resolve_profile(config_path, profile_name).await?;
     let fresh_revocations = parse_fresh_revocations(&args.require_fresh_revocations)?;
     let session_membership = args.session_membership()?;
-    let state = state_dir(args.state_dir, profile_name)?;
+    // A state directory that is on an open mesh says which of the two is meant.
+    let holds_open = (args.state_dir.as_ref())
+        .is_some_and(|dir| dir.join(super::open_mesh::OPEN_SUBDIR).exists());
+    let own_private = match &args.mesh {
+        Some(name) if !args.private && !holds_open => {
+            super::open_mesh::find_private(profile_name, name)?
+        }
+        _ => None,
+    };
+    let mesh_ref = match &args.mesh {
+        Some(mesh) if !args.private && own_private.is_none() => {
+            Some(super::open_mesh::MeshRef::parse(mesh)?)
+        }
+        _ => None,
+    };
+    let hub_at = super::mesh::endpoint(args.hub.clone())?;
+    if (hub_at.as_ref()).is_some_and(|at| at.as_str().len() > net::adapter::net::MAX_HUB_ADDR) {
+        return Err(invalid_args("--hub: the address is too long to announce"));
+    }
+    let via = super::open_mesh::hubs(&args.via)?;
     let source = PskSource::parse(args.psk_from.as_deref())?;
     let bind_raw = args
         .bind
-        .or_else(|| profile.bind.clone())
-        .unwrap_or_else(|| "0.0.0.0:0".to_string());
-    let bind = crate::context::parse_bind_literal(&bind_raw)?;
+        // The profile's address is for its own node, which may be running.
+        .or_else(|| profile.bind.clone().filter(|_| args.mesh.is_none()))
+        // Others dial the port that the hub announces.
+        .or_else(|| {
+            let (host, port) = args.hub.as_ref()?.rsplit_once(':')?;
+            let any = if host.starts_with('[') {
+                "[::]"
+            } else {
+                "0.0.0.0"
+            };
+            Some(format!("{any}:{port}"))
+        });
+    let bind_is_free = bind_raw.is_none();
+    let bind_raw = bind_raw.unwrap_or_else(|| "0.0.0.0:0".to_string());
+    let mut bind = crate::context::parse_bind_literal(&bind_raw)?;
+    if bind.is_ipv4() && args.hub.as_ref().is_some_and(|hub| hub.starts_with('[')) {
+        eprintln!(
+            "note: --hub is an IPv6 address and --bind an IPv4 one; others reach this hub only \
+             if something passes their packets on"
+        );
+    }
     let explicit_identity = args.identity.is_some();
-    let identity_path = args.identity.or_else(|| profile.identity.clone());
     let fmt = OutputFormat::resolve_stream(output);
+    let (state, selected) = match &mesh_ref {
+        Some(mesh) => {
+            let found = super::open_mesh::select(mesh, args.state_dir, profile_name, None).await?;
+            (found.state.clone(), Some(found))
+        }
+        None => {
+            let state = match (&args.mesh, own_private) {
+                (Some(name), None) => {
+                    super::open_mesh::private_state(name, args.state_dir, profile_name)?
+                }
+                (_, Some(found)) => match args.state_dir {
+                    // Without the mark it would start as a node of the profile,
+                    // with the identity and the relay that `--private` keeps out.
+                    Some(dir) if !super::open_mesh::is_private(&dir) => {
+                        return Err(invalid_args(format!(
+                            "{} is not the state of a private mesh; leave out --state-dir to use \
+                             the one there is, or add --private to start another there",
+                            dir.display()
+                        )))
+                    }
+                    dir => dir.unwrap_or(found),
+                },
+                (None, None) => state_dir(args.state_dir, profile_name)?,
+            };
+            let held = state.join(super::open_mesh::OPEN_SUBDIR).exists();
+            let selected = held.then(|| super::open_mesh::Selected::held(state.clone()));
+            (state, selected)
+        }
+    };
+    let not_open = args.enroll || args.join.is_some() || args.psk_from.is_some();
+    if selected.is_some() && (not_open || explicit_identity) {
+        return Err(invalid_args(
+            "this node is on an open mesh; --enroll, --join, --psk-from and --identity do not \
+             apply (--private makes --mesh a private one)",
+        ));
+    }
+    if selected.is_none() && (hub_at.is_some() || !via.is_empty()) {
+        return Err(invalid_args(
+            "--hub and --via are for an open mesh; on a private one every node carries",
+        ));
+    }
+    let private = super::open_mesh::is_private(&state);
+    if private && explicit_identity {
+        return Err(invalid_args(
+            "a private mesh has an identity of its own; one used elsewhere would link the two",
+        ));
+    }
+    let identity_path = args
+        .identity
+        .or_else(|| profile.identity.clone().filter(|_| !private));
     let enroll_plan = if args.enroll {
         let relay = if args.no_relay {
             None
         } else {
-            args.relay
-                .or_else(|| profile.relay.clone())
-                .or_else(|| super::enrollment::DEFAULT_RELAY.map(str::to_string))
+            super::enrollment::pick_relay(args.relay, profile.relay.as_deref(), private)
         };
         Some(super::enrollment::EnrollPlan::validate(
             args.public_addr,
             relay,
             args.issuer_identity,
             args.ledger,
-            args.domain_name,
+            // Joiners see this label: the mesh's own name, not the profile's.
+            args.domain_name.or(args.mesh.clone().filter(|_| private)),
             !args.no_port_mapping,
             &state,
             profile_name,
@@ -3459,6 +3492,23 @@ pub async fn run_up(
     } else {
         None
     };
+    if let Some(raw) = &args.join {
+        let token = super::enrollment::read_token(raw).await?;
+        if !super::enrollment::is_joined_by(&state, token.as_str()) {
+            let join = super::enrollment::JoinArgs {
+                via: Vec::new(),
+                token: raw.clone(),
+                state_dir: Some(state.clone()),
+                yes: args.yes,
+                wait: JOIN_ATTACH_WAIT,
+                rejoin: false,
+            };
+            let mut joined = super::enrollment::join_by_token(join, token, profile_name).await?;
+            joined["event"] = joined["state"].take();
+            emit_stream_row(fmt, &joined)
+                .map_err(|e| generic(format!("write join result: {e}")))?;
+        }
+    }
     // A state directory holding a join runs as that joined device: its own
     // enrolled identity and delivered PSK, nothing that would contradict them.
     let join_dir = state.join(super::enrollment::JOIN_SUBDIR);
@@ -3482,11 +3532,14 @@ pub async fn run_up(
         PskSource::File(path) => Some(read_psk_file(path).await?),
         PskSource::Stdin => Some(read_psk_stdin().await?),
     };
+    if let Some(psk) = &supplied {
+        super::open_mesh::refuse_public_key(&Psk::new(*psk).trust_domain(), profile_name)?;
+    }
 
     std::fs::create_dir_all(&state)
         .map_err(|e| generic(format!("create state directory {}: {e}", state.display())))?;
     let dir = state.join(NODE_SUBDIR);
-    let generate = matches!(source, PskSource::Generated);
+    let generate = matches!(source, PskSource::Generated) && selected.is_none();
     let (dir_owned, gen) = (dir.clone(), generate);
     let (mut storage, mut secrets) = tokio::task::spawn_blocking(move || acquire(&dir_owned, gen))
         .await
@@ -3526,6 +3579,29 @@ pub async fn run_up(
     } else {
         None
     };
+    let open_join = match &selected {
+        Some(_) if secrets.psk.is_some() => {
+            return Err(invalid_args(format!(
+                "{} belongs to a private mesh; an open mesh needs its own --state-dir",
+                state.display()
+            )))
+        }
+        Some(found) => {
+            let identity = Identity::from_seed(secrets.seed);
+            let join = super::open_mesh::open(found, identity)?;
+            super::open_mesh::use_hubs(&join, &via)?;
+            // An IPv4 socket does not reach a hub at an IPv6 address.
+            if bind_is_free && join.outbound_bind().is_ipv6() {
+                bind = join.outbound_bind();
+            }
+            Some(join)
+        }
+        None => None,
+    };
+    let session_membership = match &open_join {
+        Some(join) => super::open_mesh::membership(join, session_membership, !args.no_hub_org),
+        None => session_membership,
+    };
     // Enrollment is provisioned (fixed port, issuer, ledger lock) before any bind.
     let port_mapping = enroll_plan.as_ref().is_some_and(|p| p.port_mapping());
     let (bind, enroll_owner) = match enroll_plan {
@@ -3546,7 +3622,13 @@ pub async fn run_up(
         .as_ref()
         .and_then(|j| j.bundle())
         .map(|b| *b.psk().expose_bytes());
-    let mut psk = match supplied.or(joined_psk) {
+    if let Some(psk) = &joined_psk {
+        super::open_mesh::refuse_public_key(&Psk::new(*psk).trust_domain(), profile_name)?;
+    }
+    let open_psk = open_join
+        .as_ref()
+        .map(|j| *j.descriptor().psk().expose_bytes());
+    let mut psk = match supplied.or(joined_psk).or(open_psk) {
         Some(psk) => psk,
         None => match secrets.psk {
             Some(psk) => psk,
@@ -3563,10 +3645,11 @@ pub async fn run_up(
     };
     let psk_value = Psk::new(psk);
     let trust_domain = psk_value.trust_domain().to_string();
-    let identity = match (&joined, &identity_path) {
-        (Some(join), _) => join.identity().clone(),
-        (None, Some(path)) => crate::context::load_operator_identity(path).await?,
-        (None, None) => Identity::from_seed(secrets.seed),
+    let identity = match (&joined, &open_join, &identity_path) {
+        (Some(join), _, _) => join.identity().clone(),
+        (None, Some(join), _) => join.identity().clone(),
+        (None, None, Some(path)) => crate::context::load_operator_identity(path).await?,
+        (None, None, None) => Identity::from_seed(secrets.seed),
     };
     drop(secrets);
 
@@ -3595,6 +3678,14 @@ pub async fn run_up(
         // Managed nodes announce their Noise key, so a peer that learns of
         // them through a hub can reach them (`ensure_session`).
         .announce_noise_key(true);
+    if let Some(join) = &open_join {
+        // Nothing here reads events, so strangers could only fill the queue.
+        builder = match &hub_at {
+            Some(at) => join.hub_rules(builder, at),
+            None => join.rules(builder),
+        };
+        builder = builder.inbound_queue_bytes(0);
+    }
     if let Some(issuer) = &subnet_issuer {
         let authority = issuer.grant().authority.clone();
         builder = builder
@@ -3683,6 +3774,7 @@ pub async fn run_up(
     } else {
         (None, None)
     };
+    super::open_mesh::note_public_org(&state, mesh.node());
     mesh.start()
         .map_err(|e| connection_failure(format!("mesh start on {bind}: {e}")))?;
     // Any node may be asked, by a holder of the authority, what it observes.
@@ -3708,6 +3800,14 @@ pub async fn run_up(
         ),
         None => None,
     };
+    let open_link = match &open_join {
+        Some(join) => Some(Arc::new(
+            super::open_mesh::NodeLink::start(join, &mesh, hub_at)
+                .await
+                .map_err(connection_failure)?,
+        )),
+        None => None,
+    };
     // A renewed leaf (at start) to persist once the join is mutable again.
     let mut renewed_at_start = None;
     // The channel credential's start state, handed to the supervisor.
@@ -3721,7 +3821,9 @@ pub async fn run_up(
         Some((join, bundle)) => {
             let c = bundle.contact();
             let (path, detail) =
-                match super::enrollment::attach_contact(mesh.node(), c, JOIN_ATTACH_WAIT).await {
+                match net_sdk::enrollment::attach::attach_contact(mesh.node(), c, JOIN_ATTACH_WAIT)
+                    .await
+                {
                     Ok(path) => (Some(path.to_string()), None),
                     Err(e) => (None, Some(format!("attach failed: {e}"))),
                 };
@@ -3844,6 +3946,8 @@ pub async fn run_up(
         bind: mesh.local_addr().to_string(),
         psk_source: if joined.is_some() {
             "joined".to_string()
+        } else if open_join.is_some() {
+            "open_mesh".to_string()
         } else {
             source.kind().to_string()
         },
@@ -3851,6 +3955,7 @@ pub async fn run_up(
         started_at: now_unix(),
         enrollment: enrollment.as_ref().map(|e| e.report()),
         joined: joined_report,
+        open_mesh: open_link.as_ref().map(|l| l.report()),
         org: org_owner,
         org_state: org_ended
             .map(|(state, detail)| serde_json::json!({ "state": state, "detail": detail })),
@@ -4006,6 +4111,7 @@ pub async fn run_up(
         enroll: enrollment.as_ref().map(|e| e.context()),
         joined: joined.clone(),
         link: link.clone(),
+        open_link: open_link.clone(),
         memberships: memberships.clone(),
         subnets_dir,
         state_root: state.clone(),
@@ -4054,6 +4160,7 @@ pub async fn run_up(
         drop(joined.lock().take());
     }
     drop(joined);
+    drop(open_join);
     drop(lifetime_lock);
     drop(storage);
     match stopped {
@@ -4147,16 +4254,51 @@ async fn observe(state: &Path) -> Result<StatusView, CliError> {
     })
 }
 
+/// One mesh of `node status --all`.
+#[derive(Serialize)]
+struct Listed {
+    /// `own` (the profile's node), `open` or `private`.
+    kind: &'static str,
+    mesh: Option<String>,
+    #[serde(flatten)]
+    status: StatusView,
+}
+
+async fn listed(kind: &'static str, mesh: Option<String>, dir: &Path) -> Result<Listed, CliError> {
+    Ok(Listed {
+        kind,
+        mesh,
+        status: observe(dir).await?,
+    })
+}
+
 /// Report the selected node's verified state.
 pub async fn run_status(
     args: StatusArgs,
     output: Option<OutputFormat>,
     profile_name: &str,
 ) -> Result<(), CliError> {
-    let state = state_dir(args.state_dir, profile_name)?;
+    let fmt = OutputFormat::resolve_oneshot(output);
+    if args.all {
+        let own = state_dir(None, profile_name)?;
+        let mut rows = vec![listed("own", None, &own).await?];
+        for (dir, descriptor) in super::open_mesh::meshes(profile_name)? {
+            let name = match &descriptor {
+                Some(d) => d.name().to_string(),
+                None => super::open_mesh::private_name(&dir),
+            };
+            let kind = if descriptor.is_some() {
+                "open"
+            } else {
+                "private"
+            };
+            rows.push(listed(kind, Some(name), &dir).await?);
+        }
+        return emit_value(fmt, &rows).map_err(|e| generic(format!("write status: {e}")));
+    }
+    let state = super::open_mesh::node_state(args.mesh.as_deref(), args.state_dir, profile_name)?;
     let view = observe(&state).await?;
-    emit_value(OutputFormat::resolve_oneshot(output), &view)
-        .map_err(|e| generic(format!("write status: {e}")))
+    emit_value(fmt, &view).map_err(|e| generic(format!("write status: {e}")))
 }
 
 // ---- down ----------------------------------------------------------------------
@@ -4177,7 +4319,7 @@ pub async fn run_down(
     output: Option<OutputFormat>,
     profile_name: &str,
 ) -> Result<(), CliError> {
-    let state = state_dir(args.state_dir, profile_name)?;
+    let state = super::open_mesh::node_state(args.mesh.as_deref(), args.state_dir, profile_name)?;
     let dir = state.join(NODE_SUBDIR);
     let fmt = OutputFormat::resolve_oneshot(output);
     let emit = |v: &DownView| emit_value(fmt, v).map_err(|e| generic(format!("write result: {e}")));
@@ -4509,8 +4651,13 @@ pub async fn run_leave(
 ) -> Result<(), CliError> {
     use net_sdk::enrollment::device::{DeviceJoin, DeviceJoinError};
 
-    let state = state_dir(args.state_dir, profile_name)?;
+    let state = super::open_mesh::node_state(args.mesh.as_deref(), args.state_dir, profile_name)?;
     let join_dir = state.join(super::enrollment::JOIN_SUBDIR);
+    if state.join(super::open_mesh::OPEN_SUBDIR).exists() {
+        let left = super::open_mesh::leave(&state).await?;
+        return emit_value(OutputFormat::resolve_oneshot(output), &left)
+            .map_err(|e| generic(format!("write result: {e}")));
+    }
     if !join_dir.exists() {
         return Err(invalid_args(format!(
             "{} has not joined a mesh (no join state); nothing to leave",
@@ -4599,69 +4746,6 @@ pub async fn run_leave(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn node_state_v3_round_trips_and_v1_v2_state_still_reads() {
-        let v3 = NodeSecrets {
-            seed: [1; 32],
-            psk: Some([2; 32]),
-            issuer: Some([3; 32]),
-            enroll_port: Some(7443),
-            noise: Some([6; 32]),
-        };
-        let back = NodeSecrets::decode(v3.encode().as_slice()).unwrap();
-        assert_eq!(
-            (
-                back.seed,
-                back.psk,
-                back.issuer,
-                back.enroll_port,
-                back.noise
-            ),
-            (
-                [1; 32],
-                Some([2; 32]),
-                Some([3; 32]),
-                Some(7443),
-                Some([6; 32])
-            )
-        );
-
-        // A v2 snapshot (before the Noise key was kept) still reads, keyless.
-        let mut v2 = SECRETS_MAGIC.to_vec();
-        v2.extend_from_slice(&2u16.to_le_bytes());
-        v2.extend_from_slice(&[7; 32]);
-        v2.push(0);
-        v2.push(1);
-        v2.extend_from_slice(&[8; 32]);
-        v2.extend_from_slice(&9000u16.to_le_bytes());
-        let sum = blake3::derive_key(SECRETS_CHECKSUM, &v2);
-        v2.extend_from_slice(&sum);
-        let old = NodeSecrets::decode(&v2).unwrap();
-        assert_eq!(
-            (old.seed, old.psk, old.issuer, old.enroll_port, old.noise),
-            ([7; 32], None, Some([8; 32]), Some(9000), None)
-        );
-
-        // A v1 snapshot (before enrollment fields existed) is still accepted.
-        let mut v1 = SECRETS_MAGIC.to_vec();
-        v1.extend_from_slice(&1u16.to_le_bytes());
-        v1.extend_from_slice(&[4; 32]);
-        v1.push(1);
-        v1.extend_from_slice(&[5; 32]);
-        let sum = blake3::derive_key(SECRETS_CHECKSUM, &v1);
-        v1.extend_from_slice(&sum);
-        let old = NodeSecrets::decode(&v1).unwrap();
-        assert_eq!(
-            (old.seed, old.psk, old.issuer, old.enroll_port),
-            ([4; 32], Some([5; 32]), None, None)
-        );
-
-        // Any altered byte is refused rather than repaired.
-        let mut bad = v3.encode().as_slice().to_vec();
-        bad[40] ^= 1;
-        assert!(NodeSecrets::decode(&bad).is_err());
-    }
 
     #[tokio::test]
     async fn control_messages_are_encrypted_and_bound_to_direction_and_sequence() {

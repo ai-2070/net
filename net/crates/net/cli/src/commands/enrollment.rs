@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use net::error::AdapterError;
 use net_sdk::bootstrap_credential::{Psk, TrustDomainId};
+use net_sdk::enrollment::attach::attach_mesh;
 use net_sdk::enrollment::bundle::{MembershipIssuer, MeshContact};
 use net_sdk::enrollment::invite::{
     EnrollmentEndpoint, EnrollmentKey, InviteSpec, MembershipInvite, Relation, RelayLocator,
@@ -41,7 +41,28 @@ const LEDGER_SUBDIR: &str = "ledger";
 /// The project-run default relay for `up --enroll`. Deliberately empty until a
 /// relay is actually deployed: an invented address would send every device's
 /// registration to whoever holds it. `--relay` or the profile `relay` apply.
-pub(crate) const DEFAULT_RELAY: Option<&str> = None;
+const DEFAULT_RELAY: Option<&str> = None;
+
+/// The relay that `up --enroll` registers with. A private mesh uses the one
+/// named on the command line or none: any other would learn the addresses of
+/// a mesh that nobody was to know of.
+pub(crate) fn pick_relay(
+    flag: Option<String>,
+    profile: Option<&str>,
+    private: bool,
+) -> Option<String> {
+    pick_relay_from(flag, profile, DEFAULT_RELAY, private)
+}
+
+fn pick_relay_from(
+    flag: Option<String>,
+    profile: Option<&str>,
+    default: Option<&str>,
+    private: bool,
+) -> Option<String> {
+    let unnamed = profile.or(default).filter(|_| !private);
+    flag.or_else(|| unnamed.map(str::to_string))
+}
 
 // ---- up --enroll -------------------------------------------------------------
 
@@ -382,9 +403,9 @@ impl EnrollOwner {
         // Relay fallback: register (and keep re-trying) in the background;
         // the node serves direct joiners whether or not the relay is up.
         let relay = match self.plan.relay {
-            Some(endpoint) => {
-                Some(RelayLink::start(mesh.node().clone(), endpoint, service.session_sink()).await)
-            }
+            Some(endpoint) => Some(
+                RelayLink::start(mesh.node().clone(), endpoint, Some(service.session_sink())).await,
+            ),
             None => None,
         };
         let context = Arc::new(EnrollContext {
@@ -428,7 +449,7 @@ const RELAY_SPLICE_BACKLOG: usize = 16;
 /// the background until it succeeds (and then refreshed by the core, which
 /// re-registers after a relay restart); each spliced enrollment stream is
 /// handed to the enrollment service like an accepted connection.
-struct RelayLink {
+pub(crate) struct RelayLink {
     locator: RelayLocator,
     state: Arc<parking_lot::Mutex<RelayLinkState>>,
     node: Arc<net::adapter::net::MeshNode>,
@@ -442,10 +463,11 @@ struct RelayLinkState {
 }
 
 impl RelayLink {
-    async fn start(
+    /// Without a `sink` the relay carries mesh sessions only.
+    pub(crate) async fn start(
         node: Arc<net::adapter::net::MeshNode>,
         endpoint: EnrollmentEndpoint,
-        sink: SessionSink,
+        sink: Option<SessionSink>,
     ) -> Self {
         let locator = RelayLocator {
             endpoint: endpoint.clone(),
@@ -481,7 +503,7 @@ impl Drop for RelayLink {
 async fn relay_loop(
     node: Arc<net::adapter::net::MeshNode>,
     endpoint: EnrollmentEndpoint,
-    sink: SessionSink,
+    sink: Option<SessionSink>,
     state: Arc<parking_lot::Mutex<RelayLinkState>>,
     first: tokio::sync::oneshot::Sender<()>,
 ) {
@@ -506,7 +528,9 @@ async fn relay_loop(
                 }
                 let mut streams = registration.accept_splices(RELAY_SPLICE_BACKLOG);
                 while let Some(stream) = streams.recv().await {
-                    sink.serve(stream);
+                    if let Some(sink) = &sink {
+                        sink.serve(stream);
+                    }
                 }
                 return;
             }
@@ -1781,11 +1805,17 @@ pub async fn run_invite(
 pub struct JoinArgs {
     /// The join token, or `-` to read it from stdin (keeps it out of shell
     /// history; `--yes` is then required because stdin cannot also answer the
-    /// confirmation prompt).
+    /// confirmation prompt). For an open mesh, its descriptor and root key
+    /// instead: `<FILE or https:// address>#<ROOT_HEX>`, with no prompt.
     pub token: String,
     /// State directory for this device's join and its later `net-mesh up`.
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
+    /// Use this hub of an open mesh first, as its operator's `up --hub` prints
+    /// it; repeat for several. A way in when none of the listed hubs answers.
+    /// It is remembered, so once is enough.
+    #[arg(long, value_name = "CONTACT")]
+    pub via: Vec<String>,
     /// Skip the interactive confirmation (scripts and agent tool use).
     #[arg(long)]
     pub yes: bool,
@@ -1798,146 +1828,31 @@ pub struct JoinArgs {
     pub rejoin: bool,
 }
 
-pub(crate) const JOIN_SUBDIR: &str = "join";
+pub(crate) use net_sdk::enrollment::local::DEVICE_SUBDIR as JOIN_SUBDIR;
 
-/// How long a direct mesh attach may take before the relay fallback, when the
-/// contact also names a relay. Without a relay the direct path has the whole
-/// wait.
-const DIRECT_ATTACH_WAIT: Duration = Duration::from_secs(5);
-/// Pause between direct handshake attempts inside one attach budget.
-const DIRECT_RETRY_PAUSE: Duration = Duration::from_millis(500);
-
-/// Attach `mesh` to `contact` via the routed handshake: **direct first**, the
-/// contact's blind relay only if the direct attempt fails. The session
-/// authenticates the contact's key end-to-end on either path. Returns the path
-/// used (`"direct"`, `"relay"`, or `"relay_tcp"` when the relay is reached
-/// through its TCP tunnel because UDP to it went unanswered).
-pub(crate) async fn attach_contact(
-    node: &Arc<net::adapter::net::MeshNode>,
-    contact: &MeshContact,
-    wait: Duration,
-) -> Result<&'static str, String> {
-    let deadline = tokio::time::Instant::now() + wait;
-    let mut direct_failure = None;
-    if let Some(addr) = contact.addr {
-        let budget = if contact.relay.is_some() {
-            DIRECT_ATTACH_WAIT.min(wait)
-        } else {
-            wait
-        };
-        // Keep trying within the budget: a peer that just restarted can be
-        // refused for a few heartbeats while its old session still looks
-        // busy at the other end (C3), which outlasts one handshake's retries.
-        let direct_deadline = tokio::time::Instant::now() + budget;
-        loop {
-            let attempt = tokio::time::timeout_at(
-                direct_deadline,
-                node.connect_via(addr, &contact.noise_pubkey, contact.node_id),
-            )
-            .await;
-            match attempt {
-                Ok(Ok(_)) => return Ok("direct"),
-                // The contact itself answered, and says the same over the relay.
-                Ok(Err(e @ AdapterError::SessionRefused(_))) => {
-                    return Err(format!("direct {addr}: {e}"))
-                }
-                Ok(Err(e)) => direct_failure = Some(format!("direct {addr}: {e}")),
-                Err(_) => {
-                    direct_failure = Some(format!("direct {addr}: timed out"));
-                    break;
-                }
-            }
-            if direct_deadline.saturating_duration_since(tokio::time::Instant::now())
-                < DIRECT_RETRY_PAUSE
-            {
-                break;
-            }
-            tokio::time::sleep(DIRECT_RETRY_PAUSE).await;
-        }
-    }
-    let Some(relay) = &contact.relay else {
-        return Err(direct_failure.unwrap_or_else(|| "the contact names no address".to_string()));
-    };
-    let relayed = tokio::time::timeout_at(deadline, async {
-        let addr = tokio::net::lookup_host(relay.endpoint.as_str())
-            .await
-            .map_err(|e| format!("resolve {}: {e}", relay.endpoint.as_str()))?
-            .next()
-            .ok_or_else(|| format!("{} does not resolve", relay.endpoint.as_str()))?;
-        let via = node
-            .relay_bind(addr, relay.registration)
-            .await
-            .map_err(|e| e.to_string())?;
-        node.connect_via_endpoint(via, &contact.noise_pubkey, contact.node_id)
-            .await
-            .map(|_| addr)
-            .map_err(|e| e.to_string())
-    })
-    .await;
-    let relay_failure = match relayed {
-        // Over the relay's TCP tunnel when UDP to the relay went unanswered.
-        Ok(Ok(addr)) if node.relay_tunneled(addr) => return Ok("relay_tcp"),
-        Ok(Ok(_)) => return Ok("relay"),
-        Ok(Err(e)) => format!("relay {}: {e}", relay.endpoint.as_str()),
-        Err(_) => format!("relay {}: timed out", relay.endpoint.as_str()),
-    };
-    Err(match direct_failure {
-        Some(direct) => format!("{direct}; {relay_failure}"),
-        None => relay_failure,
-    })
-}
-
-/// Build a mesh as `identity` with `psk` and attach it to `contact`
-/// ([`attach_contact`]). The local socket binds loopback for a loopback
-/// contact and the wildcard otherwise (outbound only).
-pub(crate) async fn attach_mesh(
-    identity: Identity,
-    psk: &Psk,
-    contact: &MeshContact,
-    bind: Option<SocketAddr>,
-    wait: Duration,
-) -> Result<(net_sdk::Mesh, &'static str), String> {
-    let hint = contact.addr.map(|a| a.ip()).or_else(|| {
-        contact
-            .relay
-            .as_ref()
-            .and_then(|r| r.endpoint.as_str().parse::<SocketAddr>().ok())
-            .map(|a| a.ip())
-    });
-    let bind = bind.unwrap_or_else(|| match hint {
-        Some(ip) if ip.is_loopback() => SocketAddr::new(ip, 0),
-        Some(ip) if ip.is_ipv6() => SocketAddr::from(([0u16; 8], 0)),
-        _ => SocketAddr::from(([0, 0, 0, 0], 0)),
-    });
-    let mesh = net_sdk::MeshBuilder::new(&bind.to_string(), psk.expose_bytes())
-        .map_err(|e| e.to_string())?
-        .identity(identity)
-        .build()
-        .await
-        .map_err(|e| e.to_string())?;
-    mesh.start().map_err(|e| e.to_string())?;
-    match attach_contact(mesh.node(), contact, wait).await {
-        Ok(path) => Ok((mesh, path)),
-        Err(e) => {
-            let _ = mesh.shutdown().await;
-            Err(e)
-        }
-    }
-}
-
-/// Redeem a join token: confirm the issuer, persist identity and intent,
-/// redeem, verify and install the bundle, then prove live admission separately.
+/// Join a private mesh by its token, or an open one by its descriptor.
 pub async fn run_join(
     args: JoinArgs,
     output: Option<OutputFormat>,
     profile_name: &str,
 ) -> Result<(), CliError> {
-    use net_sdk::enrollment::device::{DeviceJoin, DeviceJoinError, JoinStatus};
-    use net_sdk::enrollment::redeem::RedeemError;
+    let joined = match super::open_mesh::join_target(&args.token, profile_name)? {
+        Some(mesh) => super::open_mesh::run_join(args, mesh, profile_name).await?,
+        None if !args.via.is_empty() => {
+            return Err(invalid_args("--via names a hub of an open mesh"))
+        }
+        None => {
+            let token = read_token(&args.token).await?;
+            join_by_token(args, token, profile_name).await?
+        }
+    };
+    emit_value(OutputFormat::resolve_oneshot(output), &joined)
+        .map_err(|e| generic(format!("write result: {e}")))
+}
 
-    let state = state_dir(args.state_dir, profile_name)?;
-    let from_stdin = args.token == "-";
-    let token = if from_stdin {
+/// The join token given on the command line, or on stdin for `-`.
+pub(crate) async fn read_token(raw: &str) -> Result<crate::secret::ScrubbedString, CliError> {
+    Ok(if raw == "-" {
         let mut buf = String::new();
         use tokio::io::AsyncReadExt as _;
         tokio::io::stdin()
@@ -1947,8 +1862,38 @@ pub async fn run_join(
             .map_err(|e| generic(format!("read token from stdin: {e}")))?;
         crate::secret::ScrubbedString::new(buf)
     } else {
-        crate::secret::ScrubbedString::new(args.token)
+        crate::secret::ScrubbedString::new(raw.to_string())
+    })
+}
+
+/// Whether `state` already holds the installed join of `token`.
+pub(crate) fn is_joined_by(state: &Path, token: &str) -> bool {
+    let Ok(invite) = MembershipInvite::decode(token) else {
+        return false;
     };
+    net_sdk::enrollment::device::DeviceJoin::open(&state.join(JOIN_SUBDIR))
+        .is_ok_and(|join| join.bundle().is_some() && join.invite().digest() == invite.digest())
+}
+
+/// Redeem a join token: confirm the issuer, persist identity and intent,
+/// redeem, verify and install the bundle, then prove live admission separately.
+/// `args.token` says only whether `token` came from stdin.
+pub(crate) async fn join_by_token(
+    args: JoinArgs,
+    token: crate::secret::ScrubbedString,
+    profile_name: &str,
+) -> Result<Value, CliError> {
+    use net_sdk::enrollment::device::{DeviceJoin, DeviceJoinError, JoinStatus};
+    use net_sdk::enrollment::redeem::RedeemError;
+
+    let state = state_dir(args.state_dir, profile_name)?;
+    let from_stdin = args.token == "-";
+    if state.join(super::open_mesh::OPEN_SUBDIR).exists() {
+        return Err(invalid_args(format!(
+            "{} belongs to an open mesh; a private mesh needs its own --state-dir",
+            state.display()
+        )));
+    }
     let invite = MembershipInvite::decode(token.as_str())
         .map_err(|e| invalid_args(format!("not a valid join token: {e}")))?;
     let policy = invite.policy();
@@ -1957,6 +1902,8 @@ pub async fn run_join(
             "this join token has expired; ask for a new one",
         ));
     }
+
+    super::open_mesh::refuse_public_key(&invite.trust_domain(), profile_name)?;
 
     // Show what is being trusted before anything is written or sent.
     let direct = invite.endpoint().map_or("none", |e| e.as_str());
@@ -2037,7 +1984,6 @@ pub async fn run_join(
         DeviceJoin::begin(&dir, &invite, Identity::generate()).map_err(storage_err)?
     };
     let device = hex::encode(join.identity().entity_id().as_bytes());
-    let fmt = OutputFormat::resolve_oneshot(output);
     let status = join.redeem(args.wait).await.map_err(|e| match e {
         DeviceJoinError::Redeem(RedeemError::Refused(r)) => {
             generic(format!("the issuer refused this join: {r}"))
@@ -2053,15 +1999,11 @@ pub async fn run_join(
         other => generic(format!("join failed: {other}")),
     })?;
     if status == JoinStatus::PendingApproval {
-        return emit_value(
-            fmt,
-            &json!({
-                "state": "pending_approval",
-                "device": device,
-                "detail": "the operator must approve this device; run the same join again afterwards",
-            }),
-        )
-        .map_err(|e| generic(format!("write result: {e}")));
+        return Ok(json!({
+            "state": "pending_approval",
+            "device": device,
+            "detail": "the operator must approve this device; run the same join again afterwards",
+        }));
     }
     let Some(bundle) = join.bundle() else {
         return Err(generic("join reported installed without a bundle"));
@@ -2104,28 +2046,19 @@ pub async fn run_join(
         None => None,
     };
     // Installation is credential state; live admission is observed separately.
-    let attach_path = match attach_mesh(
-        join.identity().clone(),
-        bundle.psk(),
-        &contact,
-        None,
-        args.wait,
-    )
-    .await
-    {
-        Ok((mesh, path)) => {
-            let _ = mesh.shutdown().await;
-            path
-        }
-        Err(e) => {
-            return Err(connection_failure(format!(
+    let attach_path =
+        match attach_mesh(join.identity().clone(), bundle.psk(), &contact, args.wait).await {
+            Ok((mesh, path)) => {
+                let _ = mesh.shutdown().await;
+                path
+            }
+            Err(e) => {
+                return Err(connection_failure(format!(
             "credentials are installed, but the live attach failed ({e}); `net-mesh up` retries it"
         )))
-        }
-    };
-    emit_value(
-        fmt,
-        &json!({
+            }
+        };
+    Ok(json!({
             "state": "joined",
             "device": device,
             "issuer_fingerprint": invite.issuer_fingerprint(),
@@ -2155,10 +2088,8 @@ pub async fn run_join(
             "attached": true,
             // `null` when the bundle was already installed before this run.
             "enroll_path": enroll_path,
-            "attach_path": attach_path,
-        }),
-    )
-    .map_err(|e| generic(format!("write result: {e}")))
+            "attach_path": attach_path.as_str(),
+    }))
 }
 
 /// Publish a join token at `invite create --out` (CLI-03 follow-up).
@@ -2181,6 +2112,19 @@ mod tests {
 
     fn ep(s: &str) -> EnrollmentEndpoint {
         EnrollmentEndpoint::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_private_mesh_uses_only_the_relay_it_is_told_to() {
+        let (own, project) = (Some("own.example:1"), Some("project.example:1"));
+        let named = || Some("named.example:1".to_string());
+        let pick = |flag, profile, private| pick_relay_from(flag, profile, project, private);
+        assert_eq!(pick(None, None, true), None);
+        assert_eq!(pick(None, own, true), None);
+        assert_eq!(pick(named(), own, true), named());
+        // The control: elsewhere the profile comes first, then the default.
+        assert_eq!(pick(None, own, false).as_deref(), own);
+        assert_eq!(pick(None, None, false).as_deref(), project);
     }
 
     #[test]
@@ -2322,8 +2266,13 @@ mod tests {
             relay: None,
         };
         let started = std::time::Instant::now();
-        let refused = attach_contact(stranger.node(), &contact, Duration::from_secs(20)).await;
-        let refused = refused.unwrap_err();
+        let refused = net_sdk::enrollment::attach::attach_contact(
+            stranger.node(),
+            &contact,
+            Duration::from_secs(20),
+        )
+        .await;
+        let refused = refused.unwrap_err().to_string();
         assert!(
             refused.contains("no organization membership was shown"),
             "{refused}"

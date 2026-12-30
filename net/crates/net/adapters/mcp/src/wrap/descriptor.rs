@@ -25,6 +25,10 @@ pub const COMPAT_TIER_MCP_BRIDGE: &str = "mcp_bridge";
 pub const VISIBILITY_OWNER_ONLY: &str = "owner_only";
 /// Default invocation scope: only the wrapping root identity may invoke.
 pub const INVOCATION_SCOPE_SAME_ROOT: &str = "same_root_identity";
+/// Visibility of a tool that is open to strangers (`wrap --public`).
+pub const VISIBILITY_PUBLIC: &str = "public";
+/// Invocation scope of a tool that is open to strangers.
+pub const INVOCATION_SCOPE_ANYONE: &str = "anyone";
 
 /// Whether a bridged capability may be transparently swapped for another
 /// provider's equivalent (Phase 4 failover routing). Default is *not*

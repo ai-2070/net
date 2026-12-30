@@ -269,6 +269,20 @@ fn local_remote_conflicts_refuse_and_gateway_export_stays_unsupported() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("read-validation-only"));
 }
 
+/// Windows gives a program's main thread 1 MiB of stack. Here that is asked for,
+/// so that needing more fails on every system.
+#[cfg(unix)]
+#[test]
+fn the_man_page_does_not_need_a_large_main_stack() {
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -s 1024 && exec \"$0\" man"])
+        .arg(env!("CARGO_BIN_EXE_net-mesh"))
+        .output()
+        .unwrap();
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{why}");
+}
+
 #[test]
 fn generated_man_and_completion_include_local_scope() {
     let dir = config();

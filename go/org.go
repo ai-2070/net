@@ -255,7 +255,8 @@ import (
 //     / ServeOrgDuplex. ADDITIVE.
 //   - 0x0003: Prepare. ADDITIVE.
 //   - 0x0004: SetSessionMembership and PresentMembership. ADDITIVE.
-const orgABIVersion uint32 = 0x0004
+//   - 0x0005: the calls of open_mesh.go. ADDITIVE.
+const orgABIVersion uint32 = 0x0005
 
 func init() {
 	if C.net_org_check_abi_version(C.uint32_t(orgABIVersion)) != C.NET_ORG_OK {

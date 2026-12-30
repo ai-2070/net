@@ -124,8 +124,11 @@ extern "C" {
  *   0x0003 — net_org_prepare. ADDITIVE.
  *   0x0004 — net_org_set_session_membership and net_org_present_membership.
  *            ADDITIVE.
+ *   0x0005 — net_org_join_open_mesh, net_org_open_mesh_status,
+ *            net_org_open_mesh_free, net_org_ensure_session and
+ *            net_org_prove_identity. ADDITIVE.
  */
-#define NET_ORG_ABI_VERSION 0x0004
+#define NET_ORG_ABI_VERSION 0x0005
 
 /* Returns the ABI version the loaded library was built with. */
 uint32_t net_org_abi_version(void);
@@ -586,6 +589,62 @@ int net_org_set_session_membership(net_compute_mesh_arc_t* mesh_arc,
 int net_org_present_membership(net_compute_mesh_arc_t* mesh_arc,
                                const uint8_t* cert, size_t cert_len,
                                char** out_err);
+
+/* Make sure there is a session with `node_id` before talking to it: a node
+ * learned of through a hub is reachable even though none was ever opened. Tries
+ * it directly, then through the hub, within `timeout_ms`. Returns 1 for a
+ * session that was there, 2 for a direct one, 3 for one through the hub, or
+ * NET_ORG_ERR_PROVISION with a plain message on `*out_err`. The node has to
+ * have announced its Noise key, as every node on an open mesh does. `mesh_arc`
+ * is CONSUMED (mint a fresh clone per call; do NOT free it). */
+int net_org_ensure_session(net_compute_mesh_arc_t* mesh_arc, uint64_t node_id,
+                           uint64_t timeout_ms, char** out_err);
+
+/* Prove to `peer_node_id`, on the current session, that this node holds its
+ * identity's key. A provider that lets in only the callers it lists needs it
+ * before a direct call; a new session needs it again. Otherwise
+ * NET_ORG_ERR_PROVISION with a plain message on `*out_err`. `mesh_arc` is
+ * CONSUMED (mint a fresh clone per call; do NOT free it). */
+int net_org_prove_identity(net_compute_mesh_arc_t* mesh_arc,
+                           uint64_t peer_node_id, char** out_err);
+
+/* Keeps a node on its open mesh. */
+typedef struct net_org_open_mesh_s net_org_open_mesh_t;
+
+/* Put this program on an open mesh: find or make its identity there, start its
+ * node and attach it to a hub. The mesh key is public, so anyone may be on the
+ * other end: whatever the node serves, strangers can call.
+ *
+ * `mesh` is the name of a mesh joined on this machine (by the CLI too), or
+ * "<descriptor file or text>#<root key>". `app` names the program there, in
+ * 1-64 characters of [A-Za-z0-9._-]; the identity is kept under that name. The
+ * rest may be NULL or 0: `profile` ("default"), `state_dir` (beside the CLI's
+ * state), `bind_addr` (any free port) and `wait_ms`, how long the hubs have to
+ * answer (20 seconds).
+ *
+ * On success `*out_node` is a started node of net.h (net_meshnode_t), and
+ * `*out_open_mesh` is what keeps it on the mesh. Call net_mesh_shutdown, then
+ * net_org_open_mesh_free, then net_mesh_free. Otherwise NET_ORG_ERR_PROVISION
+ * with a plain message on `*out_err`. */
+int net_org_join_open_mesh(const char* mesh, const char* app,
+                           const char* profile, const char* state_dir,
+                           const char* bind_addr, uint64_t wait_ms,
+                           struct net_meshnode_s** out_node,
+                           net_org_open_mesh_t** out_open_mesh,
+                           char** out_err);
+
+/* How the node stands on its open mesh: 1 while it is attached to a hub, whose
+ * node id goes to `*out_hub`; 0 while it is not, with the reason on `*out_err`
+ * when there is one; or a negative NET_ORG_ERR_*. The name of the mesh goes to
+ * `*out_name`. Free both strings with net_org_free_cstring. Each output may be
+ * NULL. */
+int net_org_open_mesh_status(const net_org_open_mesh_t* open_mesh,
+                             char** out_name, uint64_t* out_hub,
+                             char** out_err);
+
+/* Stop keeping the node on its open mesh, and let another process use its
+ * identity. NULLs `*open_mesh`. Idempotent. */
+void net_org_open_mesh_free(net_org_open_mesh_t** open_mesh);
 
 /* Install a PROVIDER grant audience so a granted service can seal
  * envelopes. The grant crosses as wire bytes; its secret crosses as a

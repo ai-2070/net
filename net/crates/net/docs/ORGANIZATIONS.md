@@ -60,6 +60,8 @@ again every few seconds, so that a renewed certificate reconnects it.
 | To | Do |
 |---|---|
 | Work with another organization | List it on **both** sides: `SessionMembership::Members { partners }`, or `net-mesh up --partner-org` |
+| Live on an open mesh | Nothing: `--mesh` lists the organization that certifies its hubs. `--no-hub-org` drops that entry, for a node that uses only the hubs `--partner-org` lists |
+| Reach a colleague that no hub connects you to | Nothing: on an open mesh a member carries traffic between members of its own organization, and for nobody else. `MeshBuilder::carry(false)` turns it off |
 | Connect a client no organization adopted | Show its certificate: `Mesh::present_membership` (`present_membership` in Python, `presentMembership` in TypeScript, `PresentMembership` in Go, `net_org_present_membership` in C), or `--membership` on the CLI |
 | Accept anyone who has the mesh key | `SessionMembership::Anyone`, or `net-mesh up --accept-non-members` |
 
@@ -92,6 +94,21 @@ What it does not cover:
   through it shows a certificate like any other.
 
 `session_membership.rs` has the check, `handshake_payload.rs` the encoding.
+
+## What outsiders can see
+
+**Which organization a node belongs to is public to its mesh.** The node's
+announcement carries its membership certificate, and anyone who has the mesh key
+can read it, a node it refuses included. What a protected service is called, and
+that it exists, stays inside its encrypted audience.
+
+The two cannot be separated today: `set_owner_cert_emission` turns on both the
+certificate and the encrypted announcements, so a node that hides its
+organization also loses private discovery.
+
+To hide the organization as well, run those nodes on a mesh of their own, with
+its own key. A machine can be on both: start a second `net-mesh up` with its own
+`--state-dir` and identity. Do not reuse the identity, which would link the two.
 
 ## Admission
 
@@ -176,6 +193,14 @@ their signed expiry, and answers a request for a part that is that old or that
 early (never less than 60 s). An announcement lives 300 s and is renewed at half
 of that, so a member loses sight of its providers now and then once its clock is
 ahead of theirs by more than 150 s and the tolerance together.
+
+What this costs: a provider that is gone stays listed for the tolerance longer,
+so for up to 600 s, also where all clocks agree. A call to it fails as it would
+have before. Restart a member after raising its tolerance: it has remembered
+withdrawn services for the old one only, and a peer that sends the old
+announcements again could have them listed for up to another 300 s. Neither gives
+anybody access, as the provider decides about each call. The tolerance does not
+apply to services found through a grant of another organization.
 
 ## Revocation floors, and why they persist
 

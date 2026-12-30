@@ -771,7 +771,9 @@ fn replay_sends_every_cached_part_or_one_beacon_per_stream_never_the_peers_own()
     let b_part = records_part(&b, &header(&b, era, 0, 0, 1), &[tool_entry("b")]);
     feed(&parts, b.node_id(), &b_part, at(6));
 
-    let full = parts.replay_for(99, false, &|_| true, &no_session).0;
+    let full = parts
+        .replay_for(99, false, &|_| true, &|_| true, &no_session)
+        .0;
     assert_eq!(
         full.len(),
         3 + 1 + 1,
@@ -780,10 +782,12 @@ fn replay_sends_every_cached_part_or_one_beacon_per_stream_never_the_peers_own()
     assert!(full.iter().all(|p| p[0] == 1), "replayed as forwards");
     // Never echo a peer's own parts back to it.
     let to_b = parts
-        .replay_for(b.node_id(), false, &|_| true, &no_session)
+        .replay_for(b.node_id(), false, &|_| true, &|_| true, &no_session)
         .0;
     assert_eq!(to_b.len(), 4);
-    let beacons = parts.replay_for(99, true, &|_| true, &no_session).0;
+    let beacons = parts
+        .replay_for(99, true, &|_| true, &|_| true, &no_session)
+        .0;
     assert_eq!(beacons.len(), 2);
     let a_beacon = beacons
         .iter()
@@ -793,7 +797,7 @@ fn replay_sends_every_cached_part_or_one_beacon_per_stream_never_the_peers_own()
     assert!(a_beacon.is_refresh(), "the latest refresh is the beacon");
     // A tenant filter that refuses everything sends nothing.
     assert!(parts
-        .replay_for(99, false, &|_| false, &no_session)
+        .replay_for(99, false, &|_| true, &|_| false, &no_session)
         .0
         .is_empty());
 }
@@ -1025,14 +1029,14 @@ fn a_new_era_keeps_the_tenant_its_stream_was_confined_to() {
         |tenant: u32| move |held: &Option<u32>| held.is_none_or(|confined| confined == tenant);
     assert!(
         cache
-            .replay(0, false, &reaches(U), unix_ms() / 1_000)
+            .replay(0, false, &|_| true, &reaches(U), unix_ms() / 1_000)
             .0
             .is_empty(),
         "never replayed to another tenant's session"
     );
     assert_eq!(
         cache
-            .replay(0, false, &reaches(T), unix_ms() / 1_000)
+            .replay(0, false, &|_| true, &reaches(T), unix_ms() / 1_000)
             .0
             .len(),
         1
@@ -1454,11 +1458,12 @@ fn a_relay_withholds_an_expired_cached_part_and_passes_on_an_unexpired_copy() {
         .is_empty());
     // The replay withholds the expired parts and names their revision.
     let stream = StreamId { origin, scope: 0 };
-    let (replayed, expired) = parts
-        .inner
-        .lock()
-        .cache
-        .replay(99, false, &|_| true, late_secs);
+    let (replayed, expired) =
+        parts
+            .inner
+            .lock()
+            .cache
+            .replay(99, false, &|_| true, &|_| true, late_secs);
     assert!(replayed.is_empty(), "nothing expired is replayed");
     assert_eq!(expired, vec![(stream, era, 0)]);
 

@@ -16,22 +16,24 @@ that MCP exists.
 
 ## Prerequisite: a mesh to join
 
-`net-mesh wrap` builds a real mesh node under your identity and **joins the mesh via a
-peer** — so it needs at least one reachable node to join. You provide that peer's
-address, Noise public key, and pre-shared key:
+`net-mesh wrap` runs a mesh node of its own, so it has to know which mesh. Say so
+in one of three ways:
 
-```
---node-addr <ip:port>   --node-pubkey <hex>   --psk-hex <psk>
-```
+| Mesh | Flags |
+|---|---|
+| An [open mesh](/docs/start/join-a-mesh), which anybody may join | `--mesh <DESCRIPTOR>#<ROOT_KEY>`, or `--mesh <NAME>` once this machine has joined it |
+| A private mesh you were invited to | `net-mesh join <TOKEN>` once, then `--joined <STATE_DIR>` |
+| A node whose details you have | `--node-addr <IP:PORT> --node-pubkey <HEX> --psk-hex <PSK>` |
 
-The bootstrap peer can be a managed node: run `net-mesh up --enroll` on it,
-redeem one of its links on this machine with `net-mesh join <token>`, and wrap
-with `--joined <state-dir>` instead of the three flags above. A node you stand
-up via the SDK (`MeshBuilder`) or an existing daemon works too. If you just want
-to see the wrap → discover → invoke loop end-to-end today, the self-contained
-two-node path is the SDK harness in
-[Discover and Invoke](/docs/guides/discover-and-invoke); this page is the operator
-command for federating a tool onto a mesh that already exists.
+The first is the shortest, and it does not open your tools to anybody: they stay
+[owner-only](#owner-only-by-default) until you say otherwise. For the second, the
+other side runs `net-mesh up --enroll` and gives you one of its links.
+
+The examples below use the third form. With `--mesh`, leave out its three flags
+and `--identity`: `wrap` then keeps an identity of its own for that mesh.
+
+To see the loop of wrap, discover and invoke with no mesh at all, use the SDK
+harness in [Discover and Invoke](/docs/guides/discover-and-invoke).
 
 ## Wrap a server
 
@@ -66,7 +68,11 @@ withdrawn from the mesh.
 Every wrapped tool is announced as **visible to the mesh but invocable only by the
 same root identity** — the owner. Discovery is not authorization: other nodes can
 _see_ and _describe_ the capability, but a call from outside the owner scope is
-rejected at the wrapper, verified against the AEAD-authenticated caller origin.
+rejected at the wrapper. The wrapper goes by the identity that the caller has
+proven on its connection with a signature, not by what the call says about itself.
+`net-mesh mcp serve` and the capability gateways prove it for you. Code that calls
+a wrapped tool directly does so first, with `prove_identity_to(<provider>)`
+(`proveIdentityTo` in Node), once per connection.
 
 To widen who may invoke, admit specific caller origins explicitly:
 
@@ -78,8 +84,40 @@ net-mesh wrap github --allow 0x<caller-origin> --allow 0x<other-origin> \
 
 `--allow` widens the _local_ enforcement beyond the owner; the announced scope
 label stays the owner identity, so consumers read the reported `allowed_origins`
-to know who may actually invoke. There is no flag that grants blanket mesh-wide
-invocation — widening is always an explicit, per-origin decision.
+to know who may actually invoke.
+
+## Open a tool to strangers
+
+On an open mesh, `--public` lets anyone call the tools:
+
+```
+net-mesh wrap weather --mesh street --public --no-credentials --force \
+  -- python3 weather_server.py
+```
+
+**The server runs as you.** A stranger can ask it for anything that it can read or
+do on this machine, your files included. Open only a server whose tools you would
+let anyone use, and run it in a container or under another account if in doubt.
+
+- **No credentials.** You have to say that the server holds none, with
+  `--no-credentials --force`. It is refused all the same when a credential is in
+  plain sight, in the arguments or in `--env`: a name that looks like a secret, an
+  `Authorization` header, an address with a password or a token in it, or a known
+  client of an external service. This does not find a secret that the server reads
+  from a file, or one under a harmless name.
+- **A minimal environment.** The server does not get the variables of your shell,
+  only what programs need to start (`PATH`, `HOME` and the like). Pass what else it
+  needs with `--env`.
+- **Limits.** One caller gets 30 calls a minute and everybody together 300; change
+  that with `--per-caller-limit` and `--total-limit`. At most 16 calls run at once, 2
+  of one caller, for up to 60 seconds each. A call that took longer still counts
+  until the server is done with it, for another 60 seconds at most. Anyone can make another identity, so the
+  total is the limit that holds, and one person can use all of it up.
+
+`--public` cannot be combined with `--allow` or `--owner-root`. To offer some tools
+to everybody and others to a few, run `wrap` twice. On an open mesh one node can offer
+about 125 tools, public or not, and `wrap` says so when there are more. If the server adds a tool while
+it runs, that one is public too.
 
 ## Credential status
 

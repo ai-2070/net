@@ -38,6 +38,7 @@ use net::adapter::net::channel::ChannelConfigRegistry;
 use net::adapter::net::MeshNode;
 use net_sdk::delegation::DEFAULT_DELEGATION_DEPTH;
 use net_sdk::devices::DeviceRecord as SdkDeviceRecord;
+use net_sdk::enrollment::local::{OpenJoin, OpenMeshNode};
 use net_sdk::enrollment::{
     fingerprint as sdk_fingerprint, DeviceEnrollment as SdkDeviceEnrollment,
     InviteToken as SdkInviteToken, JoinOutcome as SdkJoinOutcome, JoinRequest as SdkJoinRequest,
@@ -51,6 +52,13 @@ use crate::common::{validate_ttl_seconds, validate_whole_in_u32};
 use crate::delegation::{entity_id_from_buffer, u64_arg, DelegationChain, RevocationRegistry};
 use crate::identity::Identity;
 use crate::NetMesh;
+
+// Joining a mesh through a hub's relay is SDK code, so `nat-traversal` has to
+// reach the SDK too. This does not compile when it stays behind.
+#[cfg(feature = "nat-traversal")]
+const _: () = {
+    let _ = net_sdk::mesh::Mesh::nat_type;
+};
 
 fn enroll_err(msg: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("enrollment: {msg}"))
@@ -694,8 +702,71 @@ impl EnrollmentServeHandle {
     }
 }
 
+/// How `NetMesh.joinOpen` joins an open mesh.
+#[napi(object)]
+pub struct JoinOpenOptions {
+    /// The name of a mesh joined on this machine (by the CLI too), or
+    /// `<descriptor file or text>#<root key>`.
+    pub mesh: String,
+    /// Names this program on the mesh, in 1-64 characters of
+    /// `[A-Za-z0-9._-]`. Its identity is kept under this name and used the
+    /// next time.
+    pub app: String,
+    /// The CLI's `--profile` (default: `default`).
+    pub profile: Option<String>,
+    /// Where to keep the identity instead of beside the CLI's state.
+    pub state_dir: Option<String>,
+    /// Local bind address (default: any free port).
+    pub bind_addr: Option<String>,
+    /// How long the hubs have to answer (default: 20000).
+    pub wait_ms: Option<u32>,
+}
+
+/// Join as `options` ask; the body of `NetMesh.joinOpen`.
+pub(crate) async fn join_open(options: JoinOpenOptions) -> Result<OpenMeshNode> {
+    let failed = |e: String| Error::from_reason(format!("open mesh: {e}"));
+    let mut join = OpenJoin::new(&options.mesh, &options.app);
+    join.profile = options.profile.unwrap_or(join.profile);
+    join.state_dir = options.state_dir.map(PathBuf::from);
+    join.bind = options
+        .bind_addr
+        .map(|a| a.parse())
+        .transpose()
+        .map_err(|e| failed(format!("bindAddr: {e}")))?;
+    join.wait = options
+        .wait_ms
+        .map_or(join.wait, |ms| Duration::from_millis(ms.into()));
+    let joined = SdkMesh::join_open(join).await;
+    joined.map_err(|e| failed(e.to_string()))
+}
+
+/// How a `joinOpen` node stands on its mesh.
+#[napi(object)]
+pub struct OpenMeshStatus {
+    /// The name of the mesh.
+    pub mesh: String,
+    /// Node id of the hub it is attached to; absent while there is none.
+    pub hub: Option<BigInt>,
+    /// Why the last attempt to attach failed.
+    pub error: Option<String>,
+}
+
 #[napi]
 impl NetMesh {
+    /// How a `joinOpen` node stands on its mesh; `null` for any other node.
+    /// (Requires the `delegation` feature.)
+    #[napi]
+    pub fn open_mesh_status(&self) -> Option<OpenMeshStatus> {
+        let link = self.open_mesh_link().lock();
+        let link = link.as_ref()?;
+        let state = link.state();
+        Some(OpenMeshStatus {
+            mesh: link.descriptor().name().to_string(),
+            hub: state.hub.map(|hub| BigInt::from(hub.node_id)),
+            error: state.error,
+        })
+    }
+
     /// The invite `rendezvous` locator for this node (addr + Noise pubkey
     /// + node id), to pass to `OperatorEnrollment.invite`. Devices dial it
     /// via `join`. (Requires the `delegation` feature.)

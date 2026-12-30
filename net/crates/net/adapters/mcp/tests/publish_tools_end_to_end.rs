@@ -376,6 +376,8 @@ async fn handshake(a: &Mesh, b: &Mesh) {
     r2.expect("connect");
     a.start().expect("mesh start");
     b.start().expect("mesh start");
+    // A provider lets in the callers it lists once they prove who they are.
+    a.prove_identity_to(nid_b).await.expect("prove identity");
 }
 
 async fn wait_until<F: FnMut() -> bool>(mut cond: F, timeout: Duration) -> bool {

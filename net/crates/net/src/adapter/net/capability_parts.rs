@@ -223,6 +223,24 @@ impl Pacer {
     }
 }
 
+/// Parts a second this node verifies for a session peer on an open mesh that is
+/// not a hub it chose: a publisher's whole set, twice over.
+const STRANGER_VERIFY_BUDGET_PER_SEC: u32 = 256;
+
+/// The entry bytes a node on an open mesh holds for all publishers together.
+const STRANGERS_BYTES: usize = 256 << 20;
+
+/// What one publisher may have on an open mesh: 256 entries, of 128 KiB in all.
+const STRANGERS: ReceiverProfile = ReceiverProfile {
+    max_partials_per_peer: 4,
+    max_entry_bytes: 64 << 10,
+    max_entries_per_stream: 256,
+    max_stream_bytes: 128 << 10,
+    max_streams: 1 << 15,
+    max_parts_per_stream: 1_024,
+    ..ReceiverProfile::NATIVE
+};
+
 /// Verified parts remembered for the pre-verification dedup.
 const PART_DEDUP_CAPACITY: usize = 1 << 17;
 
@@ -825,6 +843,7 @@ impl<T: CacheTenant> PartCache<T> {
         &self,
         exclude_origin: u64,
         beacons_only: bool,
+        carried: &dyn Fn(u64) -> bool,
         may_reach: &dyn Fn(&T) -> bool,
         now_secs: u64,
     ) -> (Vec<Bytes>, Vec<RevisionKey>) {
@@ -833,6 +852,7 @@ impl<T: CacheTenant> PartCache<T> {
             .streams
             .iter()
             .filter(|(stream, held)| stream.origin != exclude_origin && may_reach(&held.tenant))
+            .filter(|(stream, _)| carried(stream.origin))
             .collect();
         streams.sort_by_key(|(stream, _)| **stream);
         let mut out = Vec::new();
@@ -994,6 +1014,8 @@ pub(super) struct Ingest {
     /// with the origin may belong to the process it replaced
     /// (RECONNECTION_LATENCY_PLAN slice 2).
     pub(super) era_advanced: bool,
+    /// The bytes held of what the origin says.
+    pub(super) kept_bytes: usize,
 }
 
 /// What one housekeeping pass asks the glue to do.
@@ -1099,6 +1121,8 @@ pub(super) struct RepairClient {
 
 /// The capability-part plane of one node. See the module docs.
 pub(crate) struct CapabilityParts {
+    /// What it takes from one publisher.
+    profile: ReceiverProfile,
     epoch: Instant,
     verify_budget: u32,
     serve_budget: u32,
@@ -1261,9 +1285,31 @@ impl CapabilityParts {
         )
     }
 
+    /// The plane of a node on an open mesh, where anybody may announce: what
+    /// one publisher can make this node hold is small, and so is the sum.
+    pub(crate) fn for_strangers() -> Self {
+        let mut plane = Self::new();
+        plane.profile = STRANGERS;
+        let inner = plane.inner.get_mut();
+        inner.receiver = CapPartReceiver::new(STRANGERS);
+        inner.store = EntryStore::with_limits(EntryStoreLimits {
+            max_tags_per_origin: STRANGERS.max_entries_per_stream,
+            max_bytes_per_origin: STRANGERS.max_stream_bytes,
+            max_bytes: STRANGERS_BYTES,
+            ..EntryStoreLimits::DEFAULT
+        });
+        plane
+    }
+
+    /// What this node keeps of one publisher, and others on its mesh do too.
+    pub(super) fn profile(&self) -> ReceiverProfile {
+        self.profile
+    }
+
     /// The plane with explicit budgets.
     pub(crate) fn with_budgets(verify_budget: u32, serve_budget: u32, cache_bytes: usize) -> Self {
         Self {
+            profile: ReceiverProfile::NATIVE,
             epoch: Instant::now(),
             verify_budget,
             serve_budget,
@@ -1527,7 +1573,7 @@ impl CapabilityParts {
     /// native hop would refuse it the same way, and flooding it would
     /// only spend the next hops' verification budgets.
     pub(super) fn in_bounds(&self, header: &PartHeader) -> bool {
-        let profile = ReceiverProfile::NATIVE;
+        let profile = &self.profile;
         let bounded = header.scope == 0
             && header.revision < profile.max_revisions
             && usize::from(header.part_count) <= profile.max_parts_per_stream;
@@ -1539,14 +1585,19 @@ impl CapabilityParts {
 
     /// The dedup check and the verification budget, both BEFORE the
     /// signature is checked (§3, decision 12).
+    #[cfg(test)]
     pub(super) fn admit(&self, from: u64, key: &PartKey, now: Now) -> Admit {
+        self.admit_at(self.verify_budget, from, key, now)
+    }
+
+    /// [`Self::admit`] with the verification budget of `from`.
+    pub(super) fn admit_at(&self, rate: u32, from: u64, key: &PartKey, now: Now) -> Admit {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
         if inner.dedup.contains(key) {
             inner.stats.parts_duplicate += 1;
             return Admit::Duplicate;
         }
-        let rate = self.verify_budget;
         let bucket = inner
             .verify_buckets
             .entry(from)
@@ -1559,8 +1610,8 @@ impl CapabilityParts {
         Admit::Verify
     }
 
-    /// Take in one VERIFIED part of `origin` (whose key is `entity`),
-    /// delivered by session peer `from`.
+    /// [`Self::ingest_within`] without a limit of its own for `origin`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn ingest(
         &self,
@@ -1571,6 +1622,24 @@ impl CapabilityParts {
         now: Now,
         floors: Option<&OrgRevocationState>,
         tenant: Tenant,
+    ) -> Ingest {
+        self.ingest_within(from, origin, entity, part, now, floors, tenant, usize::MAX)
+    }
+
+    /// Take in one VERIFIED part of `origin` (whose key is `entity`),
+    /// delivered by session peer `from`, and keep at most `most` bytes of what
+    /// `origin` says.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ingest_within(
+        &self,
+        from: u64,
+        origin: u64,
+        entity: &EntityId,
+        part: &Part<'_>,
+        now: Now,
+        floors: Option<&OrgRevocationState>,
+        tenant: Tenant,
+        most: usize,
     ) -> Ingest {
         let header = part.header;
         let refresh = part.is_refresh();
@@ -1658,8 +1727,9 @@ impl CapabilityParts {
             pass_on = inner.pass_on(stream, &header, part.bytes(), from, now);
         }
         let events = inner.receiver.take_events();
-        store_changed |= inner.apply_events(events, Some(entity), floors);
+        store_changed |= inner.apply_events(events, Some(entity), floors, most);
         Ingest {
+            kept_bytes: inner.store.bytes_of(origin),
             verdict,
             forward: taken,
             store_changed,
@@ -1821,6 +1891,7 @@ impl CapabilityParts {
         &self,
         peer: u64,
         beacons_only: bool,
+        carried: &dyn Fn(u64) -> bool,
         may_reach: &dyn Fn(&Tenant) -> bool,
         has_session: &dyn Fn(u64) -> bool,
     ) -> (Vec<Bytes>, Vec<(u64, Want)>) {
@@ -1830,7 +1901,7 @@ impl CapabilityParts {
         let (parts, expired) =
             inner
                 .cache
-                .replay(peer, beacons_only, may_reach, now.unix_ms / 1_000);
+                .replay(peer, beacons_only, carried, may_reach, now.unix_ms / 1_000);
         let parts: Vec<Bytes> = parts.iter().map(relayed_copy).collect();
         inner.stats.parts_replayed += parts.len() as u64;
         let mut pulls = Vec::new();
@@ -1858,7 +1929,7 @@ impl CapabilityParts {
         let now_secs = now.unix_ms / 1_000;
         inner.receiver.tick(now);
         let events = inner.receiver.take_events();
-        inner.apply_events(events, None, None);
+        inner.apply_events(events, None, None, 0);
         // Everything below that expires does so on a whole unix second, so
         // it is swept once per second, not on every [`PARTS_TICK`].
         let new_second = inner.swept_secs != Some(now_secs);
@@ -1957,12 +2028,14 @@ impl Inner {
     /// Feed the receiver's events to the store (public stream only;
     /// org-scoped streams are slice 11's). `entity` is the key of the
     /// part that produced them — only a received part produces upserts.
-    /// Returns whether the store changed.
+    /// `most` is what its origin may have in the store. Returns whether the
+    /// store changed.
     fn apply_events(
         &mut self,
         events: Vec<ReceiverEvent>,
         entity: Option<&EntityId>,
         floors: Option<&OrgRevocationState>,
+        most: usize,
     ) -> bool {
         let mut changed = false;
         for event in events {
@@ -2027,7 +2100,8 @@ impl Inner {
                         revision: entry.revision,
                         expiry: u64::from(entry.expiry),
                     };
-                    match self.store.upsert(origin, decoded, assertion, owner) {
+                    let store = &mut self.store;
+                    match store.upsert_within(origin, decoded, assertion, owner, most) {
                         Ok(_) => {
                             self.stats.entries_upserted += 1;
                             if is_node {
@@ -2555,12 +2629,30 @@ impl MeshNode {
                 return;
             }
         }
+        // Also a part that has not been verified, if it says so itself.
+        let named = match ctx.public_psk {
+            true => super::hubs::named_in(&part),
+            false => None,
+        };
+        if !direct
+            && !ctx.carriage.believes_about(from_node, origin)
+            && !named.as_ref().is_some_and(|hubs| hubs.contains(&from_node))
+        {
+            parts.count(|s| s.parts_binding_refused += 1);
+            return;
+        }
         if !parts.in_bounds(&header) {
             return;
         }
         let now = parts.now();
         let key = PartKey::of(origin, &header, part.is_refresh());
-        if parts.admit(from_node, &key, now) != Admit::Verify {
+        let vouched = !ctx.public_psk || ctx.carriage.believes(from_node);
+        let rate = if vouched {
+            parts.verify_budget
+        } else {
+            STRANGER_VERIFY_BUDGET_PER_SEC
+        };
+        if parts.admit_at(rate, from_node, &key, now) != Admit::Verify {
             return;
         }
         if entity
@@ -2573,6 +2665,17 @@ impl MeshNode {
                 "capability part: signature verification failed"
             );
             return;
+        }
+        if !Self::may_publish(origin, from_node, header.expiry, false, ctx) {
+            return;
+        }
+        if let Some(hubs) = named {
+            // An era is the time it began, and its revisions follow each other.
+            let said = (header.era, header.revision);
+            (ctx.publishers).note_hubs(origin, super::publishers::Form::Parts, said, hubs);
+            if !direct && !ctx.carriage.believes_about(from_node, origin) {
+                return;
+            }
         }
         // Session effects of any verified part (§1): the TOFU pin from a
         // direct one, the route to the origin from a forwarded one.
@@ -2588,7 +2691,11 @@ impl MeshNode {
         let tenant: Tenant = super::tenant_of(&ctx.peers, origin);
         #[cfg(not(feature = "webrtc"))]
         let tenant: Tenant = ();
-        let ingest = parts.ingest(
+        let most = match ctx.public_psk {
+            true => ctx.publishers.most_bytes(origin, Instant::now()),
+            false => usize::MAX,
+        };
+        let ingest = parts.ingest_within(
             from_node,
             origin,
             &entity,
@@ -2596,7 +2703,11 @@ impl MeshNode {
             now,
             floors.as_deref(),
             tenant,
+            most,
         );
+        if ctx.public_psk {
+            ctx.publishers.keeps(origin, ingest.kept_bytes);
+        }
         if ingest.store_changed {
             parts.wake();
         }
@@ -2622,7 +2733,10 @@ impl MeshNode {
         }
         // Cut-through (§8): forward the moment it verifies, verbatim but
         // for the hop count, which is outside the signature.
-        if ingest.forward && header.hop_count < MAX_CAPABILITY_HOPS - 1 {
+        if ctx.carriage.serves(origin)
+            && ingest.forward
+            && header.hop_count < MAX_CAPABILITY_HOPS - 1
+        {
             if parts.take_forward_drop(origin, header.revision, header.part_number) {
                 return;
             }
@@ -2670,6 +2784,10 @@ impl MeshNode {
         let now = parts.now();
         match message {
             RepairMessage::Want(want) => {
+                let origin = want.target.origin;
+                if origin != ctx.local_node_id && !ctx.carriage.between(origin, from_node) {
+                    return;
+                }
                 #[cfg(feature = "webrtc")]
                 let Some(admission) = ctx.peers.get(&from_node).map(|p| p.admission) else {
                     return;
@@ -2749,6 +2867,7 @@ impl MeshNode {
         parts: &CapabilityParts,
         peers: &dashmap::DashMap<u64, super::PeerInfo>,
         sink: &super::PeerSink,
+        carriage: &super::carriage::Carriage,
         full: bool,
     ) {
         // Tenant confinement (P0 slice 2), as for the whole-set replay.
@@ -2763,7 +2882,8 @@ impl MeshNode {
         #[cfg(not(feature = "webrtc"))]
         let may_reach = |_: &Tenant| true;
         let has_session = |node: u64| peers.contains_key(&node);
-        let (events, pulls) = parts.replay_for(peer, !full, &may_reach, &has_session);
+        let carried = |origin: u64| carriage.between(origin, peer);
+        let (events, pulls) = parts.replay_for(peer, !full, &carried, &may_reach, &has_session);
         // The fetches for the cached parts that have expired go first:
         // their answers are passed on to `peer` as they arrive.
         for (source, want) in pulls {
@@ -2937,10 +3057,12 @@ impl MeshNode {
     /// set must be expressible as entries, no entry may be larger than a
     /// native receiver buffers ([`ReceiverProfile::NATIVE`]), and the
     /// bodies together must fit a receiver's per-origin store budget
-    /// ([`EntryStoreLimits::DEFAULT`]). Packet size no longer matters:
-    /// what does not fit one packet goes out as parts.
+    /// ([`EntryStoreLimits::DEFAULT`]). On an open mesh receivers keep far less
+    /// of one publisher, as this node does itself: that is `receiver`. Packet
+    /// size no longer matters: what does not fit one packet goes out as parts.
     pub(super) fn check_parts_announceable(
         ann: &CapabilityAnnouncement,
+        receiver: ReceiverProfile,
     ) -> Result<(), crate::error::AdapterError> {
         use crate::error::{AdapterError, AnnounceRefusal};
         let entries = entries_from_announcement(ann).map_err(|e| {
@@ -2948,8 +3070,20 @@ impl MeshNode {
                 reason: e.to_string(),
             })
         })?;
-        let max_entry = ReceiverProfile::NATIVE.max_entry_bytes;
-        let budget = EntryStoreLimits::DEFAULT.max_bytes_per_origin;
+        let max_entry = receiver.max_entry_bytes;
+        let budget =
+            (EntryStoreLimits::DEFAULT.max_bytes_per_origin).min(receiver.max_stream_bytes);
+        let tags: usize = entries.iter().map(CapabilityEntry::tag_count).sum();
+        let count = tags.max(entries.len());
+        if count > receiver.max_entries_per_stream {
+            return Err(AdapterError::AnnounceRefused(
+                AnnounceRefusal::TooManyTags {
+                    self_indexed: false,
+                    count,
+                    max: receiver.max_entries_per_stream,
+                },
+            ));
+        }
         let mut total = 0usize;
         for entry in &entries {
             let body = entry.encode_body();
