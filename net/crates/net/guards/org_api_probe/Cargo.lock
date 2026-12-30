@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "net-mesh"
-version = "0.51.0"
+version = "0.52.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "net-mesh-sdk"
-version = "0.51.0"
+version = "0.52.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -935,11 +935,12 @@ dependencies = [
  "snow",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "net-mesh-wire"
-version = "0.51.0"
+version = "0.52.0"
 dependencies = [
  "blake2",
  "bytes",
