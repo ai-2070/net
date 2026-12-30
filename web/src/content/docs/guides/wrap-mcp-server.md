@@ -101,9 +101,10 @@ let anyone use, and run it in a container or under another account if in doubt.
 
 - **No credentials.** You have to say that the server holds none, with
   `--no-credentials --force`. It is refused all the same when a credential is in
-  plain sight: an `--env` name or an option that looks like a secret, an address
-  with a password in it, or a known client of an external service. This does not
-  find a secret that the server reads from a file.
+  plain sight: an `--env` name, an option or a `NAME=value` that looks like a
+  secret, an `Authorization` header, an address with a password in it, or a known
+  client of an external service. This does not find a secret that the server reads
+  from a file, or one under a harmless name.
 - **A minimal environment.** The server does not get the variables of your shell,
   only what programs need to start (`PATH`, `HOME` and the like). Pass what else it
   needs with `--env`.
