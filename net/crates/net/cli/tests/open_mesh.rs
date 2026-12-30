@@ -745,20 +745,29 @@ async fn use_echo(fx: &Fx, state: &str, mesh: &str, provider: u64) -> Value {
 /// Somebody who knows of the mesh only what its descriptor says.
 #[cfg(unix)]
 async fn stranger(mesh: &str, keys: net::adapter::net::EntityKeypair) -> net_sdk::mesh::Mesh {
+    enter(mesh, keys).await.unwrap()
+}
+
+/// The same, or why the hub does not let it in.
+#[cfg(unix)]
+async fn enter(
+    mesh: &str,
+    keys: net::adapter::net::EntityKeypair,
+) -> Result<net_sdk::mesh::Mesh, String> {
     use net::adapter::net::{ChannelConfigRegistry, MeshNode, MeshNodeConfig};
     use net_sdk::enrollment::{attach, descriptor::MeshDescriptor};
 
     let (file, _) = mesh.split_once('#').unwrap();
     let descriptor = MeshDescriptor::inspect(&text(Path::new(file))).unwrap();
     let psk = *descriptor.psk().expose_bytes();
-    let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), psk);
+    let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), psk).with_public_psk(true);
     let node = std::sync::Arc::new(MeshNode::new(keys, config).await.unwrap());
     node.start();
     attach::attach_hubs(&node, descriptor.hubs(), Duration::from_secs(10))
         .await
-        .unwrap();
+        .map_err(|e| e.to_string())?;
     let channels = std::sync::Arc::new(ChannelConfigRegistry::new());
-    net_sdk::mesh::Mesh::from_node_arc(node, channels, None)
+    Ok(net_sdk::mesh::Mesh::from_node_arc(node, channels, None))
 }
 
 /// A session of `mesh` with `provider`, once the two know of each other.
@@ -810,17 +819,12 @@ async fn an_impostor_of_an_allowed_caller_cannot_run_its_tools() {
         "the control: the owner may call: {reply:?}"
     );
 
-    // With the public half alone it has the owner's node id and origin.
+    // With the public half alone it has the owner's node id and origin, and
+    // cannot sign for them. The hub that `net-mesh up` runs keeps it out.
     let impostor = EntityKeypair::public_only(owner.entity_id().clone());
-    let impostor = stranger(&mesh, impostor).await;
-    reach(&impostor, provider.id).await;
-    let reply = echo(&impostor, provider.id).await;
-    let _ = impostor.shutdown().await;
-    assert_eq!(
-        provider.calls(),
-        1,
-        "the tool ran for an impostor: {reply:?}"
-    );
+    let refused = enter(&mesh, impostor).await.err().unwrap_or_default();
+    assert!(refused.contains("did not prove which node"), "{refused}");
+    assert_eq!(provider.calls(), 1, "the tool ran for an impostor");
 }
 
 /// `--public` opens one provider's tools to anyone, within limits. The

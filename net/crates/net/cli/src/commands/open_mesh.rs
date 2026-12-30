@@ -286,7 +286,8 @@ pub(crate) async fn attach_role(
         |e: net_sdk::error::SdkError| connection_failure(format!("mesh start on {bind}: {e}"));
     let accepts = membership(&join, accepts, !policy.no_hub_org);
     let builder = join.mesh_builder(bind).map_err(failed)?;
-    let mesh = builder.session_membership(accepts);
+    // `wrap` and `mcp serve` read no events: strangers could only fill the queue.
+    let mesh = builder.session_membership(accepts).inbound_queue_bytes(0);
     let mesh = mesh.build().await.map_err(failed)?;
     super::joined::install_membership(&mesh, &state)?;
     mesh.start().map_err(failed)?;

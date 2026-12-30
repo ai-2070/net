@@ -187,14 +187,20 @@ impl OpenMeshJoin {
         let partners = descriptor.hub_org().into_iter().collect();
         let builder = MeshBuilder::new(&bind.to_string(), descriptor.psk().expose_bytes())?
             .identity(self.state.identity.clone())
-            .announce_noise_key(true)
-            .public_psk(true)
             .session_membership(SessionMembership::Members { partners });
+        Ok(self.rules(builder))
+    }
+
+    /// The rules of an open mesh, on a builder made some other way than by
+    /// [`Self::mesh_builder`]. Without them a node takes the public key for
+    /// proof that its peers can be trusted.
+    pub fn rules(&self, builder: MeshBuilder) -> MeshBuilder {
+        let builder = builder.announce_noise_key(true).public_psk(true);
         // Any other member carries only between members of its organization.
-        Ok(match self.is_hub() {
+        match self.is_hub() {
             true => builder.carry(true),
             false => builder,
-        })
+        }
     }
 
     /// Announce a started `mesh` and attach it to the first hub that answers

@@ -3601,6 +3601,10 @@ pub async fn run_up(
         // Managed nodes announce their Noise key, so a peer that learns of
         // them through a hub can reach them (`ensure_session`).
         .announce_noise_key(true);
+    if let Some(join) = &open_join {
+        // Nothing here reads events, so strangers could only fill the queue.
+        builder = join.rules(builder).inbound_queue_bytes(0);
+    }
     if let Some(issuer) = &subnet_issuer {
         let authority = issuer.grant().authority.clone();
         builder = builder
