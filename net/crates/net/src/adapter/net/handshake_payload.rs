@@ -462,6 +462,9 @@ pub(super) enum Refusal {
     NotCurrent = 4,
     /// The mesh is open, and the initiator did not sign for its node id.
     UnprovenNode = 5,
+    /// The mesh is open, and this node has no room for one more session, or
+    /// for one more from that address.
+    Full = 6,
 }
 
 impl std::fmt::Display for Refusal {
@@ -472,6 +475,7 @@ impl std::fmt::Display for Refusal {
             Self::NotTheMember => "the membership certificate belongs to another node",
             Self::NotCurrent => "the membership has expired or was revoked",
             Self::UnprovenNode => "the node did not prove which node it is",
+            Self::Full => "it has no room for another session from that address",
         })
     }
 }
@@ -492,6 +496,7 @@ pub(super) fn decode_refusal(payload: &[u8]) -> Option<Refusal> {
         Some(3) => Refusal::NotTheMember,
         Some(4) => Refusal::NotCurrent,
         Some(5) => Refusal::UnprovenNode,
+        Some(6) => Refusal::Full,
         _ => Refusal::NoProof,
     })
 }

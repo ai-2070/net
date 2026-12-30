@@ -1580,16 +1580,22 @@ fn stream_stats_of(state: &StreamState) -> StreamStats {
 mod capability_parts;
 #[path = "carriage.rs"]
 mod carriage;
+#[path = "cookie.rs"]
+mod cookie;
 #[path = "early_ingress.rs"]
 mod early_ingress;
 #[path = "mesh_migration.rs"]
 mod migration;
 #[path = "msg2_copies.rs"]
 mod msg2_copies;
+#[path = "publishers.rs"]
+mod publishers;
 #[path = "redial.rs"]
 mod redial;
 #[path = "relay_announcements.rs"]
 mod relay_announcements;
+#[path = "seats.rs"]
+mod seats;
 #[path = "subnet_stay.rs"]
 mod subnet_stay;
 #[cfg(feature = "cortex")]
@@ -3978,8 +3984,16 @@ struct DispatchCtx {
     public_psk: bool,
     /// See `MeshNode::carriage`.
     carriage: carriage::Carriage,
+    /// See `MeshNode::seats`.
+    seats: seats::Seats,
+    /// See `MeshNode::publishers`.
+    publishers: Arc<publishers::Publishers>,
+    /// See `MeshNode::cookies`.
+    cookies: Arc<cookie::Cookies>,
+    /// See `MeshNode::carried_handshakes`.
+    carried_handshakes: Arc<parking_lot::Mutex<super::HandshakePacer<u64>>>,
     /// See `MeshNode::routed_handshake_pacer`.
-    routed_handshake_pacer: Arc<parking_lot::Mutex<super::HandshakePacer<u64>>>,
+    routed_handshake_pacer: Arc<parking_lot::Mutex<super::HandshakePacer<Paced>>>,
     routed_handshakes_paced: Arc<AtomicU64>,
     /// Unproven routed handshakes held while their incumbent is probed
     /// (NHS-02), keyed by the claimed peer id. See
@@ -5310,6 +5324,15 @@ pub struct MeshNodeConfig {
     /// `Some(true)` makes a hub, which anybody may run. `Some(false)` carries
     /// for nobody.
     pub carry: Option<bool>,
+    /// Where the PSK is public, the most sessions others may open to this node
+    /// from one IPv4 address or IPv6 /64. Those that come through a hub it chose
+    /// count toward [`Self::max_sessions`] only. Raise it for a hub that serves
+    /// many people behind one address. Default 64.
+    pub sessions_per_source: usize,
+    /// Where the PSK is public, the most sessions others may open to this node.
+    /// A full node refuses newcomers and closes nobody's session. `None`, the
+    /// default, is 16,384 for a hub ([`Self::carry`]) and 1,024 for others.
+    pub max_sessions: Option<usize>,
     /// OA-1: attach the installed authority's owner certificate to
     /// this node's own capability announcements from startup.
     /// `false` (the default) keeps announcements byte-identical to
@@ -5523,6 +5546,8 @@ impl MeshNodeConfig {
             session_membership: SessionMembership::default(),
             public_psk: false,
             carry: None,
+            sessions_per_source: seats::SESSIONS_PER_SOURCE,
+            max_sessions: None,
             emit_owner_cert: false,
             sensing_incarnation: None,
             token_sweep_interval: Duration::from_secs(30),
@@ -5833,6 +5858,18 @@ impl MeshNodeConfig {
     /// Set [`Self::carry`].
     pub fn with_carry(mut self, carry: bool) -> Self {
         self.carry = Some(carry);
+        self
+    }
+
+    /// Set [`Self::sessions_per_source`].
+    pub fn with_sessions_per_source(mut self, sessions: usize) -> Self {
+        self.sessions_per_source = sessions;
+        self
+    }
+
+    /// Set [`Self::max_sessions`].
+    pub fn with_max_sessions(mut self, sessions: usize) -> Self {
+        self.max_sessions = Some(sessions);
         self
     }
 
@@ -6366,6 +6403,26 @@ fn waits_for_answer(budget: Duration, copies: u32) -> impl Iterator<Item = Durat
 /// A verified routed msg1 whose session is not installed yet: the
 /// responder's msg2 and keys, held so the install can run now or after a
 /// probe round (NHS-02).
+/// Nodes an open mesh node holds announcements of. One that is a hub has as
+/// many sessions, and an announcement is a few kilobytes.
+const MAX_PUBLISHERS: usize = 16_384;
+
+/// Handshakes a second that a node on an open mesh passes on to one other: half
+/// of what that one answers without a cookie.
+const CARRIED_HANDSHAKES: u32 = 64;
+
+/// What the routed handshake pacer counts by.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Paced {
+    /// The routing id the initiator claims.
+    Initiator(u64),
+    /// Where it came from, on an open mesh: an id costs nothing there.
+    Source(seats::Source),
+    /// The same for one that showed a cookie. Whoever forges the address uses
+    /// up the budget of the other.
+    Receiver(seats::Source),
+}
+
 struct HeldRoutedMsg1 {
     peer_node_id: u64,
     msg1: super::handshake_payload::RoutedMsg1,
@@ -6378,6 +6435,8 @@ struct HeldRoutedMsg1 {
     cert: Option<super::behavior::org::OrgMembershipCert>,
     /// The entity and boot incarnation that a verified restart proof names.
     restart: Option<(EntityId, u64)>,
+    /// The session's place among those of an open mesh.
+    seat: Option<seats::Seat>,
 }
 
 /// The incumbent a probe round asked about, and when it started.
@@ -6436,6 +6495,9 @@ type RoutedSession = (
 /// look up by that. The full `u64` is stored here for peer registration.
 struct PendingHandshake {
     noise: NoiseHandshake,
+    /// The packet that asked, by the name a [`cookie`] challenge gives it, and
+    /// where it went.
+    asked: Option<(cookie::HandshakeName, bytes::Bytes, PeerAddr)>,
     tx: oneshot::Sender<RoutedHandshakeOutcome>,
 }
 
@@ -17151,9 +17213,18 @@ pub struct MeshNode {
     /// For whom this node carries, and whom it believes about other nodes. See
     /// [`Self::trust_carrier`].
     carriage: carriage::Carriage,
+    /// How many sessions others may open, where the key is public.
+    seats: seats::Seats,
+    /// Who may be announced there.
+    publishers: Arc<publishers::Publishers>,
+    /// What a stranger shows to prove that it receives at its address.
+    cookies: Arc<cookie::Cookies>,
+    /// Handshakes this node passes on where the key is public, by who they are
+    /// for: so few that nobody uses up a member through its hub.
+    carried_handshakes: Arc<parking_lot::Mutex<super::HandshakePacer<u64>>>,
     /// Paces the cryptography of routed handshakes, keyed by the
     /// initiator's routing id (see [`MeshNode::routed_handshakes_paced`]).
-    routed_handshake_pacer: Arc<parking_lot::Mutex<super::HandshakePacer<u64>>>,
+    routed_handshake_pacer: Arc<parking_lot::Mutex<super::HandshakePacer<Paced>>>,
     /// Routed handshake packets the pacer dropped.
     routed_handshakes_paced: Arc<AtomicU64>,
     /// Rate limiter shared by every `accept()` on this node, matching
@@ -18614,7 +18685,10 @@ impl MeshNode {
         // recovery (so it is); the recovery also resends this node's own
         // announcement through the node, which only exists once `start`
         // has populated `self_weak`.
-        let capability_parts = Arc::new(capability_parts::CapabilityParts::new());
+        let capability_parts = Arc::new(match config.public_psk {
+            true => capability_parts::CapabilityParts::for_strangers(),
+            false => capability_parts::CapabilityParts::new(),
+        });
         // Slice 2: the keep-attached state, loaded from the peer store if one
         // is configured, shared with the dispatch context for era cues.
         let redial = Arc::new(redial::Redial::new(config.peer_store.clone()));
@@ -19388,6 +19462,11 @@ impl MeshNode {
             Arc::clone(&membership),
             Arc::clone(&capability_fold),
         );
+        let most = config.max_sessions.unwrap_or(match carriage.for_all() {
+            true => seats::HUB_SESSIONS,
+            false => seats::MEMBER_SESSIONS,
+        });
+        let seats = seats::Seats::new(config.sessions_per_source, most);
         let node = Self {
             identity,
             static_keypair,
@@ -19685,6 +19764,18 @@ impl MeshNode {
             responder_handshakes_drained: AtomicU64::new(0),
             responder_handshakes_paced: AtomicU64::new(0),
             carriage,
+            seats,
+            publishers: Arc::new(publishers::Publishers::new(MAX_PUBLISHERS)),
+            carried_handshakes: Arc::new(parking_lot::Mutex::new(super::HandshakePacer::new(
+                CARRIED_HANDSHAKES,
+                0,
+                u32::MAX,
+                Duration::from_secs(1),
+            ))),
+            cookies: Arc::new(
+                cookie::Cookies::new()
+                    .map_err(|e| AdapterError::Fatal(format!("no randomness: {e}")))?,
+            ),
             routed_handshake_pacer: Arc::new(parking_lot::Mutex::new(
                 super::HandshakePacer::with_defaults(),
             )),
@@ -34874,6 +34965,10 @@ impl MeshNode {
             pending_handshakes: self.pending_handshakes.clone(),
             public_psk: self.config.public_psk,
             carriage: self.carriage.clone(),
+            seats: self.seats.clone(),
+            publishers: self.publishers.clone(),
+            cookies: self.cookies.clone(),
+            carried_handshakes: self.carried_handshakes.clone(),
             routed_handshake_pacer: self.routed_handshake_pacer.clone(),
             routed_handshakes_paced: self.routed_handshakes_paced.clone(),
             pending_replacements: self.pending_replacements.clone(),
@@ -37113,6 +37208,13 @@ impl MeshNode {
             return;
         }
 
+        if ctx.public_psk {
+            if let Some(packet) = cookie::Packet::decode(&data) {
+                Self::handle_cookie(packet, source, ctx);
+                return;
+            }
+        }
+
         // Pre-session keep-alive recognition. Keep-alives are
         // 14-byte packets with `KEEPALIVE_MAGIC` at offset 0. The
         // receive loop fires any observer watching `source` and
@@ -37430,6 +37532,15 @@ impl MeshNode {
                     let to = routing_header.dest_id;
                     if !ctx.carriage.takes_packet(source, to, &ctx.peers) {
                         return;
+                    }
+                    if ctx.public_psk {
+                        let inner = data.get(ROUTING_HEADER_SIZE..);
+                        let inner = inner.and_then(protocol::NetHeader::from_bytes);
+                        if inner.is_some_and(|h| h.flags.is_handshake())
+                            && !ctx.carried_handshakes.lock().check_and_record(to)
+                        {
+                            return;
+                        }
                     }
                     if routing_header.is_expired() {
                         return;
@@ -37868,6 +37979,40 @@ impl MeshNode {
         });
     }
 
+    /// Answer a challenge to a handshake this node began, or take the handshake
+    /// that came with a cookie.
+    fn handle_cookie(packet: cookie::Packet, source: PeerAddr, ctx: &DispatchCtx) {
+        match packet {
+            cookie::Packet::Challenge { cookie, handshake } => {
+                let asked = ctx.pending_handshakes.iter().find_map(|pending| {
+                    let (name, packet, to) = pending.asked.as_ref()?;
+                    (*name == handshake && *to == source).then(|| packet.clone())
+                });
+                if let Some(packet) = asked {
+                    let answer = cookie::Packet::Answer { cookie, packet }.encode();
+                    let _ = ctx.sink.try_send(&answer, source);
+                }
+            }
+            cookie::Packet::Answer { cookie, packet } => {
+                let now = std::time::Instant::now();
+                if !ctx.cookies.is_of(&cookie, source, now) {
+                    return;
+                }
+                let header = packet.get(..ROUTING_HEADER_SIZE);
+                let Some(header) = header.and_then(RoutingHeader::from_bytes) else {
+                    return;
+                };
+                let inner = packet.slice(ROUTING_HEADER_SIZE..);
+                let Some(parsed) = ParsedPacket::parse(inner, source) else {
+                    return;
+                };
+                if header.dest_id == ctx.local_node_id && parsed.header.flags.is_handshake() {
+                    Self::pace_routed_handshake(parsed, header, source, true, ctx);
+                }
+            }
+        }
+    }
+
     /// Pace a routed handshake packet, then hand it to
     /// [`Self::handle_routed_handshake`] on a task of its own.
     ///
@@ -37882,19 +38027,51 @@ impl MeshNode {
     /// relay that forwarded it, so the source address would pace all of a
     /// relay's initiators as one. The id is the sender's claim, so a flood
     /// that varies it walks past the per-initiator budget, and only the
-    /// pacer's aggregate ceiling bounds it.
+    /// pacer's aggregate ceiling bounds it. An open mesh paces by address,
+    /// except what a hub this node chose lets through.
     fn schedule_routed_handshake(
         parsed: ParsedPacket,
         routing_header: RoutingHeader,
         source: PeerAddr,
         ctx: &DispatchCtx,
     ) {
+        Self::pace_routed_handshake(parsed, routing_header, source, false, ctx);
+    }
+
+    /// `receives`: whether the sender proved that it receives at `source`. On an
+    /// open mesh only such a one, or one this node asked, may use the second
+    /// half of what is answered in a second; the others are told how
+    /// ([`cookie`]).
+    fn pace_routed_handshake(
+        parsed: ParsedPacket,
+        routing_header: RoutingHeader,
+        source: PeerAddr,
+        receives: bool,
+        ctx: &DispatchCtx,
+    ) {
+        const ALL: u32 = super::HandshakePacer::<Paced>::DEFAULT_AGGREGATE_BURST;
         let initiator = u64::from(routing_header.src_id);
-        if !ctx
-            .routed_handshake_pacer
-            .lock()
-            .check_and_record(initiator)
+        let vouched = || ctx.carriage.vouched(source, &ctx.peers);
+        let (paced, ceiling) = if !ctx.public_psk || ctx.pending_handshakes.contains_key(&initiator)
         {
+            (Paced::Initiator(initiator), ALL)
+        } else if receives {
+            (Paced::Receiver(seats::Source::of(source)), ALL)
+        } else if vouched() {
+            (Paced::Initiator(initiator), ALL / 2)
+        } else {
+            (Paced::Source(seats::Source::of(source)), ALL / 2)
+        };
+        let admitted = (ctx.routed_handshake_pacer.lock()).check_within(paced, ceiling);
+        if !admitted {
+            if matches!(paced, Paced::Source(_)) {
+                if let Some(handshake) = cookie::name_of(&parsed.payload) {
+                    let cookie = ctx.cookies.of(source, std::time::Instant::now());
+                    let challenge = cookie::Packet::Challenge { cookie, handshake }.encode();
+                    // One that does not get out is asked for again.
+                    let _ = ctx.sink.try_send(&challenge, source);
+                }
+            }
             ctx.routed_handshakes_paced.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(
                 initiator = format!("{initiator:#x}"),
@@ -37961,7 +38138,7 @@ impl MeshNode {
                     return;
                 }
             };
-            let PendingHandshake { noise, tx } = slot.remove();
+            let PendingHandshake { noise, tx, .. } = slot.remove();
             let result = noise.into_session_keys_with_binding();
             let _ = tx.send(result.map(|(keys, handshake_hash)| {
                 (keys, handshake_hash, routing_header.hop_count, payload)
@@ -38054,9 +38231,10 @@ impl MeshNode {
         );
         let proven = restart.is_some();
         let checked =
-            Self::check_routed_initiator(source, peer_node_id, proven, proof, &message, ctx);
-        let cert = match checked {
-            Ok(cert) => cert,
+            Self::check_routed_initiator(source, peer_node_id, proven, proof, &message, ctx)
+                .and_then(|cert| Ok((cert, Self::seat_for(peer_node_id, source, ctx)?)));
+        let (cert, seat) = match checked {
+            Ok(admitted) => admitted,
             Err(refusal) => {
                 tracing::debug!(
                     peer = format!("{peer_node_id:#x}"),
@@ -38122,10 +38300,50 @@ impl MeshNode {
                 hop_count: routing_header.hop_count,
                 cert,
                 restart,
+                seat,
             },
             ctx,
             None,
         );
+    }
+
+    /// Whether to take in what `origin` announced until `expiry` (unix seconds),
+    /// heard from the session peer `from`. Always, unless the key is public.
+    fn may_publish(origin: u64, from: u64, expiry: u32, whole: bool, ctx: &DispatchCtx) -> bool {
+        if !ctx.public_psk {
+            return true;
+        }
+        let source = match origin == from {
+            true => ctx.peers.get(&from).map(|peer| peer.addr()),
+            false => None,
+        };
+        let source = source
+            .filter(|addr| !ctx.carriage.vouched(*addr, &ctx.peers))
+            .map(seats::Source::of);
+        let now_secs = super::behavior::org::current_timestamp();
+        let ttl = Duration::from_secs(u64::from(expiry).saturating_sub(now_secs));
+        let now = std::time::Instant::now();
+        match whole {
+            true => ctx.publishers.admit(origin, source, ttl, now),
+            false => ctx.publishers.count(origin, source, ttl, now),
+        }
+    }
+
+    /// The place of a session with `peer`, which came from `source`, where the
+    /// key is public.
+    fn seat_for(
+        peer: u64,
+        source: PeerAddr,
+        ctx: &DispatchCtx,
+    ) -> Result<Option<seats::Seat>, super::handshake_payload::Refusal> {
+        if !ctx.public_psk {
+            return Ok(None);
+        }
+        let counted =
+            (!ctx.carriage.vouched(source, &ctx.peers)).then(|| seats::Source::of(source));
+        let seat = ctx.seats.take(counted, ctx.peers.contains_key(&peer));
+        seat.map(Some)
+            .ok_or(super::handshake_payload::Refusal::Full)
     }
 
     /// Whether the initiator of a routed handshake may have a session.
@@ -38214,6 +38432,7 @@ impl MeshNode {
             hop_count,
             cert,
             restart,
+            mut seat,
         } = held;
         // Build the msg2 packet: Net header (handshake flag) + Noise
         // bytes, wrapped in a routing header with dest = FULL peer
@@ -38444,6 +38663,9 @@ impl MeshNode {
                                         ctx.packet_pool_size,
                                         ctx.default_reliable,
                                     ));
+                                    if let Some(seat) = seat.take() {
+                                        session.set_lease(Box::new(seat));
+                                    }
                                     if msg1.answers_probe() {
                                         session.set_peer_answers_probe();
                                     }
@@ -38492,6 +38714,9 @@ impl MeshNode {
                                 ctx.packet_pool_size,
                                 ctx.default_reliable,
                             ));
+                            if let Some(seat) = seat.take() {
+                                session.set_lease(Box::new(seat));
+                            }
                             if msg1.answers_probe() {
                                 session.set_peer_answers_probe();
                             }
@@ -38601,6 +38826,7 @@ impl MeshNode {
                         hop_count,
                         cert,
                         restart,
+                        seat,
                     },
                     incumbent,
                     ctx,
@@ -52564,6 +52790,13 @@ impl MeshNode {
             return;
         }
 
+        let now_secs = super::behavior::org::current_timestamp();
+        let expiry = u32::try_from(now_secs).unwrap_or(u32::MAX);
+        let expiry = expiry.saturating_add(ann.ttl_secs);
+        if !Self::may_publish(ann.node_id, from_node, expiry, true, ctx) {
+            return;
+        }
+
         // First-seen identity pin — TOFU. A peer that tries to
         // rebind its `entity_id` in a later announcement is
         // silently rejected. Two preconditions must hold before we
@@ -62744,24 +62977,6 @@ impl MeshNode {
         // 32-bit routing identity because msg2's routing header carries
         // the truncated src_id — that's the only key the dispatch loop
         // has when it tries to find the matching initiator.
-        let (tx, rx) = oneshot::channel();
-        match self.pending_handshakes.entry(pending_key) {
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                return Err(AdapterError::Connection(format!(
-                    "connect_via: handshake already in flight for peer {:#x}",
-                    dest_node_id
-                )));
-            }
-            dashmap::mapref::entry::Entry::Vacant(v) => {
-                v.insert(PendingHandshake { noise, tx });
-            }
-        }
-        let mut pending = PendingInitiator {
-            map: &self.pending_handshakes,
-            key: pending_key,
-            rx,
-        };
-
         // Wrap msg1 in a Net handshake packet + routing header and
         // send to the first hop. No session encryption — the handshake
         // payload is the raw Noise bytes, authenticated/confidential
@@ -62774,6 +62989,26 @@ impl MeshNode {
         let mut routed = bytes::BytesMut::with_capacity(ROUTING_HEADER_SIZE + inner.len());
         routed.extend_from_slice(&routing.to_bytes());
         routed.extend_from_slice(&inner);
+        let routed = routed.freeze();
+        let asked = cookie::name_of(&msg1).map(|name| (name, routed.clone(), relay_addr));
+        let (tx, rx) = oneshot::channel();
+        match self.pending_handshakes.entry(pending_key) {
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                return Err(AdapterError::Connection(format!(
+                    "connect_via: handshake already in flight for peer {:#x}",
+                    dest_node_id
+                )));
+            }
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(PendingHandshake { noise, asked, tx });
+            }
+        }
+        let mut pending = PendingInitiator {
+            map: &self.pending_handshakes,
+            key: pending_key,
+            rx,
+        };
+
         if let Err(e) = self.sink.send(&routed, relay_addr).await {
             // Cleanup is the `pending` guard's, which removes the entry only
             // while it is still THIS attempt's (NHS-04).
@@ -71733,8 +71968,14 @@ mod routed_handshake_pending_tests {
                 .unwrap();
         let msg1 = noise.write_message(&node.node_id.to_le_bytes()).unwrap();
         let (tx, mut rx) = oneshot::channel();
-        node.pending_handshakes
-            .insert(key, PendingHandshake { noise, tx });
+        node.pending_handshakes.insert(
+            key,
+            PendingHandshake {
+                noise,
+                asked: None,
+                tx,
+            },
+        );
 
         // The genuine responder's msg2.
         let mut responder =
@@ -71823,6 +72064,7 @@ mod routed_handshake_pending_tests {
                 key,
                 PendingHandshake {
                     noise: c_noise,
+                    asked: None,
                     tx: c_tx,
                 },
             )
@@ -71961,6 +72203,10 @@ mod shutdown_install_tests {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "mesh_open_flood_tests.rs"]
+mod mesh_open_flood_tests;
 
 #[cfg(test)]
 mod routed_replacement_tests {
@@ -72244,6 +72490,7 @@ mod routed_replacement_tests {
                             restart: None,
                         },
                         restart: None,
+                        seat: None,
                         initiator_ephemeral: [0; 32],
                         keys: SessionKeys {
                             tx_key: [1; 32],

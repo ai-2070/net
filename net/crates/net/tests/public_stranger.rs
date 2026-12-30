@@ -279,3 +279,80 @@ async fn a_stranger_listens_to_nothing_that_was_not_opened() {
         assert!(answer.is_err(), "{name}");
     }
 }
+
+/// Identities cost nothing, so sessions are counted by address. Somebody who
+/// has used up one address keeps nobody at another address out, and those who
+/// are in stay in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_address_does_not_use_up_a_node() {
+    // One socket for both address families, so that loopback has two sources.
+    let target = node_with(EntityKeypair::generate(), |mut config| {
+        config.bind_addr = "[::]:0".parse().unwrap();
+        config.with_sessions_per_source(3)
+    })
+    .await;
+    let _door = target
+        .serve_rpc(DOOR, Arc::new(Door(Seen::default())))
+        .expect("serve");
+    let port = target.local_addr().port();
+    let enter = async |from: &MeshNode, host: &str| {
+        let addr = format!("{host}:{port}").parse().unwrap();
+        from.connect_via(addr, target.public_key(), target.node_id())
+            .await
+            .map_err(|e| e.to_string())
+    };
+    let mut crowd = Vec::new();
+    for _ in 0..3 {
+        let one = node(EntityKeypair::generate()).await;
+        enter(&one, "127.0.0.1").await.expect("within the share");
+        crowd.push(one);
+    }
+    let late = node(EntityKeypair::generate()).await;
+    let refused = enter(&late, "127.0.0.1").await.unwrap_err();
+    assert!(refused.contains("no room"), "{refused}");
+
+    let elsewhere = node_with(EntityKeypair::generate(), |mut config| {
+        config.bind_addr = "[::1]:0".parse().unwrap();
+        config
+    })
+    .await;
+    enter(&elsewhere, "[::1]").await.expect("another address");
+    knock(&elsewhere, &target).await;
+    knock(&crowd[0], &target).await;
+
+    // Whoever leaves makes room.
+    crowd.pop().unwrap().shutdown().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while let Err(e) = enter(&late, "127.0.0.1").await {
+        assert!(Instant::now() < deadline, "{e}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    knock(&late, &target).await;
+}
+
+/// A program that reads no events does not keep any for strangers to fill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_reads_no_events_keeps_none() {
+    let closed = |config: MeshNodeConfig| config.with_inbound_queue_bytes(0);
+    let target = node_with(EntityKeypair::generate(), closed).await;
+    let _door = target
+        .serve_rpc(DOOR, Arc::new(Door(Seen::default())))
+        .expect("serve");
+    let stranger = node(EntityKeypair::generate()).await;
+    dial(&stranger, &target).await;
+    let event = serde_json::json!({ "fill": 1 });
+    let batch = net::event::Batch {
+        shard_id: 0,
+        events: vec![net::event::InternalEvent::from_value(event, 0, 0)],
+        sequence_start: 0,
+        process_nonce: net::event::batch_process_nonce(),
+    };
+    let sent = stranger.send_to_peer_node(target.node_id(), &batch);
+    sent.await.expect("sent");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while target.inbound_refused() == 0 {
+        assert!(Instant::now() < deadline, "the event was not refused");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    knock(&stranger, &target).await;
+}

@@ -161,16 +161,24 @@ itself. The session authenticates neither.
 | Send traffic through an ordinary member. | Only hubs carry, and a member between two members of its own organization. | `a_member_carries_only_from_one_colleague_to_another` |
 | Have a node send UDP packets to an address of the stranger's choice. | Introductions count only from a chosen hub or a colleague, and only for the address that the other node signed. | read, not run |
 
-**Open; each blocks the merge.**
+**Fixed since**, by parts 3 and 4 of the design, on open meshes only.
 
-| What a stranger can do | Known from |
-|---|---|
-| Fill memory: any number of identities, sessions and announced entries, all without a cap per identity. A minted identity's announcement is also flooded to every peer. | read |
-| Use up the handshake budget, which all sources share (256 a second), so that nobody can join. This needs no key at all. | read |
-| Fill the 64 MiB queue of inbound events, which these commands never drain. | read |
+| What a stranger could do | Fix | Witness |
+|---|---|---|
+| Fill memory with sessions under any number of identities. | 64 sessions for each IPv4 address or IPv6 /64, and a total of 16,384 on a hub and 1,024 elsewhere. A full node refuses newcomers and closes nobody's session. | `one_address_does_not_use_up_a_node`, `a_thousand_identities_at_one_address_leave_room_for_others` |
+| Fill memory with announcements, which outlive a session. | 128 live publishers for each address, 16,384 in all. One publisher may have 256 entries of 128 KiB together; all of them 256 MiB. One new version a second. | unit tests in `publishers.rs` |
+| Use up the handshake budget with forged addresses, so that nobody can join. | Half of the budget is kept for those who prove with a cookie that they receive at their address. | `a_newcomer_gets_in_during_a_flood_of_forged_addresses` |
+| Fill the queue of inbound events. | `up`, `wrap` and `mcp serve` keep none. | `a_node_that_reads_no_events_keeps_none` |
 
-The owner merges when these are closed (2026-12-30). Parts 3 and 4 of the design
-do that: limits per source address, and cookies under a flood.
+What remains:
+
+- A flood that fills the link itself. That is for the hosting provider.
+- Somebody with many addresses can fill a hub up to its totals. Nobody who is
+  connected loses the connection.
+- Somebody who forges the address of a member's hub can delay *new* sessions that
+  come to that member through the hub. Existing ones and direct ones go on.
+- A program that uses the SDK and reads events keeps up to 64 MiB of them, from
+  anybody. `inbound_queue_bytes(0)` closes the queue.
 
 Services that decide on `session_peer` have the same weakness once somebody turns
 them on: the operator lists of the aggregator registry and blob transfer, and the

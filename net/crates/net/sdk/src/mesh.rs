@@ -285,6 +285,8 @@ pub struct MeshBuilder {
     session_membership: SessionMembership,
     public_psk: bool,
     carry: Option<bool>,
+    sessions_per_source: Option<usize>,
+    max_sessions: Option<usize>,
 }
 
 impl MeshBuilder {
@@ -332,6 +334,8 @@ impl MeshBuilder {
             session_membership: SessionMembership::default(),
             public_psk: false,
             carry: None,
+            sessions_per_source: None,
+            max_sessions: None,
         })
     }
 
@@ -724,6 +728,23 @@ impl MeshBuilder {
         self
     }
 
+    /// Where the key is public, the most sessions others may open to this node
+    /// from one IPv4 address or IPv6 /64. Default 64. Raise it for a hub that
+    /// serves many people behind one address. See
+    /// `MeshNodeConfig::sessions_per_source`.
+    pub fn sessions_per_source(mut self, sessions: usize) -> Self {
+        self.sessions_per_source = Some(sessions);
+        self
+    }
+
+    /// Where the key is public, the most sessions others may open to this node:
+    /// by default 16,384 for a hub and 1,024 for any other. A full node refuses
+    /// newcomers and closes nobody's session. See `MeshNodeConfig::max_sessions`.
+    pub fn max_sessions(mut self, sessions: usize) -> Self {
+        self.max_sessions = Some(sessions);
+        self
+    }
+
     /// Whose sessions this node accepts, and whom it connects to, once it
     /// belongs to an organization. By default only current members of that
     /// organization: list the others it works with in
@@ -853,6 +874,12 @@ impl MeshBuilder {
         }
         config = config.with_session_membership(self.session_membership);
         config = config.with_public_psk(self.public_psk);
+        if let Some(sessions) = self.sessions_per_source {
+            config = config.with_sessions_per_source(sessions);
+        }
+        if let Some(sessions) = self.max_sessions {
+            config = config.with_max_sessions(sessions);
+        }
         config.carry = self.carry;
         #[cfg(feature = "cortex")]
         if let Some(limits) = self.protected_call_limits {

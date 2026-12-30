@@ -1246,6 +1246,9 @@ pub struct EntryStoreLimits {
     pub max_tags_per_origin: usize,
     /// Canonical body bytes one origin's entries may hold.
     pub max_bytes_per_origin: usize,
+    /// The same over all origins. Past it, what is held stays and nothing
+    /// larger comes in.
+    pub max_bytes: usize,
     /// The union rebuild window ([`REBUILD_WINDOW_MS`]).
     pub rebuild_window_ms: u64,
 }
@@ -1256,6 +1259,7 @@ impl EntryStoreLimits {
     pub const DEFAULT: Self = Self {
         max_tags_per_origin: MAX_CAPABILITY_TAGS,
         max_bytes_per_origin: 8 << 20,
+        max_bytes: usize::MAX,
         rebuild_window_ms: REBUILD_WINDOW_MS,
     };
 }
@@ -1287,6 +1291,12 @@ pub enum EntryRefusal {
     OverByteBudget {
         /// What the origin would hold with the entry.
         would_hold: usize,
+        /// The budget.
+        max: usize,
+    },
+    /// The entry would take the store past [`EntryStoreLimits::max_bytes`].
+    #[error("the store holds the {max} body bytes it may")]
+    StoreFull {
         /// The budget.
         max: usize,
     },
@@ -1489,6 +1499,8 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 pub struct EntryStore {
     limits: EntryStoreLimits,
     origins: HashMap<NodeId, OriginEntries>,
+    /// The body bytes of all origins together.
+    bytes: usize,
     /// The origins changed since their union was last rebuilt.
     dirty: HashSet<NodeId>,
     /// The origins whose entries a refresh extended since the last flush.
@@ -1510,6 +1522,7 @@ impl EntryStore {
         Self {
             limits,
             origins: HashMap::new(),
+            bytes: 0,
             dirty: HashSet::new(),
             extended: HashSet::new(),
             changes: Vec::new(),
@@ -1530,7 +1543,7 @@ impl EntryStore {
     /// The body bytes held, over every origin (what the per-origin budget
     /// [`EntryStoreLimits::max_bytes_per_origin`] charges).
     pub fn total_bytes(&self) -> usize {
-        self.origins.values().map(|o| o.bytes).sum()
+        self.bytes
     }
 
     /// Add or replace one entry of `origin`, asserted at `assertion`.
@@ -1613,6 +1626,10 @@ impl EntryStore {
                 would_hold: would_bytes,
                 max: limits.max_bytes_per_origin,
             })
+        } else if bytes > old_bytes && self.bytes - old_bytes + bytes > limits.max_bytes {
+            Some(EntryRefusal::StoreFull {
+                max: limits.max_bytes,
+            })
         } else {
             None
         };
@@ -1641,6 +1658,7 @@ impl EntryStore {
         };
         state.tags = would_tags;
         state.bytes = would_bytes;
+        self.bytes = self.bytes - old_bytes + bytes;
         self.dirty.insert(origin);
         self.counters.upserts += 1;
         Ok(outcome)
@@ -1664,6 +1682,7 @@ impl EntryStore {
         if let Some(old) = state.entries.remove(&key) {
             state.tags -= old.tags;
             state.bytes -= old.bytes;
+            self.bytes -= old.bytes;
             self.counters.removals += 1;
             changed = true;
         }
@@ -1691,6 +1710,7 @@ impl EntryStore {
         };
         state.tags -= old.tags;
         state.bytes -= old.bytes;
+        self.bytes -= old.bytes;
         self.dirty.insert(origin);
         self.counters.removals += 1;
         true
@@ -1791,6 +1811,7 @@ impl EntryStore {
             if gone > 0 {
                 state.tags -= freed_tags;
                 state.bytes -= freed_bytes;
+                self.bytes -= freed_bytes;
                 self.dirty.insert(origin);
                 removed += gone;
             }
@@ -1810,6 +1831,7 @@ impl EntryStore {
             state.entries.clear();
             state.refused.clear();
             state.tags = 0;
+            self.bytes -= state.bytes;
             state.bytes = 0;
             state.complete = false;
             self.dirty.insert(origin);

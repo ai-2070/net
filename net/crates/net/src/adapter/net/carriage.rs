@@ -155,6 +155,13 @@ impl Carriage {
         !from.is_empty() && from.into_iter().all(|node| self.serves(node))
     }
 
+    /// Whether what comes from `source` was let through by a carrier this node
+    /// believes, which has limits of its own.
+    pub(super) fn vouched(&self, source: PeerAddr, peers: &DashMap<u64, PeerInfo>) -> bool {
+        let mut at = self.attached.at(source, peers).into_iter();
+        at.any(|node| self.believes(node))
+    }
+
     /// Whether to believe the session peer `node` about others.
     pub(super) fn believes(&self, node: u64) -> bool {
         !self.open || self.hubs.contains(&node) || self.is_colleague(node)

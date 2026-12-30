@@ -223,6 +223,24 @@ impl Pacer {
     }
 }
 
+/// Parts a second this node verifies for a session peer on an open mesh that is
+/// not a hub it chose: a publisher's whole set, twice over.
+const STRANGER_VERIFY_BUDGET_PER_SEC: u32 = 256;
+
+/// The entry bytes a node on an open mesh holds for all publishers together.
+const STRANGERS_BYTES: usize = 256 << 20;
+
+/// What one publisher may have on an open mesh: 256 entries, of 128 KiB in all.
+const STRANGERS: ReceiverProfile = ReceiverProfile {
+    max_partials_per_peer: 4,
+    max_entry_bytes: 64 << 10,
+    max_entries_per_stream: 256,
+    max_stream_bytes: 128 << 10,
+    max_streams: 1 << 15,
+    max_parts_per_stream: 1_024,
+    ..ReceiverProfile::NATIVE
+};
+
 /// Verified parts remembered for the pre-verification dedup.
 const PART_DEDUP_CAPACITY: usize = 1 << 17;
 
@@ -1101,6 +1119,8 @@ pub(super) struct RepairClient {
 
 /// The capability-part plane of one node. See the module docs.
 pub(crate) struct CapabilityParts {
+    /// What it takes from one publisher.
+    profile: ReceiverProfile,
     epoch: Instant,
     verify_budget: u32,
     serve_budget: u32,
@@ -1263,9 +1283,26 @@ impl CapabilityParts {
         )
     }
 
+    /// The plane of a node on an open mesh, where anybody may announce: what
+    /// one publisher can make this node hold is small, and so is the sum.
+    pub(crate) fn for_strangers() -> Self {
+        let mut plane = Self::new();
+        plane.profile = STRANGERS;
+        let inner = plane.inner.get_mut();
+        inner.receiver = CapPartReceiver::new(STRANGERS);
+        inner.store = EntryStore::with_limits(EntryStoreLimits {
+            max_tags_per_origin: STRANGERS.max_entries_per_stream,
+            max_bytes_per_origin: STRANGERS.max_stream_bytes,
+            max_bytes: STRANGERS_BYTES,
+            ..EntryStoreLimits::DEFAULT
+        });
+        plane
+    }
+
     /// The plane with explicit budgets.
     pub(crate) fn with_budgets(verify_budget: u32, serve_budget: u32, cache_bytes: usize) -> Self {
         Self {
+            profile: ReceiverProfile::NATIVE,
             epoch: Instant::now(),
             verify_budget,
             serve_budget,
@@ -1529,7 +1566,7 @@ impl CapabilityParts {
     /// native hop would refuse it the same way, and flooding it would
     /// only spend the next hops' verification budgets.
     pub(super) fn in_bounds(&self, header: &PartHeader) -> bool {
-        let profile = ReceiverProfile::NATIVE;
+        let profile = &self.profile;
         let bounded = header.scope == 0
             && header.revision < profile.max_revisions
             && usize::from(header.part_count) <= profile.max_parts_per_stream;
@@ -1541,14 +1578,19 @@ impl CapabilityParts {
 
     /// The dedup check and the verification budget, both BEFORE the
     /// signature is checked (§3, decision 12).
+    #[cfg(test)]
     pub(super) fn admit(&self, from: u64, key: &PartKey, now: Now) -> Admit {
+        self.admit_at(self.verify_budget, from, key, now)
+    }
+
+    /// [`Self::admit`] with the verification budget of `from`.
+    pub(super) fn admit_at(&self, rate: u32, from: u64, key: &PartKey, now: Now) -> Admit {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
         if inner.dedup.contains(key) {
             inner.stats.parts_duplicate += 1;
             return Admit::Duplicate;
         }
-        let rate = self.verify_budget;
         let bucket = inner
             .verify_buckets
             .entry(from)
@@ -2567,7 +2609,13 @@ impl MeshNode {
         }
         let now = parts.now();
         let key = PartKey::of(origin, &header, part.is_refresh());
-        if parts.admit(from_node, &key, now) != Admit::Verify {
+        let vouched = !ctx.public_psk || ctx.carriage.believes(from_node);
+        let rate = if vouched {
+            parts.verify_budget
+        } else {
+            STRANGER_VERIFY_BUDGET_PER_SEC
+        };
+        if parts.admit_at(rate, from_node, &key, now) != Admit::Verify {
             return;
         }
         if entity
@@ -2579,6 +2627,9 @@ impl MeshNode {
                 from_node = format!("{from_node:#x}"),
                 "capability part: signature verification failed"
             );
+            return;
+        }
+        if !Self::may_publish(origin, from_node, header.expiry, false, ctx) {
             return;
         }
         // Session effects of any verified part (§1): the TOFU pin from a

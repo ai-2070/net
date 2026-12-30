@@ -665,6 +665,12 @@ impl<K: std::hash::Hash + Eq> HandshakePacer<K> {
     /// See the type doc for why an over-budget source is throttled
     /// against a shared reserve rather than dropped outright.
     pub(crate) fn check_and_record(&mut self, source: K) -> bool {
+        self.check_within(source, self.aggregate_per_window)
+    }
+
+    /// [`Self::check_and_record`] for a source that may use only the first
+    /// `ceiling` of the admissions that all share.
+    pub(crate) fn check_within(&mut self, source: K, ceiling: u32) -> bool {
         let now = std::time::Instant::now();
         // Amortized GC: only run the O(n) `retain` sweep when one
         // of two thresholds trips:
@@ -718,7 +724,7 @@ impl<K: std::hash::Hash + Eq> HandshakePacer<K> {
         // The aggregate ceiling binds first and binds everyone: it is
         // the only one a flood cannot walk around by spoofing a fresh
         // source address per datagram.
-        if self.shared.1 >= self.aggregate_per_window {
+        if self.shared.1 >= ceiling.min(self.aggregate_per_window) {
             return false;
         }
 

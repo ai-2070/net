@@ -460,6 +460,8 @@ pub struct NetSession {
     /// before the session is published, direct and RTC installs right
     /// after.
     peer_answers_probe: AtomicBool,
+    /// See [`Self::set_lease`].
+    lease: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
     /// Sliding replay window over inbound hop sequences.
     ///
     /// Lock-free single-writer state, not a mutex: the production
@@ -574,6 +576,7 @@ impl NetSession {
                 &keys.route_hop_rx_key,
             ),
             peer_answers_probe: AtomicBool::new(false),
+            lease: std::sync::OnceLock::new(),
             route_hop_tx_key: keys.route_hop_tx_key,
             route_hop_rx_key: keys.route_hop_rx_key,
             route_hop_tx_seq: AtomicU64::new(0),
@@ -1207,6 +1210,13 @@ impl NetSession {
     /// handshake for this session said so.
     pub fn set_peer_answers_probe(&self) {
         self.peer_answers_probe.store(true, Ordering::Release);
+    }
+
+    /// Have the session keep `lease` for as long as it exists, so that what it
+    /// stands for is given back when the last holder drops the session. Only
+    /// the first one is kept.
+    pub fn set_lease(&self, lease: Box<dyn std::any::Any + Send + Sync>) {
+        let _ = self.lease.set(lease);
     }
 
     /// Does the peer answer incumbency probes on this session (NHS-02)?

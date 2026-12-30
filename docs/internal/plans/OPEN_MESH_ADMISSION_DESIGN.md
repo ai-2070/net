@@ -2,7 +2,8 @@
 
 ## Status
 
-**Accepted by the owner 2026-12-30. Parts 1 and 2 are built; 3 and 4 are not.**
+**Accepted by the owner and built 2026-12-30**, but for a byte rate and a block list
+for hubs (part 3).
 Where the code differs from the first proposal, the text below says what the code
 does. Slice 8 of
 [`PUBLIC_MESH_JOIN_PLAN.md`](PUBLIC_MESH_JOIN_PLAN.md). It has to close every row
@@ -115,19 +116,22 @@ a handshake that arrives through a carrier the source is that carrier's session.
 
 | What | Per source | In total | When full |
 |---|---|---|---|
-| Handshakes a second | 5, as today | 256, see 4 | drop |
-| Sessions | 64 | 16,384 on a hub, 1,024 elsewhere | refuse the source that has most; never close a session in use |
-| Announced entries | 256 per publisher | 65,536 | drop the publisher's own oldest |
-| Traffic carried by a hub | a byte rate per session | a byte rate for the hub | drop packets |
-| Inbound events | none are queued unless the program reads them | 64 MiB, as today | drop |
+| Handshakes a second | 5 | 128, and as many again with a cookie, see 4 | send a cookie |
+| Handshakes carried a second | 64 for each node they are for | | drop |
+| Sessions | 64 | 16,384 on a hub, 1,024 elsewhere | refuse newcomers; never close a session |
+| Publishers, until what they said expires | 128 | 16,384 | refuse newcomers |
+| Entries of one publisher | 256, of 128 KiB together | 256 MiB | refuse the entry |
+| Announcements of one publisher | 32 at once, then one a second | | drop |
+| Inbound events | none are queued by `up`, `wrap` and `mcp serve` | 64 MiB, as before | drop |
 
-These numbers are first guesses. Slice C measures them before they are fixed. 64
-sessions per source has to be enough for an office or a mobile carrier that shares
-one address; an operator can raise it.
+`MeshBuilder::sessions_per_source` and `max_sessions` change the second kind of
+number; an office or a mobile carrier that shares one address may need more than
+64. What comes through a hub that a node chose counts toward its totals only,
+because all of the hub's members share its address.
 
-A hub also has a block list of entities and sources, read again while it runs. It
-ends open sessions. It stops somebody careless or stuck, and it does not stop
-somebody who makes a new identity from another address.
+**Not built:** a byte rate for what a hub carries, and a block list that is read
+again while it runs. Both are for whoever operates a hub under real load, and
+neither protects anybody's memory.
 
 ### 4. Handshakes under a flood
 
@@ -135,7 +139,7 @@ The responder does Noise work for at most 256 handshakes a second from everybody
 together. Source addresses in UDP can be forged, so one machine can use that up and
 nobody else can join. No limit per source helps.
 
-When the total budget is half used, a carrier answers a msg1 from an address it has
+When the total budget is half used, a node answers a msg1 from an address it has
 no session with by sending a **cookie** and doing no Noise work: a MAC of the source
 address and port under a secret that changes every two minutes. The initiator sends
 its msg1 again with the cookie in front. Only somebody who receives at the address
@@ -143,8 +147,10 @@ gets one, and from then on the limit per source holds. The answer is smaller tha
 the question, so it cannot be used to amplify. WireGuard does the same.
 
 This needs a new packet type, and `connect` has to handle it. It is the only new
-message in this design. Only carriers send cookies; every node on an open mesh has
-to understand them.
+message in this design. Every node on an open mesh sends and understands them. The
+challenge names the handshake it answers by its ephemeral key, so somebody who did
+not see that cannot forge one. A cookie has a budget of its own: whoever forges an
+address uses up the budget without one.
 
 ## What each part closes
 
