@@ -31,6 +31,14 @@ retries = 2
 # over loopback UDP under an oversubscribed CI CPU.
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# A car of twenty nodes or more needs the whole machine. Its tests wait for each
+# other through a lock, but that works only inside one process, and here each has
+# its own. Four cars at once on a CI machine had two seconds of work queued up,
+# and their nodes ran out of time to prove who they are.
+[[profile.default.overrides]]
+filter = 'binary(vehicle)'
+threads-required = "num-test-threads"
+
 # Enrollment storage checks ownership and durability; never retry into green.
 [[profile.default.overrides]]
 filter = 'test(/^adapter::net::behavior::enrollment_storage::/)'

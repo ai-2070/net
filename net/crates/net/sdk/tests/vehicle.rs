@@ -48,7 +48,8 @@ use runs::{Profile, G90, W214};
 use tokio::sync::RwLock;
 use topology::{Evidence, Topology};
 
-/// Whoever measures time has the machine alone, and the others share it.
+/// Whoever measures time has the machine alone, and the others share it. Under
+/// nextest each test is a process, and `.config/nextest.toml` keeps them apart.
 static MACHINE: RwLock<()> = RwLock::const_new(());
 
 fn topology(profile: &Profile, layout: &str) -> Topology {
