@@ -32,6 +32,7 @@ const VAULT: &str = "vault.open";
 
 struct Node {
     seed: [u8; 32],
+    hub: bool,
     mesh: Arc<MeshNode>,
 }
 
@@ -43,20 +44,32 @@ impl std::ops::Deref for Node {
 }
 
 async fn node() -> Node {
+    node_with(|config| config).await
+}
+
+/// Carries for everybody.
+async fn hub_node() -> Node {
+    node_with(|config| config.with_carry(true)).await
+}
+
+async fn node_with(adjust: impl FnOnce(MeshNodeConfig) -> MeshNodeConfig) -> Node {
     let mut config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), PSK)
         .with_heartbeat_interval(Duration::from_millis(200))
         .with_session_timeout(Duration::from_secs(5))
         .with_handshake(2, Duration::from_secs(2))
-        .with_announce_noise_key(true);
+        .with_announce_noise_key(true)
+        .with_public_psk(true);
     config.socket_buffers.send_buffer_size = 256 * 1024;
     config.socket_buffers.recv_buffer_size = 256 * 1024;
     config.min_announce_interval = Duration::from_millis(50);
     let seed: [u8; 32] =
         *blake3::hash(&EntityKeypair::generate().node_id().to_le_bytes()).as_bytes();
+    let config = adjust(config);
+    let hub = config.carry == Some(true);
     let mesh = MeshNode::new(EntityKeypair::from_bytes(seed), config).await;
     let mesh = Arc::new(mesh.expect("node"));
     mesh.start();
-    Node { seed, mesh }
+    Node { seed, hub, mesh }
 }
 
 struct Org {
@@ -80,7 +93,10 @@ impl Org {
     }
 
     async fn member(&self, policy: SessionMembership) -> Node {
-        let node = node().await;
+        self.adopt(node().await, policy)
+    }
+
+    fn adopt(&self, node: Node, policy: SessionMembership) -> Node {
         let dir = std::env::temp_dir().join(format!(
             "net-public-hub-{}-{:016x}",
             std::process::id(),
@@ -99,7 +115,7 @@ impl Org {
 
     /// Accepts anyone, and can show whose hub it is.
     async fn hub(&self) -> Node {
-        self.member(SessionMembership::Anyone).await
+        self.adopt(hub_node().await, SessionMembership::Anyone)
     }
 }
 
@@ -109,7 +125,14 @@ fn partner(org: &Org) -> SessionMembership {
     }
 }
 
-async fn dial(from: &MeshNode, to: &MeshNode) -> Result<(), AdapterError> {
+/// Whoever dials a hub has chosen it. Two hubs choose each other.
+async fn dial(from: &Node, to: &Node) -> Result<(), AdapterError> {
+    if to.hub {
+        from.trust_carrier(to.node_id());
+        if from.hub {
+            to.trust_carrier(from.node_id());
+        }
+    }
     from.connect_via(to.local_addr(), to.public_key(), to.node_id())
         .await
         .map(|_| ())
@@ -437,7 +460,7 @@ async fn accepting_non_members_lets_the_stranger_in() {
 /// handshake finds no way back.
 #[tokio::test]
 async fn a_newcomer_must_announce_to_be_answered_across_hubs() {
-    let (east, west) = (node().await, node().await);
+    let (east, west) = (hub_node().await, hub_node().await);
     dial(&east, &west).await.expect("hub to hub");
     let (provider, newcomer) = (node().await, node().await);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -475,4 +498,136 @@ async fn a_newcomer_must_announce_to_be_answered_across_hubs() {
         .expect("answered");
     assert_eq!(reply.body.as_ref(), b"opened");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+async fn attempt(from: &Node, to: &Node, via: &Node) -> bool {
+    let dial = from.connect_via(via.local_addr(), to.public_key(), to.node_id());
+    let done = tokio::time::timeout(Duration::from_secs(4), dial).await;
+    matches!(done, Ok(Ok(_))) && to.peer_session_id(from.node_id()).is_some()
+}
+
+/// Without a hub between them, members reach each other through a colleague.
+/// It carries for nobody else, in neither direction.
+#[tokio::test]
+async fn a_member_carries_only_from_one_colleague_to_another() {
+    let (corp, rival) = (Org::new(), Org::new());
+    let relay = corp.member(SessionMembership::Anyone).await;
+    let fortress = corp.member(SessionMembership::Anyone).await;
+    let colleague = corp.member(SessionMembership::Anyone).await;
+    let foreign = rival.member(SessionMembership::Anyone).await;
+    let stranger = node().await;
+    let (calls, _serving) = serve_vault(&fortress);
+    let everybody = [&fortress, &colleague, &foreign, &stranger];
+    for node in everybody {
+        dial(node, &relay).await.expect("the relay takes everyone");
+    }
+    announcing(&everybody, "the colleague finds the vault", || {
+        finds_vault(&colleague, &fortress)
+            && everybody
+                .iter()
+                .all(|n| relay.peer_announced_noise_pubkey(n.node_id()).is_some())
+    })
+    .await;
+    // Longer than a route lives without news of the node.
+    let silence = Instant::now() + Duration::from_secs(17);
+    let path = colleague.ensure_session(fortress.node_id(), BUDGET).await;
+    assert_eq!(path.expect("a colleague"), SessionPath::Relayed);
+
+    for outsider in [&foreign, &stranger] {
+        for member in [&fortress, &colleague] {
+            assert!(outsider.capability_snapshot(member.node_id()).is_none());
+            assert!(member.capability_snapshot(outsider.node_id()).is_none());
+            // Not even to somebody who was told its key.
+            assert!(!attempt(outsider, member, &relay).await);
+            assert!(!attempt(member, outsider, &relay).await);
+        }
+    }
+    assert!(!attempt(&stranger, &foreign, &relay).await);
+    // The control: they are refused by the relay, and not by the fortress.
+    dial(&stranger, &fortress).await.expect("anyone");
+
+    tokio::time::sleep_until(silence.into()).await;
+    let opened = open_vault(&colleague, &corp, &fortress, corp.id()).await;
+    assert_eq!(opened.expect("admitted").as_ref(), b"opened");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Two colleagues in a row carry too, for members who accept no one else.
+#[tokio::test]
+async fn it_works_across_two_colleagues() {
+    let corp = Org::new();
+    let mut members = Vec::new();
+    for _ in 0..4 {
+        members.push(corp.member(SessionMembership::default()).await);
+    }
+    let [fortress, near, far, colleague] = &members[..] else {
+        unreachable!()
+    };
+    let (calls, _serving) = serve_vault(fortress);
+    dial(fortress, near).await.expect("near");
+    dial(near, far).await.expect("between");
+    dial(colleague, far).await.expect("far");
+    announcing(&[fortress, colleague], "both ends hear", || {
+        finds_vault(colleague, fortress)
+            && colleague
+                .peer_announced_noise_pubkey(fortress.node_id())
+                .is_some()
+            && fortress.capability_snapshot(colleague.node_id()).is_some()
+    })
+    .await;
+    let path = colleague.ensure_session(fortress.node_id(), BUDGET).await;
+    assert_eq!(path.expect("a colleague"), SessionPath::Relayed);
+    let opened = open_vault(colleague, &corp, fortress, corp.id()).await;
+    assert_eq!(opened.expect("admitted").as_ref(), b"opened");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// A node can also carry for nobody at all.
+#[tokio::test]
+async fn a_member_can_refuse_to_carry_for_colleagues() {
+    let corp = Org::new();
+    let relay = node_with(|config| config.with_carry(false)).await;
+    let relay = corp.adopt(relay, SessionMembership::default());
+    let fortress = corp.member(SessionMembership::default()).await;
+    let colleague = corp.member(SessionMembership::default()).await;
+    for node in [&fortress, &colleague] {
+        dial(node, &relay).await.expect("a colleague");
+    }
+    announcing(&[&fortress, &colleague], "the relay hears of both", || {
+        [&fortress, &colleague]
+            .iter()
+            .all(|n| relay.peer_announced_noise_pubkey(n.node_id()).is_some())
+    })
+    .await;
+    assert!(!attempt(&colleague, &fortress, &relay).await);
+    assert!(colleague.capability_snapshot(fortress.node_id()).is_none());
+}
+
+/// Saying that one is a hub changes nothing for a node that did not choose it.
+#[tokio::test]
+async fn a_node_hears_of_others_only_from_a_hub_it_chose() {
+    let hub = hub_node().await;
+    let (provider, newcomer) = (node().await, node().await);
+    for node in [&provider, &newcomer] {
+        let dialed = node
+            .connect_via(hub.local_addr(), hub.public_key(), hub.node_id())
+            .await;
+        dialed.expect("a session");
+    }
+    announcing(&[&provider, &newcomer], "the hub hears of both", || {
+        [&provider, &newcomer]
+            .iter()
+            .all(|n| hub.peer_announced_noise_pubkey(n.node_id()).is_some())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let known = || newcomer.capability_snapshot(provider.node_id()).is_some();
+    let routed = || {
+        let table = newcomer.router().routing_table();
+        table.lookup(provider.node_id()).is_some()
+    };
+    assert!(!known() && !routed());
+
+    newcomer.trust_carrier(hub.node_id());
+    announcing(&[&provider], "it hears now", || known() && routed()).await;
 }

@@ -185,13 +185,16 @@ impl OpenMeshJoin {
         }
         let descriptor = &self.state.descriptor;
         let partners = descriptor.hub_org().into_iter().collect();
-        Ok(
-            MeshBuilder::new(&bind.to_string(), descriptor.psk().expose_bytes())?
-                .identity(self.state.identity.clone())
-                .announce_noise_key(true)
-                .public_psk(true)
-                .session_membership(SessionMembership::Members { partners }),
-        )
+        let builder = MeshBuilder::new(&bind.to_string(), descriptor.psk().expose_bytes())?
+            .identity(self.state.identity.clone())
+            .announce_noise_key(true)
+            .public_psk(true)
+            .session_membership(SessionMembership::Members { partners });
+        // Any other member carries only between members of its organization.
+        Ok(match self.is_hub() {
+            true => builder.carry(true),
+            false => builder,
+        })
     }
 
     /// Announce a started `mesh` and attach it to the first hub that answers
@@ -221,6 +224,14 @@ impl OpenMeshJoin {
         let hubs = self.state.descriptor.hubs().iter();
         let mut addrs = hubs.flat_map(|h| [h.endpoint.as_ref(), h.relay.as_ref()]);
         outbound_bind(addrs.find_map(|e| e.and_then(literal_ip)))
+    }
+
+    /// Whether the descriptor names this node as one of its hubs, which carry
+    /// for everybody else.
+    pub fn is_hub(&self) -> bool {
+        let own = self.state.identity.entity_id();
+        let mut hubs = self.state.descriptor.hubs().iter();
+        hubs.any(|hub| hub.entity == *own)
     }
 
     /// The node identity on this mesh.

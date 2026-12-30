@@ -825,6 +825,7 @@ impl<T: CacheTenant> PartCache<T> {
         &self,
         exclude_origin: u64,
         beacons_only: bool,
+        carried: &dyn Fn(u64) -> bool,
         may_reach: &dyn Fn(&T) -> bool,
         now_secs: u64,
     ) -> (Vec<Bytes>, Vec<RevisionKey>) {
@@ -833,6 +834,7 @@ impl<T: CacheTenant> PartCache<T> {
             .streams
             .iter()
             .filter(|(stream, held)| stream.origin != exclude_origin && may_reach(&held.tenant))
+            .filter(|(stream, _)| carried(stream.origin))
             .collect();
         streams.sort_by_key(|(stream, _)| **stream);
         let mut out = Vec::new();
@@ -1821,6 +1823,7 @@ impl CapabilityParts {
         &self,
         peer: u64,
         beacons_only: bool,
+        carried: &dyn Fn(u64) -> bool,
         may_reach: &dyn Fn(&Tenant) -> bool,
         has_session: &dyn Fn(u64) -> bool,
     ) -> (Vec<Bytes>, Vec<(u64, Want)>) {
@@ -1830,7 +1833,7 @@ impl CapabilityParts {
         let (parts, expired) =
             inner
                 .cache
-                .replay(peer, beacons_only, may_reach, now.unix_ms / 1_000);
+                .replay(peer, beacons_only, carried, may_reach, now.unix_ms / 1_000);
         let parts: Vec<Bytes> = parts.iter().map(relayed_copy).collect();
         inner.stats.parts_replayed += parts.len() as u64;
         let mut pulls = Vec::new();
@@ -2555,6 +2558,10 @@ impl MeshNode {
                 return;
             }
         }
+        if !direct && !ctx.carriage.believes(from_node) {
+            parts.count(|s| s.parts_binding_refused += 1);
+            return;
+        }
         if !parts.in_bounds(&header) {
             return;
         }
@@ -2622,7 +2629,10 @@ impl MeshNode {
         }
         // Cut-through (§8): forward the moment it verifies, verbatim but
         // for the hop count, which is outside the signature.
-        if ingest.forward && header.hop_count < MAX_CAPABILITY_HOPS - 1 {
+        if ctx.carriage.serves(origin)
+            && ingest.forward
+            && header.hop_count < MAX_CAPABILITY_HOPS - 1
+        {
             if parts.take_forward_drop(origin, header.revision, header.part_number) {
                 return;
             }
@@ -2670,6 +2680,10 @@ impl MeshNode {
         let now = parts.now();
         match message {
             RepairMessage::Want(want) => {
+                let origin = want.target.origin;
+                if origin != ctx.local_node_id && !ctx.carriage.between(origin, from_node) {
+                    return;
+                }
                 #[cfg(feature = "webrtc")]
                 let Some(admission) = ctx.peers.get(&from_node).map(|p| p.admission) else {
                     return;
@@ -2749,6 +2763,7 @@ impl MeshNode {
         parts: &CapabilityParts,
         peers: &dashmap::DashMap<u64, super::PeerInfo>,
         sink: &super::PeerSink,
+        carriage: &super::carriage::Carriage,
         full: bool,
     ) {
         // Tenant confinement (P0 slice 2), as for the whole-set replay.
@@ -2763,7 +2778,8 @@ impl MeshNode {
         #[cfg(not(feature = "webrtc"))]
         let may_reach = |_: &Tenant| true;
         let has_session = |node: u64| peers.contains_key(&node);
-        let (events, pulls) = parts.replay_for(peer, !full, &may_reach, &has_session);
+        let carried = |origin: u64| carriage.between(origin, peer);
+        let (events, pulls) = parts.replay_for(peer, !full, &carried, &may_reach, &has_session);
         // The fetches for the cached parts that have expired go first:
         // their answers are passed on to `peer` as they arrive.
         for (source, want) in pulls {

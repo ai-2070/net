@@ -17,7 +17,6 @@ use net::adapter::net::cortex::{
 use net::adapter::net::mesh_rpc::CallOptions;
 use net::adapter::net::{
     ChannelConfigRegistry, ChannelName, EntityId, EntityKeypair, MeshNode, MeshNodeConfig,
-    SessionPath,
 };
 use net::adapter::Adapter;
 use parking_lot::Mutex;
@@ -27,6 +26,18 @@ const PSK: [u8; 32] = [0x42; 32];
 const DOOR: &str = "door.knock";
 
 async fn node(keys: EntityKeypair) -> Arc<MeshNode> {
+    node_with(keys, |config| config).await
+}
+
+/// On a private mesh, where a handshake need not prove the node id.
+async fn private_node(keys: EntityKeypair) -> Arc<MeshNode> {
+    node_with(keys, |config| config.with_public_psk(false)).await
+}
+
+async fn node_with(
+    keys: EntityKeypair,
+    adjust: impl FnOnce(MeshNodeConfig) -> MeshNodeConfig,
+) -> Arc<MeshNode> {
     let mut config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), PSK)
         .with_heartbeat_interval(Duration::from_millis(200))
         .with_session_timeout(Duration::from_secs(2))
@@ -36,7 +47,7 @@ async fn node(keys: EntityKeypair) -> Arc<MeshNode> {
     config.socket_buffers.send_buffer_size = 256 * 1024;
     config.socket_buffers.recv_buffer_size = 256 * 1024;
     config.min_announce_interval = Duration::from_millis(50);
-    let mut node = MeshNode::new(keys, config).await.expect("node");
+    let mut node = MeshNode::new(keys, adjust(config)).await.expect("node");
     // As the SDK builds it: a registry with nothing in it.
     node.set_channel_configs(Arc::new(ChannelConfigRegistry::new()));
     let node = Arc::new(node);
@@ -81,12 +92,91 @@ async fn knock(from: &Arc<MeshNode>, to: &MeshNode) {
     reply.expect("in time").expect("answered");
 }
 
-/// The node id and the origin of a call are what the caller says. Only a proof
+/// An open mesh asks for the proof at the door. Nobody gets in under the id of
+/// another node, whether that node is there or not, and the owner's first call
+/// already says who it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_gets_in_under_the_id_of_another() {
+    let target = node(EntityKeypair::generate()).await;
+    let seen = Seen::default();
+    let _door = target
+        .serve_rpc(DOOR, Arc::new(Door(seen.clone())))
+        .expect("serve");
+    let keys = EntityKeypair::generate();
+    let member = keys.entity_id().clone();
+
+    let refused = async || {
+        let impostor = node(EntityKeypair::public_only(member.clone())).await;
+        let (addr, key) = (target.local_addr(), target.public_key());
+        let e = impostor.connect_via(addr, key, target.node_id()).await;
+        let text = e.expect_err("refused").to_string();
+        assert!(text.contains("did not prove which node it is"), "{text}");
+    };
+    refused().await;
+    assert!(target.peer_session_id(member.node_id()).is_none());
+
+    let owner = node(keys).await;
+    dial(&owner, &target).await;
+    let session = target.peer_session_id(member.node_id());
+    refused().await;
+    assert_eq!(target.peer_session_id(member.node_id()), session);
+    knock(&owner, &target).await;
+    let who = (member.node_id(), member.origin_hash(), Some(member.clone()));
+    assert_eq!(*seen.lock(), [who]);
+}
+
+/// Somebody who saw a member's handshake can send it again. That opens a session
+/// nobody can use, and it does not keep the member out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copied_handshake_does_not_keep_its_owner_out() {
+    // Long enough that waiting for the copy to go silent would show.
+    let patient = |config: MeshNodeConfig| config.with_session_timeout(Duration::from_secs(30));
+    let target = node_with(EntityKeypair::generate(), patient).await;
+    let seen = Seen::default();
+    let _door = target
+        .serve_rpc(DOOR, Arc::new(Door(seen.clone())))
+        .expect("serve");
+    let member = node(EntityKeypair::generate()).await;
+
+    let wire = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dialing = tokio::spawn({
+        let (member, target) = (member.clone(), target.clone());
+        let via = wire.local_addr().unwrap();
+        async move {
+            let _ = member
+                .connect_via(via, target.public_key(), target.node_id())
+                .await;
+        }
+    });
+    let mut msg1 = vec![0; 2048];
+    let (len, _) = wire.recv_from(&mut msg1).await.unwrap();
+    dialing.abort();
+    let copy = || wire.send_to(&msg1[..len], target.local_addr());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while target.peer_session_id(member.node_id()).is_none() {
+        assert!(Instant::now() < deadline, "the copy opens a session");
+        copy().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let begun = Instant::now();
+    dial(&member, &target).await;
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    let session = target.peer_session_id(member.node_id());
+    copy().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(target.peer_session_id(member.node_id()), session);
+    knock(&member, &target).await;
+    assert_eq!(seen.lock().len(), 1);
+}
+
+/// On a private mesh the node id and the origin of a call are what the caller
+/// says. Only a proof
 /// on the session that carries the call says who it is, and a proof from an
 /// earlier session is worth nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handler_learns_who_calls_only_from_a_proof_on_that_session() {
-    let target = node(EntityKeypair::generate()).await;
+    let target = private_node(EntityKeypair::generate()).await;
     let seen = Seen::default();
     let _door = target
         .serve_rpc(DOOR, Arc::new(Door(seen.clone())))
@@ -96,7 +186,7 @@ async fn a_handler_learns_who_calls_only_from_a_proof_on_that_session() {
     let member = keys.entity_id().clone();
     let said = (member.node_id(), member.origin_hash());
 
-    let first = node(keys.clone()).await;
+    let first = private_node(keys.clone()).await;
     dial(&first, &target).await;
     first
         .announce_capabilities(CapabilitySet::new())
@@ -115,7 +205,7 @@ async fn a_handler_learns_who_calls_only_from_a_proof_on_that_session() {
     first.shutdown().await.unwrap();
 
     // Anybody can take the public half of its key and say the same things.
-    let impostor = node(EntityKeypair::public_only(member.clone())).await;
+    let impostor = private_node(EntityKeypair::public_only(member.clone())).await;
     dial(&impostor, &target).await;
     assert!(impostor.prove_identity_to(target.node_id()).await.is_err());
     knock(&impostor, &target).await;
@@ -129,7 +219,7 @@ async fn a_handler_learns_who_calls_only_from_a_proof_on_that_session() {
 /// under its id, and asking for one does not bring the asking node down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nobody_calls_as_a_member_that_left() {
-    let target = node(EntityKeypair::generate()).await;
+    let target = private_node(EntityKeypair::generate()).await;
     let seen = Seen::default();
     let _door = target
         .serve_rpc(DOOR, Arc::new(Door(seen.clone())))
@@ -137,7 +227,7 @@ async fn nobody_calls_as_a_member_that_left() {
     let keys = EntityKeypair::generate();
     let member = keys.entity_id().clone();
 
-    let first = node(keys).await;
+    let first = private_node(keys).await;
     dial(&first, &target).await;
     first
         .announce_capabilities(CapabilitySet::new())
@@ -146,7 +236,7 @@ async fn nobody_calls_as_a_member_that_left() {
     knock(&first, &target).await;
     first.shutdown().await.unwrap();
 
-    let impostor = node(EntityKeypair::public_only(member)).await;
+    let impostor = private_node(EntityKeypair::public_only(member)).await;
     dial(&impostor, &target).await;
     let call = impostor.call(target.node_id(), DOOR, Bytes::new(), CallOptions::default());
     let answer = tokio::time::timeout(Duration::from_secs(5), call).await;
@@ -188,63 +278,4 @@ async fn a_stranger_listens_to_nothing_that_was_not_opened() {
         let answer = stranger.subscribe_channel(target.node_id(), channel).await;
         assert!(answer.is_err(), "{name}");
     }
-}
-
-/// A stranger that got in first under a provider's node id receives nothing
-/// meant for the provider.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn nothing_is_sent_to_somebody_who_only_claims_a_providers_id() {
-    let hub = node(EntityKeypair::generate()).await;
-    let keys = EntityKeypair::generate();
-    let provider = node(keys.clone()).await;
-    let consumer = node(EntityKeypair::generate()).await;
-    dial(&provider, &hub).await;
-    dial(&consumer, &hub).await;
-    let id = provider.node_id();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while consumer.peer_announced_noise_pubkey(id).is_none() {
-        assert!(Instant::now() < deadline, "the consumer finds the provider");
-        for node in [&provider, &consumer] {
-            node.announce_capabilities(CapabilitySet::new()).await.ok();
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    let squatter = node(EntityKeypair::public_only(keys.entity_id().clone())).await;
-    dial(&squatter, &consumer).await;
-    let budget = Duration::from_secs(3);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while consumer.peer_session_id(id).is_none() {
-        assert!(Instant::now() < deadline, "the squatter is in");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(!consumer.peer_session_authenticated(id));
-    let path = consumer.ensure_session(id, budget).await;
-    match path {
-        Ok(path) => {
-            assert_ne!(path, SessionPath::Existing);
-            assert_eq!(
-                consumer.peer_static_x25519(id),
-                Some(*provider.public_key())
-            );
-        }
-        Err(_) => assert!(!consumer.peer_session_authenticated(id)),
-    }
-
-    // The control: without one, the provider is reached and the session stays.
-    squatter.shutdown().await.unwrap();
-    let other = node(EntityKeypair::generate()).await;
-    dial(&other, &hub).await;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while other.ensure_session(id, budget).await.is_err() {
-        assert!(Instant::now() < deadline, "the provider is reachable");
-        provider
-            .announce_capabilities(CapabilitySet::new())
-            .await
-            .ok();
-        other.announce_capabilities(CapabilitySet::new()).await.ok();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let again = other.ensure_session(id, budget).await.unwrap();
-    assert_eq!(again, SessionPath::Existing);
 }

@@ -22,6 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hub = MeshBuilder::new("127.0.0.1:0", &KEY)?
         .identity(identity.clone())
         .public_psk(true)
+        .carry(true)
         .build()
         .await?;
     hub.start()?;

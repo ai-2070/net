@@ -1578,6 +1578,8 @@ fn stream_stats_of(state: &StreamState) -> StreamStats {
 }
 #[path = "capability_parts.rs"]
 mod capability_parts;
+#[path = "carriage.rs"]
+mod carriage;
 #[path = "early_ingress.rs"]
 mod early_ingress;
 #[path = "mesh_migration.rs"]
@@ -3972,6 +3974,10 @@ struct DispatchCtx {
     /// In-flight initiator handshakes; dispatch completes them when a
     /// matching routed msg2 arrives.
     pending_handshakes: Arc<DashMap<u64, PendingHandshake>>,
+    /// See [`MeshNodeConfig::public_psk`].
+    public_psk: bool,
+    /// See `MeshNode::carriage`.
+    carriage: carriage::Carriage,
     /// See `MeshNode::routed_handshake_pacer`.
     routed_handshake_pacer: Arc<parking_lot::Mutex<super::HandshakePacer<u64>>>,
     routed_handshakes_paced: Arc<AtomicU64>,
@@ -4393,6 +4399,8 @@ struct DispatchCtx {
     redial: Arc<redial::Redial>,
     /// The incarnations accepted in restart proofs (slice 3).
     restart_gate: Arc<redial::RestartGate>,
+    /// The handshakes this node accepted on an open mesh.
+    spent_msg1: Arc<redial::SpentMsg1>,
     membership: Arc<MembershipGate>,
     membership_enforcer: MembershipEnforcer,
     #[cfg(feature = "webrtc")]
@@ -5295,6 +5303,13 @@ pub struct MeshNodeConfig {
     /// it looks up by id only on a session that authenticates it: see
     /// [`MeshNode::peer_session_authenticated`]. Off by default.
     pub public_psk: bool,
+    /// Whether this node carries for others: relays their packets, announcements
+    /// and pingwaves, and introduces them to each other. `None`, the default, is
+    /// for everybody on a private mesh. Where the PSK is public it is only
+    /// inside this node's organization, when both ends are members of it. There
+    /// `Some(true)` makes a hub, which anybody may run. `Some(false)` carries
+    /// for nobody.
+    pub carry: Option<bool>,
     /// OA-1: attach the installed authority's owner certificate to
     /// this node's own capability announcements from startup.
     /// `false` (the default) keeps announcements byte-identical to
@@ -5507,6 +5522,7 @@ impl MeshNodeConfig {
             node_authority_dir: None,
             session_membership: SessionMembership::default(),
             public_psk: false,
+            carry: None,
             emit_owner_cert: false,
             sensing_incarnation: None,
             token_sweep_interval: Duration::from_secs(30),
@@ -5811,6 +5827,12 @@ impl MeshNodeConfig {
     /// Set [`Self::public_psk`].
     pub fn with_public_psk(mut self, public: bool) -> Self {
         self.public_psk = public;
+        self
+    }
+
+    /// Set [`Self::carry`].
+    pub fn with_carry(mut self, carry: bool) -> Self {
+        self.carry = Some(carry);
         self
     }
 
@@ -6354,6 +6376,8 @@ struct HeldRoutedMsg1 {
     source: PeerAddr,
     hop_count: u8,
     cert: Option<super::behavior::org::OrgMembershipCert>,
+    /// The entity and boot incarnation that a verified restart proof names.
+    restart: Option<(EntityId, u64)>,
 }
 
 /// The incumbent a probe round asked about, and when it started.
@@ -17124,6 +17148,9 @@ pub struct MeshNode {
     /// are only ever reached through `&self`, and the node already
     /// lives behind an `Arc`.
     responder_handshakes_paced: AtomicU64,
+    /// For whom this node carries, and whom it believes about other nodes. See
+    /// [`Self::trust_carrier`].
+    carriage: carriage::Carriage,
     /// Paces the cryptography of routed handshakes, keyed by the
     /// initiator's routing id (see [`MeshNode::routed_handshakes_paced`]).
     routed_handshake_pacer: Arc<parking_lot::Mutex<super::HandshakePacer<u64>>>,
@@ -17484,6 +17511,8 @@ pub struct MeshNode {
     redial: Arc<redial::Redial>,
     /// The incarnations accepted in restart proofs, per peer (slice 3).
     restart_gate: Arc<redial::RestartGate>,
+    /// The handshakes this node accepted on an open mesh.
+    spent_msg1: Arc<redial::SpentMsg1>,
     membership: Arc<MembershipGate>,
     /// Pushes owed to single-hop routed initiators (slice 4).
     first_inbound_push: Arc<redial::FirstInboundPush>,
@@ -18600,7 +18629,11 @@ impl MeshNode {
                     .peer_store
                     .as_deref()
                     .and_then(redial::boot_incarnation_from_store)
-            });
+            })
+            // An open mesh lets nobody in without the proof. The clock serves a
+            // node that keeps no counter: one that runs backwards costs a probe
+            // after a restart, and nothing else.
+            .or_else(|| config.public_psk.then(redial::boot_incarnation_from_clock));
         let capability_parts_failure = capability_parts.clone();
         let capability_parts_recovery = capability_parts.clone();
         let self_weak: Arc<std::sync::OnceLock<std::sync::Weak<MeshNode>>> =
@@ -19350,6 +19383,11 @@ impl MeshNode {
             Arc::clone(&org_revocation),
             Arc::clone(&identity),
         ));
+        let carriage = carriage::Carriage::new(
+            &config,
+            Arc::clone(&membership),
+            Arc::clone(&capability_fold),
+        );
         let node = Self {
             identity,
             static_keypair,
@@ -19646,6 +19684,7 @@ impl MeshNode {
             pending_direct_initiators,
             responder_handshakes_drained: AtomicU64::new(0),
             responder_handshakes_paced: AtomicU64::new(0),
+            carriage,
             routed_handshake_pacer: Arc::new(parking_lot::Mutex::new(
                 super::HandshakePacer::with_defaults(),
             )),
@@ -19782,6 +19821,7 @@ impl MeshNode {
             capability_parts,
             redial,
             restart_gate: Arc::new(redial::RestartGate::new()),
+            spent_msg1: Arc::default(),
             membership,
             first_inbound_push: Arc::new(redial::FirstInboundPush::new()),
             msg2_copies: Arc::new(msg2_copies::Msg2Copies::new(msg2_patience)),
@@ -26804,6 +26844,30 @@ impl MeshNode {
         self.peer_static_x25519(node_id)
             .is_some_and(|key| self.peer_announced_noise_pubkey(node_id) == Some(key))
             || self.peer_identity_established(node_id)
+    }
+
+    /// On an open mesh ([`MeshNodeConfig::public_psk`]), believe the hub
+    /// `node_id` about other nodes: their announcements, the routes to them, and
+    /// introductions to connect to them directly. Beside these hubs it believes
+    /// only members of its own organization about a third party. On a private
+    /// mesh every peer is believed, and this does nothing.
+    ///
+    /// Anybody may run a hub, so this says that the node chose it, and not that
+    /// it is honest. A hub that lies can hide nodes and lose packets. It cannot
+    /// read a session it carries, or speak for another node.
+    pub fn trust_carrier(&self, node_id: u64) {
+        self.carriage.trust(node_id);
+    }
+
+    /// Undo [`Self::trust_carrier`]. What the hub said before is kept until it
+    /// ages out.
+    pub fn distrust_carrier(&self, node_id: u64) {
+        self.carriage.distrust(node_id);
+    }
+
+    /// Whether this node believes `node_id` about other nodes.
+    pub fn is_carrier(&self, node_id: u64) -> bool {
+        self.carriage.believes(node_id)
     }
 
     /// Look up a peer's assigned subnet, if one has been recorded.
@@ -34808,6 +34872,8 @@ impl MeshNode {
             #[cfg(feature = "dataforts")]
             blob_transfer_engine: self.blob_transfer_engine.clone(),
             pending_handshakes: self.pending_handshakes.clone(),
+            public_psk: self.config.public_psk,
+            carriage: self.carriage.clone(),
             routed_handshake_pacer: self.routed_handshake_pacer.clone(),
             routed_handshakes_paced: self.routed_handshakes_paced.clone(),
             pending_replacements: self.pending_replacements.clone(),
@@ -34924,6 +34990,7 @@ impl MeshNode {
             capability_parts: self.capability_parts.clone(),
             redial: self.redial.clone(),
             restart_gate: self.restart_gate.clone(),
+            spent_msg1: self.spent_msg1.clone(),
             membership: self.membership.clone(),
             membership_enforcer: self.membership_enforcer(),
             #[cfg(feature = "webrtc")]
@@ -36744,6 +36811,10 @@ impl MeshNode {
             None => return,
         };
 
+        if !(ctx.carriage).takes_pingwave(from_node_id, origin_nid, pw.hop_count) {
+            return;
+        }
+
         // Metric for the indirect route `(origin, via=source)`:
         // `hop_count + 2`. The `+2` keeps direct routes
         // (metric 1) strictly better than any pingwave route —
@@ -36815,6 +36886,9 @@ impl MeshNode {
                 fwd_pw
             }
         };
+        if !ctx.carriage.serves(origin_nid) {
+            return;
+        }
         // Queued for the forwarder task rather than sent to every
         // peer here (perf audit 61); `flush_pingwave_forwards` applies
         // the per-peer rules. The split-horizon next hop is read now,
@@ -36870,7 +36944,10 @@ impl MeshNode {
                     .filter(|p| p.source != addr && p.next_hop != Some(addr))
                     .map(|p| &p.bytes),
             );
-            if chosen.is_empty() || ctx.partition_filter.contains(&addr) {
+            if chosen.is_empty()
+                || ctx.partition_filter.contains(&addr)
+                || !ctx.carriage.serves(peer.node_id)
+            {
                 continue;
             }
             let node_id = ctx.addr_to_node.get(&addr).map(|n| *n.value());
@@ -37345,6 +37422,13 @@ impl MeshNode {
                             dest = format!("{:#x}", routing_header.dest_id),
                             "subnet: refusing to relay an untagged legacy route packet in protected mode",
                         );
+                        return;
+                    }
+                    // On an open mesh a node carries only for whom it has a
+                    // session with, and unless it is a hub only from one member
+                    // of its organization to another.
+                    let to = routing_header.dest_id;
+                    if !ctx.carriage.takes_packet(source, to, &ctx.peers) {
                         return;
                     }
                     if routing_header.is_expired() {
@@ -37957,12 +38041,21 @@ impl MeshNode {
             return;
         }
 
+        let restart = Self::verified_restart(&msg1, ctx);
+        // The initiator starts a new handshake for each attempt. One that comes
+        // again is a copy, whoever sends it.
+        if ctx.public_psk && ctx.spent_msg1.contains(peer_node_id, &initiator_ephemeral) {
+            return;
+        }
         let proof = super::handshake_payload::decode_membership(&msg1_payload, Carrier::RoutedMsg1);
         let message = super::handshake_payload::msg1_membership_message(
             &ctx.static_keypair.public,
             peer_node_id,
         );
-        let cert = match Self::check_routed_initiator(source, peer_node_id, proof, &message, ctx) {
+        let proven = restart.is_some();
+        let checked =
+            Self::check_routed_initiator(source, peer_node_id, proven, proof, &message, ctx);
+        let cert = match checked {
             Ok(cert) => cert,
             Err(refusal) => {
                 tracing::debug!(
@@ -38028,6 +38121,7 @@ impl MeshNode {
                 source,
                 hop_count: routing_header.hop_count,
                 cert,
+                restart,
             },
             ctx,
             None,
@@ -38038,6 +38132,7 @@ impl MeshNode {
     fn check_routed_initiator(
         source: PeerAddr,
         peer: u64,
+        proven: bool,
         proof: Option<MembershipProof>,
         message: &[u8],
         ctx: &DispatchCtx,
@@ -38055,7 +38150,33 @@ impl MeshNode {
         }
         #[cfg(not(feature = "webrtc"))]
         let _ = source;
+        // Everybody has an open mesh's PSK, so a node id that is only claimed
+        // could be anybody's, and would keep its owner out.
+        if ctx.public_psk && !proven {
+            return Err(super::handshake_payload::Refusal::UnprovenNode);
+        }
         ctx.membership.check(peer, proof.as_ref(), message)
+    }
+
+    /// RECONNECTION_LATENCY_PLAN slice 3: the entity and incarnation of a
+    /// restart proof that verifies, which is one whose entity derives the msg1's
+    /// node id and signed its incarnation for THIS responder.
+    fn verified_restart(
+        msg1: &super::handshake_payload::RoutedMsg1,
+        ctx: &DispatchCtx,
+    ) -> Option<(EntityId, u64)> {
+        let proof = msg1.restart?;
+        let entity = EntityId::from_bytes(proof.entity);
+        if entity.node_id() != msg1.node_id {
+            return None;
+        }
+        let message = super::handshake_payload::restart_proof_message(
+            &ctx.static_keypair.public,
+            msg1.node_id,
+            proof.incarnation,
+        );
+        entity.verify_bytes(&message, &proof.signature).ok()?;
+        Some((entity, proof.incarnation))
     }
 
     /// The datagram that carries `msg2` to `peer`.
@@ -38092,6 +38213,7 @@ impl MeshNode {
             source,
             hop_count,
             cert,
+            restart,
         } = held;
         // Build the msg2 packet: Net header (handshake flag) + Noise
         // bytes, wrapped in a routing header with dest = FULL peer
@@ -38177,34 +38299,23 @@ impl MeshNode {
         // taken here, once.
         #[cfg(feature = "webrtc")]
         let inherited_admission = Self::derived_admission(source, ctx);
-        // RECONNECTION_LATENCY_PLAN slice 3: a restart proof that verifies
-        // (the entity derives the msg1's node id and signed its incarnation
-        // for THIS responder) and proves a strictly newer process than the
-        // one this node accepted last, or than the entity pinned for the
-        // node id when none was accepted yet.
-        let verified_restart = msg1.restart.and_then(|proof| {
-            let entity = super::identity::EntityId::from_bytes(proof.entity);
-            if entity.node_id() != peer_node_id {
-                return None;
-            }
-            let message = super::handshake_payload::restart_proof_message(
-                &ctx.static_keypair.public,
-                peer_node_id,
-                proof.incarnation,
-            );
-            entity.verify_bytes(&message, &proof.signature).ok()?;
-            Some((entity, proof.incarnation))
+        // A restart proof that verified restarts the peer when it is from a
+        // strictly newer process than the one this node accepted last, or than
+        // the entity pinned for the node id when none was accepted yet.
+        let restarted = restart.as_ref().is_some_and(|(entity, incarnation)| {
+            let pinned = ctx
+                .peer_entity_ids
+                .get(&peer_node_id)
+                .map(|e| e.value().clone());
+            ctx.restart_gate
+                .is_newer(peer_node_id, entity, *incarnation, pinned.as_ref())
         });
-        let restarted = verified_restart
-            .as_ref()
-            .is_some_and(|(entity, incarnation)| {
-                let pinned = ctx
-                    .peer_entity_ids
-                    .get(&peer_node_id)
-                    .map(|e| e.value().clone());
-                ctx.restart_gate
-                    .is_newer(peer_node_id, entity, *incarnation, pinned.as_ref())
-            });
+        // On an open mesh whoever saw a member's msg1 can send it again and hold
+        // the member's id with a session nobody has the keys to. Such a session
+        // gives way to the next proven handshake, without a probe.
+        let unheard = |held: &PeerInfo| {
+            ctx.public_psk && restart.is_some() && !held.session.rx_cipher().has_admitted_any()
+        };
         // Set inside the transition when the gate asks for a probe; acted
         // on after it, outside every guard (NHS-02).
         let mut probe_incumbent: Option<u64> = None;
@@ -38243,7 +38354,7 @@ impl MeshNode {
                                 None => routed_rotation_outcome(
                                     occ.get(),
                                     proven,
-                                    restarted,
+                                    restarted || unheard(occ.get()),
                                     &initiator_ephemeral,
                                     ctx.session_timeout,
                                     ctx.busy_liveness,
@@ -38489,6 +38600,7 @@ impl MeshNode {
                         source,
                         hop_count,
                         cert,
+                        restart,
                     },
                     incumbent,
                     ctx,
@@ -38513,11 +38625,23 @@ impl MeshNode {
         }
         // Slice 3: the incarnation this session was accepted under is the
         // floor a later restart proof from the same entity must beat.
-        if let Some((entity, incarnation)) = verified_restart {
+        if let Some((entity, incarnation)) = restart {
             // Slice 4: the proof also names the initiator's entity for THIS
             // session (it rode the msg1 that created it), so pin it now
             // rather than after an announcement or an identity proof.
-            let _ = Self::pin_announced_entity(peer_node_id, &entity, ctx);
+            let pinned = Self::pin_announced_entity(peer_node_id, &entity, ctx);
+            // On an open mesh every initiator gives this proof, so it counts as
+            // one of identity too. A session that a copied msg1 opened carries
+            // nothing: its packets do not authenticate.
+            if ctx.public_psk && pinned.is_ok() {
+                Self::mark_identity_session(peer_node_id, registered_session_id, ctx);
+            }
+            if ctx.public_psk {
+                ctx.spent_msg1
+                    .record(peer_node_id, initiator_ephemeral, |id| {
+                        ctx.peers.contains_key(&id)
+                    });
+            }
             ctx.restart_gate
                 .record(peer_node_id, entity, incarnation, |id| {
                     ctx.peers.contains_key(&id)
@@ -38596,6 +38720,7 @@ impl MeshNode {
             peer_entity_ids: ctx.peer_entity_ids.clone(),
         };
         let me = ctx.local_node_id;
+        let replay_for = ctx.carriage.clone();
         let (relay, replay_parts, replay_peers, replay_sink) = (
             ctx.relay_announcements.clone(),
             ctx.capability_parts.clone(),
@@ -38608,7 +38733,7 @@ impl MeshNode {
         // and replaying over its session opens a capability stream there
         // that keeps the session non-quiescent, which the RTC install fence
         // then refuses for good (natsim `rtc_anchor_direct`, since S6).
-        let replay = hop_count == 0;
+        let replay = hop_count == 0 && ctx.carriage.serves(peer_node_id);
         // This node's own announcement goes to every new peer. One behind a
         // mesh relay has what is flooded from now on, and the relay's replay of
         // the public parts, but no relay keeps a private announcement: without
@@ -38659,6 +38784,7 @@ impl MeshNode {
                             replay_parts,
                             replay_peers,
                             replay_sink,
+                            replay_for,
                             me,
                         )
                         .await;
@@ -39669,9 +39795,14 @@ impl MeshNode {
                 // Forward the OPAQUE frame to peers-except-ingress while below the
                 // hop cap — an authority-less relay forwards even though it can
                 // never open or store the envelope.
+                let origin = admit.envelope.provider().node_id();
+                if origin != from_node && !ctx.carriage.believes(from_node) {
+                    continue;
+                }
                 if let Some(frame) = admit.forward {
-                    let origin = admit.envelope.provider().node_id();
-                    Self::forward_scoped_announcement(frame, origin, from_node, ctx);
+                    if ctx.carriage.serves(origin) {
+                        Self::forward_scoped_announcement(frame, origin, from_node, ctx);
+                    }
                 }
                 // Independently attempt the LOCAL audience open/store. A node with
                 // no matching audience (a pure relay, or a wrong-audience
@@ -40185,7 +40316,9 @@ impl MeshNode {
                 );
                 match msg {
                     rendezvous::RendezvousMsg::PunchRequest(req) => {
-                        Self::handle_punch_request(from_node, req, ctx);
+                        if ctx.carriage.between(from_node, req.target) {
+                            Self::handle_punch_request(from_node, req, ctx);
+                        }
                     }
                     rendezvous::RendezvousMsg::PunchIntroduce(intro) => {
                         // Endpoint side of the rendezvous. Complete
@@ -44809,7 +44942,12 @@ impl MeshNode {
         };
         // Fail fast when there is no session at all, so the caller gets
         // that answer rather than a challenge timeout.
-        live_session()?;
+        let live = live_session()?;
+        // On an open mesh the handshake that opened the session proved it.
+        let proven = self.proven_identity_sessions.get(&verifier_node_id);
+        if self.config.public_psk && proven.is_some_and(|on| *on.value() == live) {
+            return Ok(());
+        }
 
         // The documented budget covers every exchange. The first answer has
         // half of it, so that a verifier that never answers costs no more.
@@ -46139,13 +46277,14 @@ impl MeshNode {
     /// Record that `from_node` proved possession of its entity on the
     /// live session incarnation.
     ///
-    /// Written ONLY by the two paths that verify a signature over a
-    /// fresh verifier challenge bound to this incarnation: the
-    /// identity-proof exchange and verified subnet admission. Both
-    /// write it on the already-pinned-and-matching outcome as well as
-    /// on a fresh install — re-proving on a new incarnation is exactly
-    /// how a reconnected peer restores readiness without the pin's
-    /// value ever changing.
+    /// Written ONLY by the paths that verify a signature bound to this
+    /// incarnation: the identity-proof exchange and verified subnet
+    /// admission, which sign a fresh verifier challenge, and on an open
+    /// mesh the routed handshake, whose proof is part of the msg1 that
+    /// the session's keys come from. All write it on the
+    /// already-pinned-and-matching outcome as well as on a fresh install
+    /// — re-proving on a new incarnation is exactly how a reconnected
+    /// peer restores readiness without the pin's value ever changing.
     ///
     /// The capability-announcement path deliberately does NOT call
     /// this; see the note at its pin site.
@@ -46557,6 +46696,9 @@ impl MeshNode {
             );
             return;
         };
+        if !ctx.carriage.believes(from_node) {
+            return;
+        }
         let dest = w.dest;
         // Nonsense guards: a withdrawal about ourselves (we always
         // reach ourselves) or about the sender itself (liveness of
@@ -52351,6 +52493,10 @@ impl MeshNode {
             return;
         }
 
+        if ann.hop_count > 0 && !ctx.carriage.believes(from_node) {
+            return;
+        }
+
         // Dedup on (origin, version, is_direct). The third axis is
         // `hop_count == 0` — without it, a forwarder that ships an
         // announcement claiming a victim's `(node_id, version)`
@@ -52674,13 +52820,28 @@ impl MeshNode {
         dedup_key: AnnouncementDedupKey,
         ctx: &DispatchCtx,
     ) {
+        // The first announcement of a colleague this node has not met shows its
+        // certificate; nothing about it is in the fold yet.
+        let shows_membership = || {
+            let org = ctx.carriage.own_org()?;
+            let revocation = ctx.org_revocation.load();
+            let floors = revocation.as_ref().map(|store| store.snapshot());
+            super::behavior::fold::capability_bridge::verify_announced_owner_cert(
+                &ann,
+                signature_verified,
+                floors.as_deref(),
+                0,
+            )
+            .filter(|owner| owner.org() == org)
+        };
+        let carried = ctx.carriage.serves(ann.node_id) || shows_membership().is_some();
         // Multi-hop forwarding: if we haven't exhausted the hop
         // budget, increment `hop_count` and re-broadcast to every
         // directly-connected peer except the sender and the peer we
         // use to reach the origin (split horizon). Do this BEFORE
         // handing `ann` to the index (which consumes by value) so
         // the forwarder has the current view of `hop_count`.
-        if ann.hop_count < MAX_CAPABILITY_HOPS - 1 {
+        if carried && ann.hop_count < MAX_CAPABILITY_HOPS - 1 {
             let mut forwarded = ann.clone();
             // Saturating bump matches every other hop-count
             // increment in the crate (`swarm.rs:122`, `route.rs:254`).
@@ -52917,12 +53078,14 @@ impl MeshNode {
         let (graph, me) = (ctx.proximity_graph.clone(), ctx.local_node_id);
 
         let frame = Bytes::from(frame);
+        let carriage = ctx.carriage.clone();
         tokio::spawn(async move {
             // Snapshot FIRST (HOLD-2 item 2): this path used the borrowed
             // session AFTER awaiting, so the shard stayed wedged for the whole
             // fan-out rather than for one send.
             let mut recipients =
                 snapshot_peers(&peers, Some(from_node), Some(&failure_detector), me);
+            recipients.retain(|peer| carriage.serves(peer.node_id));
             spare_direct_links(&mut recipients, &graph, origin, me, &failure_detector);
             for peer in recipients {
                 if partition_filter.contains(&peer.route.addr) {
@@ -52998,6 +53161,7 @@ impl MeshNode {
         let (origin_tenant, rtc_stats) =
             (tenant_of(&ctx.peers, origin_node_id), ctx.rtc_stats.clone());
 
+        let carriage = ctx.carriage.clone();
         tokio::spawn(async move {
             // Split-horizon: consult the routing table for the
             // origin's best next hop and skip that peer. Matches the
@@ -53033,6 +53197,7 @@ impl MeshNode {
             #[cfg(not(feature = "webrtc"))]
             let mut recipients =
                 snapshot_peers(&peers, Some(sender_node_id), Some(&failure_detector), me);
+            recipients.retain(|peer| carriage.serves(peer.node_id));
             spare_direct_links(
                 &mut recipients,
                 &graph,
@@ -53081,6 +53246,7 @@ impl MeshNode {
         parts: Arc<capability_parts::CapabilityParts>,
         peers: Arc<DashMap<u64, PeerInfo>>,
         sink: PeerSink,
+        carriage: carriage::Carriage,
         me: u64,
     ) {
         // The peer installs the session only once it has processed the
@@ -53098,7 +53264,7 @@ impl MeshNode {
             let first = pass == 0;
             Self::replay_relay_announcements_once(peer, me, &relay, &parts, &peers, &sink, first)
                 .await;
-            Self::replay_capability_parts(peer, me, &parts, &peers, &sink, first).await;
+            Self::replay_capability_parts(peer, me, &parts, &peers, &sink, &carriage, first).await;
         }
     }
 
@@ -53534,9 +53700,13 @@ impl MeshNode {
         //    for the claimed counterpart, the introduce's peer_reflex
         //    must share its IP (symmetric NAT may shift the port, never
         //    the public IP).
-        if let Some(cached) =
-            super::behavior::fold::reflex_addr_for(&ctx.capability_fold, intro.peer)
-        {
+        let cached = super::behavior::fold::reflex_addr_for(&ctx.capability_fold, intro.peer);
+        // On an open mesh only a hub introduces, and only to an address that the
+        // counterpart signed: the trickle to an unknown one could go to anybody.
+        if ctx.public_psk && (cached.is_none() || !ctx.carriage.believes(from_node)) {
+            return None;
+        }
+        if let Some(cached) = cached {
             if intro.peer_reflex.ip() != cached.ip() {
                 tracing::trace!(
                     from = from_node,
@@ -61092,6 +61262,9 @@ impl MeshNode {
     /// Replay held announcements of other origins to a newly attached
     /// peer, off the caller's path (see [`Self::replay_relay_announcements`]).
     fn spawn_relay_replay(&self, peer_node_id: u64) {
+        if !self.carriage.serves(peer_node_id) {
+            return;
+        }
         let (relay, parts, peers, sink) = (
             self.relay_announcements.clone(),
             self.capability_parts.clone(),
@@ -61104,6 +61277,7 @@ impl MeshNode {
             parts,
             peers,
             sink,
+            self.carriage.clone(),
             self.node_id,
         ));
     }
@@ -62778,6 +62952,7 @@ impl MeshNode {
             return Err(self.install_refused());
         }
         self.admit_session(dest_node_id, session_id, cert)?;
+        self.note_proven_by_handshake(dest_node_id, session_id);
         self.note_peer_flags(dest_node_id, session_id, peer_flags);
         // Slice 4: pin the responder's entity from its msg2 now, so a first
         // call to it needs no corrective round trips.
@@ -62811,6 +62986,15 @@ impl MeshNode {
         }
 
         Ok(dest_node_id)
+    }
+
+    /// On an open mesh the routed msg1 that opened this session proved who this
+    /// node is, so [`Self::prove_identity_to`] has nothing left to do on it.
+    fn note_proven_by_handshake(&self, peer_node_id: u64, session_id: u64) {
+        if self.config.public_psk {
+            self.proven_identity_sessions
+                .insert(peer_node_id, session_id);
+        }
     }
 
     /// The client for `relay`, created on first use. Its datagrams are
@@ -62961,6 +63145,7 @@ impl MeshNode {
             return Ok(false);
         }
         self.admit_session(dest_node_id, session_id, cert)?;
+        self.note_proven_by_handshake(dest_node_id, session_id);
         self.note_peer_flags(dest_node_id, session_id, peer_flags);
         // Slice 4: pin the responder's entity from its msg2 now, so a first
         // call to it needs no corrective round trips.
@@ -72058,6 +72243,7 @@ mod routed_replacement_tests {
                             proof: None,
                             restart: None,
                         },
+                        restart: None,
                         initiator_ephemeral: [0; 32],
                         keys: SessionKeys {
                             tx_key: [1; 32],

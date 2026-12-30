@@ -151,38 +151,26 @@ itself. The session authenticates neither.
 | Run an owner-only `wrap` tool and read the answer, with the *public* key of a caller that `--allow` names. Run against `net-mesh wrap`, with an unmodified library. | A handler gets `RpcContext::proven_caller`, set only by a signed proof on the session that carries the call. `wrap` goes by that. The gateway gives the proof by itself. | `cli/tests/open_mesh.rs`, `tests/public_stranger.rs` |
 | Connect to a consumer under a provider's node id, and receive the arguments of calls to a tool that the user approved. Run at the core level. | `MeshNodeConfig::public_psk`, set on every open mesh: calls go only over a session that authenticates the provider. Without one nothing is sent. | `tests/public_stranger.rs` |
 
-**Open; each blocks deployment.** They need a limit per identity or a proof at
-the handshake, which is slice 8. Its design has to cover all of them.
+**Fixed since**, by parts 1 and 2 of
+[`OPEN_MESH_ADMISSION_DESIGN.md`](OPEN_MESH_ADMISSION_DESIGN.md), on open meshes only.
+
+| What a stranger could do | Fix | Witness |
+|---|---|---|
+| Take the node id of a member that is not connected, which cut the member off there. | A handshake that does not prove its node id is refused. | `nobody_gets_in_under_the_id_of_another`, `a_copied_handshake_does_not_keep_its_owner_out` |
+| Draw routes to itself. | A node believes only the hubs it chose, and its colleagues. | `a_node_hears_of_others_only_from_a_hub_it_chose` |
+| Send traffic through an ordinary member. | Only hubs carry, and a member between two members of its own organization. | `a_member_carries_only_from_one_colleague_to_another` |
+| Have a node send UDP packets to an address of the stranger's choice. | Introductions count only from a chosen hub or a colleague, and only for the address that the other node signed. | read, not run |
+
+**Open; each blocks the merge.**
 
 | What a stranger can do | Known from |
 |---|---|
-| Take the node id of any member that is not connected. The member is then cut off at that node or hub. The fix above keeps its calls from being read, not from being blocked. | run (the squatter gets in, the provider becomes unreachable); hub lockout read |
 | Fill memory: any number of identities, sessions and announced entries, all without a cap per identity. A minted identity's announcement is also flooded to every peer. | read |
 | Use up the handshake budget, which all sources share (256 a second), so that nobody can join. This needs no key at all. | read |
-| Claim any origin in a pingwave, and draw multi-hop routes to itself. | read |
-| Send traffic through an ordinary member: `wrap` and `mcp serve` nodes relay as hubs do. | read |
-| Make a node send small UDP packets to an address of the stranger's choice (4 trains in 10 s per source, 8 at once). | read |
 | Fill the 64 MiB queue of inbound events, which these commands never drain. | read |
 
-The owner put the open rows off on 2026-12-29, to go on with slice 9.
-[`OPEN_MESH_ADMISSION_DESIGN.md`](OPEN_MESH_ADMISSION_DESIGN.md) has the design
-(slice 8). In short, the intended
-fixes, all for open meshes only (`public_psk`); nothing here is built or tried:
-
-1. **Sign for the node id in the first handshake message**, in the place where an
-   organization's membership proof goes today, and refuse a claim without one. This
-   closes taking an id, and gives a handler `proven_caller` without the extra round
-   trips.
-2. **Only hubs carry for others.** The descriptor names them. Forwarded
-   announcements, routes to other nodes, hole-punch introductions and traffic in
-   transit are accepted from hubs, or done by hubs, only. This closes the flood of
-   minted identities, false routes, relaying through members, and UDP to third
-   parties. Community hubs (slice 11) have to join that list.
-3. **Limits per source.** Handshakes and sessions per source address, with a total;
-   announced entries per publisher; no event queue in commands that never read it.
-
-A flood from forged addresses could still use up the shared handshake budget. That
-takes a cookie exchange, which is a wire change.
+The owner merges when these are closed (2026-12-30). Parts 3 and 4 of the design
+do that: limits per source address, and cookies under a flood.
 
 Services that decide on `session_peer` have the same weakness once somebody turns
 them on: the operator lists of the aggregator registry and blob transfer, and the
@@ -332,12 +320,16 @@ The word is `--mesh`, not `--public`. `MCP_BRIDGE_PLAN.md:105` reserves
    `--public`. This plan first ruled it out; a mesh with nothing to call gives
    nobody a reason to return. Slice 9.
 8. **Who certifies a community hub?** *Decided: both paths stay*, the project's
-   certificate and a direct entry for the operator. Slice 11.
+   certificate and a direct entry for the operator. That is for organizations,
+   which refuse hubs they do not know. *Decided 2026-12-30:* anyone may run a hub,
+   as on an open internet, and nobody has to certify one. Slice 11.
 9. **Is it acceptable that an organization's nodes are publicly its own?**
    *Decided: yes, documented plainly.* The owner certificate stays tied to
    sealed discovery. Full label privacy is what a private mesh is for. Slice 10.
 10. **Private meshes in parallel.** *Decided: supported as an option, off by
     default.* Slice 12.
+11. **May members carry traffic for others?** *Decided 2026-12-30: not for now, and
+    the setting exists.* Between members of the same organization they do.
 
 ## The slices
 

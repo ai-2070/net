@@ -37,9 +37,12 @@ All three install the same `net-mesh` binary.
   between nodes that cannot connect directly. It is encrypted end to end, so the
   hub cannot read it.
 - **Nobody may call your tools.** Joining gives others no rights on your machine.
+- **You carry traffic for nobody but colleagues.** A node of an
+  [organization](/docs/concepts/organizations) passes on traffic between two other
+  members of it, when they cannot reach each other otherwise.
 - **You are visible.** Everybody on the mesh can see what your node announces and
-  the address it connects from. If the node belongs to an
-  [organization](/docs/concepts/organizations), they can see which one.
+  the address it connects from. If the node belongs to an organization, they can
+  see which one.
 - **You get a new identity for this mesh.** It is kept on this machine and is not
   the one your other nodes use.
 

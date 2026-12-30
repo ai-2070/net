@@ -284,6 +284,7 @@ pub struct MeshBuilder {
     protected_call_limits: Option<ProtectedCallLimits>,
     session_membership: SessionMembership,
     public_psk: bool,
+    carry: Option<bool>,
 }
 
 impl MeshBuilder {
@@ -330,6 +331,7 @@ impl MeshBuilder {
             protected_call_limits: None,
             session_membership: SessionMembership::default(),
             public_psk: false,
+            carry: None,
         })
     }
 
@@ -712,6 +714,16 @@ impl MeshBuilder {
         self
     }
 
+    /// Whether this node carries for others: relays their packets and
+    /// announcements, and introduces them to each other. By default it does for
+    /// everybody on a private mesh. Where the key is public it does only between
+    /// members of its own organization; there `true` makes a hub, which anybody
+    /// may run, and `false` carries for nobody.
+    pub fn carry(mut self, carry: bool) -> Self {
+        self.carry = Some(carry);
+        self
+    }
+
     /// Whose sessions this node accepts, and whom it connects to, once it
     /// belongs to an organization. By default only current members of that
     /// organization: list the others it works with in
@@ -841,6 +853,7 @@ impl MeshBuilder {
         }
         config = config.with_session_membership(self.session_membership);
         config = config.with_public_psk(self.public_psk);
+        config.carry = self.carry;
         #[cfg(feature = "cortex")]
         if let Some(limits) = self.protected_call_limits {
             config = config.with_protected_call_limits(limits);

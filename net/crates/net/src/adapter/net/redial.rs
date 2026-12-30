@@ -522,6 +522,50 @@ impl RestartGate {
     }
 }
 
+/// The last handshakes that each node id was let in with, by initiator
+/// ephemeral. A msg1 can be copied whole by whoever saw it, and signs nothing
+/// that ages; this is what makes it good for one session.
+#[derive(Default)]
+pub(super) struct SpentMsg1 {
+    by_node: parking_lot::Mutex<HashMap<u64, std::collections::VecDeque<[u8; 32]>>>,
+}
+
+/// Handshakes remembered per node id.
+const SPENT_MSG1_PER_NODE: usize = 8;
+
+impl SpentMsg1 {
+    pub(super) fn contains(&self, node_id: u64, ephemeral: &[u8; 32]) -> bool {
+        let by_node = self.by_node.lock();
+        by_node.get(&node_id).is_some_and(|e| e.contains(ephemeral))
+    }
+
+    /// `has_session` decides what to drop when the map is full, as in
+    /// [`RestartGate::record`].
+    pub(super) fn record(
+        &self,
+        node_id: u64,
+        ephemeral: [u8; 32],
+        has_session: impl Fn(u64) -> bool,
+    ) {
+        let mut by_node = self.by_node.lock();
+        let spent = by_node.entry(node_id).or_default();
+        if spent.len() == SPENT_MSG1_PER_NODE {
+            spent.pop_front();
+        }
+        spent.push_back(ephemeral);
+        if by_node.len() > RESTART_GATE_CAPACITY {
+            by_node.retain(|id, _| *id == node_id || has_session(*id));
+        }
+    }
+}
+
+/// A boot incarnation for a node that keeps no counter: the time, in
+/// microseconds. It is above any counter, which goes up by one a boot.
+pub(super) fn boot_incarnation_from_clock() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX))
+}
+
 /// This node's boot incarnation for restart proofs, kept in
 /// `<peer store>.incarnation` when there is no other source: load,
 /// increment, persist durably, and only then use it (the sensing plane's

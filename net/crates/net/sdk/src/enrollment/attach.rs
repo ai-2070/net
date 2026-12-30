@@ -174,6 +174,10 @@ pub async fn attach_hubs(
         .iter()
         .filter(|hub| hub.entity != *node.entity_id())
         .collect();
+    // Not only the one that answers: a hub also believes those that dial it.
+    for hub in &others {
+        node.trust_carrier(hub.node_id());
+    }
     let mut failures = Vec::new();
     for (i, hub) in others.iter().enumerate() {
         // An equal share of what is left, so that a dead hub cannot use up

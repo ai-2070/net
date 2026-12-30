@@ -1618,10 +1618,11 @@ pub struct RpcContext {
     /// precisely so a peer that copies another's `caller_origin`
     /// cannot steer or cancel the victim's call.
     pub session_peer: u64,
-    /// Who is calling, when that peer has proven it: it signed a fresh
-    /// challenge of this node on the very session that carried the call
-    /// (`MeshNode::prove_identity_to` on its side). `None` when it did not,
-    /// or did so only on an earlier session.
+    /// Who is calling, when that peer has proven it on the very session that
+    /// carried the call: it signed a fresh challenge of this node
+    /// (`MeshNode::prove_identity_to` on its side), or, on an open mesh, the
+    /// handshake that opened the session. `None` when it did not, or did so only
+    /// on an earlier session.
     ///
     /// This is what a public handler authorizes on. The peer can choose
     /// neither [`caller_origin`](Self::caller_origin) nor its node id here:

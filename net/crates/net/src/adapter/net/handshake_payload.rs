@@ -460,6 +460,8 @@ pub(super) enum Refusal {
     NotTheMember = 3,
     /// The certificate has expired, was revoked or is not signed.
     NotCurrent = 4,
+    /// The mesh is open, and the initiator did not sign for its node id.
+    UnprovenNode = 5,
 }
 
 impl std::fmt::Display for Refusal {
@@ -469,6 +471,7 @@ impl std::fmt::Display for Refusal {
             Self::OtherOrganization => "a member of an organization that is not accepted here",
             Self::NotTheMember => "the membership certificate belongs to another node",
             Self::NotCurrent => "the membership has expired or was revoked",
+            Self::UnprovenNode => "the node did not prove which node it is",
         })
     }
 }
@@ -488,6 +491,7 @@ pub(super) fn decode_refusal(payload: &[u8]) -> Option<Refusal> {
         Some(2) => Refusal::OtherOrganization,
         Some(3) => Refusal::NotTheMember,
         Some(4) => Refusal::NotCurrent,
+        Some(5) => Refusal::UnprovenNode,
         _ => Refusal::NoProof,
     })
 }

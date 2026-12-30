@@ -2,7 +2,9 @@
 
 ## Status
 
-**Proposed 2026-12-29. Nothing here is built or tried.** Slice 8 of
+**Accepted by the owner 2026-12-30. Parts 1 and 2 are built; 3 and 4 are not.**
+Where the code differs from the first proposal, the text below says what the code
+does. Slice 8 of
 [`PUBLIC_MESH_JOIN_PLAN.md`](PUBLIC_MESH_JOIN_PLAN.md). It has to close every row
 marked open in that plan's "What a stranger can do", and slice 5 (deployment)
 waits for it. The code was read at `c36915382`; paths are relative to
@@ -43,9 +45,8 @@ On an open mesh:
   with a msg2 that says so (`FLAG_REFUSED`, a new `Refusal`) and installs nothing.
   A node accepts direct handshakes only before it starts, and `accept` names the
   peer, so the routed path is the only one a stranger has.
-- **Every node has a boot counter.** `MeshNodeConfig` refuses `public_psk` without
-  `peer_store` or `sensing_incarnation`. The CLI and `Mesh::join_open` keep the
-  counter beside the identity, whose lock already prevents two users.
+- **Every node has a boot incarnation.** One that keeps no counter uses the clock.
+  A clock that runs backwards costs a probe after a restart, and nothing else.
 - **An accepted proof counts as an identity proof for that session.** The responder
   records it where `prove_identity_to` does, so a handler has `proven_caller` on
   the first call and the extra round trips are gone.
@@ -61,43 +62,50 @@ What is left is a replay of a whole msg1 by somebody on the path. It opens a
 session that nobody holds the keys to. It must not count as proof that the member
 is there, and must not lock the member out:
 
-- the responder records the proof only when the first packet on the session
-  authenticates, not when msg1 arrives;
-- until then the session gives way to any other proven handshake for that id,
-  without a probe.
+- until a packet on the session authenticates, the session gives way to any other
+  proven handshake for that id, without a probe. Nothing acts on the proof before
+  then, since a call has to authenticate first;
+- the responder remembers the last 8 handshakes each id was let in with, by the
+  initiator's ephemeral key, and drops one that comes again.
 
 ### 2. Only hubs carry for others
 
-A **carrier** is a node that others may believe about third parties. For a node on
-an open mesh it is one of:
+A node on an open mesh carries for others only if it is told to
+(`MeshNodeConfig::carry`), and that makes it a hub. **Anybody may run one.** So a
+node does not ask who certified a hub. It believes the hubs that it **chose**
+(`trust_carrier`): today those in the descriptor, and with slice 11 those it finds.
+Believing a hub concerns only the way to a node. Announcements are signed by the
+node they are about, and sessions are encrypted from end to end, so a hub that lies
+can hide nodes and lose packets, and nothing worse.
 
-- a hub named in the descriptor, by entity;
-- a node whose session was accepted on a certificate of the descriptor's hub
-  organization, or of an organization listed with `--partner-org`. This is how a
-  community hub (slice 11) becomes one, and dropping the organization with
-  `--no-hub-org` ends it.
+**A member also carries between members of its own organization** (the owner,
+2026-12-30). Both ends have to be members: by the certificate that the session was
+accepted on, or by the one in the node's signed announcement. So an organization's
+nodes reach each other through a colleague when no hub does it, and a stranger gets
+nothing carried in either direction. `carry: Some(false)` turns it off.
 
-| Message | From a carrier | From anybody else |
+| Message | From a chosen hub or a colleague | From anybody else |
 |---|---|---|
 | Capability announcement of the sender | accept | accept |
 | Forwarded announcement | accept | drop |
-| Pingwave | ignore for routes | ignore for routes |
+| Pingwave | only for a node whose announcement is here; from a colleague only about a colleague | drop |
 | Route withdrawal | for routes through it | drop |
 | Hole-punch introduction | accept if the address matches the signed announcement | drop |
-| Packet for a third node | n/a | drop, unless this node is a carrier |
 
-- **A node that is not a carrier forwards nothing**: no packets, announcements or
-  pingwaves. `wrap`, `mcp serve` and programs stop being relays.
-- **Routes come from announcements, not from pingwaves.** A pingwave is not
-  authenticated even against its sender's address, so limiting who may send one is
-  not enough. A forwarded announcement arrives on an authenticated session and
-  already installs a route. The spike showed that a node which has not announced
-  cannot be reached across hubs; joining announces, so this costs nothing new.
-- **The introduction allowance for unknown addresses goes away.** Today a node with
-  no announcement on file for the counterpart still sends a trickle of packets to
-  the address it was given (`unsolicited_introduce_permitted`).
-- **A carrier forwards only for sessions it holds.** Today the relay path forwards
-  on a routing-table hit alone, from any source address.
+| Node | Carries |
+|---|---|
+| A hub | for everybody it has a session with |
+| Any other member | from one member of its organization to another |
+
+- **A node that joined by a routed handshake sends no pingwave that counts.** It is
+  in no index by address, so its pingwaves were dropped before this too. The routes
+  to it come from its announcements, which arrive on an authenticated session, and a
+  test runs past a route's lifetime to show that they are renewed.
+- **The introduction allowance for unknown addresses goes away.** A node used to send
+  a trickle of packets to an address it had no announcement for
+  (`unsolicited_introduce_permitted`).
+- **A packet is carried only from an address where a session ends.** The relay path
+  used to forward on a routing-table hit alone, from any source.
 
 ### 3. Limits count source addresses
 
@@ -189,15 +197,17 @@ mutation that removes the check turns it red again.
 - **D. Cookies.** With forged sources sending 10,000 msg1 a second, a new member
   still joins within the normal timeout.
 
-A and B need no new messages and close four of the seven rows. C closes two more,
-and D the last. D is needed before hubs are announced to the public, and not for a trial among
-people who know each other.
+A and B are built (`src/adapter/net/carriage.rs`, `tests/public_stranger.rs`,
+`tests/public_hub.rs`). They need no new messages and close four of the seven rows.
+C closes two more, and D the last.
 
 ## Decisions for the owner
 
-1. **Require the proof from the first release?** Recommended: yes. It is free now
-   and a break later.
-2. **May ordinary members carry traffic?** Recommended: no. The cost is that two
-   members can meet only directly or through a hub, so the mesh depends on its hubs.
-   That makes slice 11 more important.
-3. **Deploy before D?** Recommended: only as an announced trial.
+Decided 2026-12-30.
+
+1. **Require the proof from the first release?** *Yes.* It is free now and a break
+   later.
+2. **May ordinary members carry traffic?** *Not for now, with the ability for
+   later:* `MeshNodeConfig::carry`. Between members of one organization, yes.
+3. **Deploy before D?** *No.* The branch is merged when all four parts are done.
+4. **Who runs hubs?** *Anyone, as on an open internet.* Slice 11.
