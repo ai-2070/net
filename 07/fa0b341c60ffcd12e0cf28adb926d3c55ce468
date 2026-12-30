@@ -1,0 +1,24 @@
+net/crates/net/src/adapter/net/mesh_rpc.rs
+  s_ef0c606e391453::t_c54861fd1873dc 2156-2158
+net/crates/net/docs/NRPC_LARGE_RESPONSES.md
+  s_ef0c606e391453::t_c54861fd1873dc 64-66
+  s_ef0c606e391453::t_7a82d9413cff56 67
+net/crates/net/src/adapter/net/mesh_rpc_large_response_tests.rs
+  s_ef0c606e391453::t_bc6450cdf6ffcc 8-10,22-35,1194-1203,1208-1216,1218-1317,1338-1339
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "07fa0b341c60ffcd12e0cf28adb926d3c55ce468",
+  "prompts": {},
+  "sessions": {
+    "s_ef0c606e391453": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "672c580e-6e4a-471a-8f9f-60b3d8b5b936",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
