@@ -2153,6 +2153,9 @@ fn precheck_protected_opening(
         if let Some(binding) = reg.subnet_export() {
             gate::verify_subnet_export(mesh, binding, &clock)?;
         }
+        if let Some(subnets) = reg.callers_from() {
+            gate::verify_caller_subnet(mesh, head.from_node, caller, subnets)?;
+        }
         let facts = gate::verify_provider_authority(mesh, &clock)?;
         #[cfg(test)]
         if reg.red_witness_admission_disabled() {

@@ -61,9 +61,10 @@ A browser that has not enrolled may not send fragments to an anchor.
 
 A caller is admitted over the whole request, since its signature covers the
 body. Until then it could make a provider hold up to 4 MiB, so a provider also
-checks the credentials once the request's headers are in: membership, grants,
-revocation, expiry and the rate limit. A caller refused there is told at once,
-and the rest of its request is ignored. This early check only refuses. It takes
+checks the credentials once the request's headers are in: the caller's subnet
+where the service names some, membership, grants, revocation, expiry and the rate
+limit. A caller refused there is told at once, and the rest of its request is
+ignored. This early check only refuses. It takes
 no replay slot, checks no call signature and starts nothing; the full admission
 still runs, against the authority and the revocations of that moment.
 

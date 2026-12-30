@@ -5,8 +5,9 @@ use super::*;
 use crate::adapter::net::behavior::org::{OrgKeypair, OrgMembershipCert};
 use crate::adapter::net::behavior::org_admission::OrgAdmission;
 use crate::adapter::net::cortex::{
-    encode_rpc_route, EventMeta, RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload,
-    RpcStatus, DISPATCH_RPC_REQUEST, DISPATCH_RPC_RESPONSE, HEADER_NRPC_HANDLER_RAN,
+    encode_rpc_route, rpc::fragments::InboundFragments, EventMeta, RpcContext, RpcHandler,
+    RpcHandlerError, RpcInboundEvent, RpcResponsePayload, RpcStatus, DISPATCH_RPC_REQUEST,
+    DISPATCH_RPC_RESPONSE, HEADER_NRPC_HANDLER_RAN,
 };
 use crate::adapter::net::mesh_rpc::{CallOptions, RpcError};
 use crate::adapter::net::session::TxAdmit;
@@ -18,18 +19,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const HANDLER_ENTRY_WAIT: Duration = Duration::from_secs(5);
 
 async fn connected_pair(start: bool) -> (Arc<MeshNode>, Arc<MeshNode>) {
-    async fn node() -> Arc<MeshNode> {
-        Arc::new(
-            MeshNode::new(
-                EntityKeypair::generate(),
-                MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42; 32])
-                    .with_heartbeat_interval(Duration::from_millis(200))
-                    .with_session_timeout(Duration::from_secs(5)),
-            )
-            .await
-            .unwrap(),
-        )
-    }
+    connected_pair_with(start, |config| config).await
+}
+
+async fn connected_pair_with(
+    start: bool,
+    configure: impl Fn(MeshNodeConfig) -> MeshNodeConfig,
+) -> (Arc<MeshNode>, Arc<MeshNode>) {
+    let node = || {
+        let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42; 32])
+            .with_heartbeat_interval(Duration::from_millis(200))
+            .with_session_timeout(Duration::from_secs(5));
+        let config = configure(config);
+        async { Arc::new((MeshNode::new(EntityKeypair::generate(), config).await).unwrap()) }
+    };
     let caller = node().await;
     let server = node().await;
     let accept = {
@@ -1188,20 +1191,130 @@ async fn a_refused_caller_does_not_get_to_send_its_body() {
     server.shutdown().await.unwrap();
 }
 
+/// The headers and the whole of a request to `guarded` that is in order, as the
+/// packets it came in put them together. The first of them came at `began`.
+fn guarded_request(
+    (caller, server): (&MeshNode, &MeshNode),
+    org: &OrgKeypair,
+    inbound: &InboundFragments,
+    call_id: u64,
+    expires: std::time::SystemTime,
+    began: Instant,
+) -> (RpcInboundEvent, RpcInboundEvent) {
+    use crate::adapter::net::behavior::{
+        org_call::{OrgCallProof, ORG_ADMISSION_HEADER},
+        org_grant::{CapabilityAuthorityId, DispatcherScope, OrgDispatcherGrant},
+    };
+    use crate::adapter::net::cortex::{rpc::fragments::Step, RpcRequestPayload};
+    let me = caller.identity.entity_id().clone();
+    let session = server.peer_session_id(caller.node_id()).unwrap();
+    let mut request = RpcRequestPayload {
+        service: "guarded".into(),
+        deadline_ns: 0,
+        flags: 0,
+        headers: vec![],
+        body: Bytes::from(vec![b'x'; 22_000]),
+    };
+    let expires = expires.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let proof = OrgCallProof::sign_for_call(
+        &caller.identity,
+        OrgMembershipCert::try_issue(org, me.clone(), 1, 3600).unwrap(),
+        OrgDispatcherGrant::try_issue(org, me.clone(), DispatcherScope::Any, 3600).unwrap(),
+        None,
+        org.org_id(),
+        org.org_id(),
+        server.identity.entity_id().clone(),
+        call_id,
+        CapabilityAuthorityId::for_tag("nrpc:guarded"),
+        expires.as_nanos() as u64,
+        crate::adapter::net::org_admission_gate::org_request_digest(&request).unwrap(),
+    );
+    let header = (ORG_ADMISSION_HEADER.into(), proof.encode().unwrap());
+    request.headers.push(header);
+    let origin = me.origin_hash();
+    let (mut events, mut at) = (Vec::new(), began);
+    for piece in pieces_of(caller, call_id, &request) {
+        let call = (caller.node_id(), origin, call_id);
+        let step = inbound.accept(call, session, &piece, at);
+        at = Instant::now();
+        let (payload, held) = match step {
+            Step::Wait => continue,
+            Step::Head(payload, held) | Step::Whole(payload, held) => (payload, held),
+            Step::Refused { why, .. } => panic!("{why}"),
+        };
+        events.push(RpcInboundEvent {
+            held: Some(held),
+            session_id: session,
+            channel_hash: 0,
+            origin_hash: origin,
+            from_node: caller.node_id(),
+            payload,
+        });
+    }
+    let whole = events.pop().unwrap();
+    (events.pop().expect("its headers came first"), whole)
+}
+
+/// A caller outside the subnets a service takes calls from is refused on the
+/// headers too, whatever else is in order.
+///
+/// RED when only the whole request was looked at: it could have the provider
+/// hold 4 MiB for each call, and refusals of this kind are not counted.
+#[tokio::test]
+async fn a_caller_from_outside_does_not_get_to_send_its_body() {
+    use crate::adapter::net::subnet::{SubnetAuthorityConfig, SubnetRef, TopologySubnetId};
+    let root = EntityKeypair::generate().entity_id().clone();
+    let (caller, server) = connected_pair_with(true, |config| {
+        config.with_subnet_authority(SubnetAuthorityConfig {
+            authority: root.clone(),
+            roots: vec![root.clone()],
+            maximum_grant_lifetime_secs: 3600,
+        })
+    })
+    .await;
+    let org = OrgKeypair::from_bytes([0x42; 32]);
+    let _dir = adopt(&server, &caller, &org).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let inside = SubnetRef {
+        authority: root.clone(),
+        path: TopologySubnetId::new(&[3]),
+    };
+    let serve = server
+        .serve_rpc_from_subnets(
+            "guarded",
+            Arc::new(SizedHandler(calls.clone())),
+            OrgAdmission::OwnerDelegated,
+            vec![inside],
+            Arc::new(|_| true),
+        )
+        .unwrap();
+    // Subscribes the caller to the service's replies.
+    let options = CallOptions::default();
+    let small = caller.call(server.node_id(), "guarded", Bytes::new(), options);
+    small.await.unwrap_err();
+
+    let expires = std::time::SystemTime::now() + Duration::from_secs(20);
+    let (pair, inbound) = ((&*caller, &*server), InboundFragments::default());
+    let (head, _) = guarded_request(pair, &org, &inbound, 7, expires, Instant::now());
+    let pending = caller.rpc_client_pending_arc();
+    let answer = pending.register(7, server.node_id());
+    assert!(serve.inject_inbound_for_test(head));
+    let answer = tokio::time::timeout(Duration::from_secs(5), answer)
+        .await
+        .expect("the call is answered on its headers")
+        .unwrap();
+    assert_eq!(answer.status, RpcStatus::AdmissionDenied);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    caller.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
 /// The whole of a large request can be queued by the time its headers are
 /// refused. If the reason has passed when its turn comes, it still does not
 /// run: its caller was told so, and may have gone to another provider.
 #[tokio::test]
 async fn a_request_refused_on_its_headers_never_runs() {
-    use crate::adapter::net::behavior::{
-        org_admission::CoarseAdmissionReason,
-        org_call::{OrgCallProof, ORG_ADMISSION_HEADER},
-        org_grant::{CapabilityAuthorityId, DispatcherScope, OrgDispatcherGrant},
-    };
-    use crate::adapter::net::cortex::{
-        rpc::fragments::{InboundFragments, Step},
-        RpcInboundEvent, RpcRequestPayload,
-    };
+    use crate::adapter::net::behavior::org_admission::CoarseAdmissionReason;
     let (caller, server) = connected_pair(true).await;
     let org = OrgKeypair::from_bytes([0x42; 32]);
     let _dir = adopt(&server, &caller, &org).await;
@@ -1219,56 +1332,11 @@ async fn a_request_refused_on_its_headers_never_runs() {
     let small = caller.call(server.node_id(), "guarded", Bytes::new(), options);
     small.await.unwrap_err();
 
-    // The headers and the whole of a request that is in order, as the packets
-    // it came in put them together.
-    let me = caller.identity.entity_id().clone();
     let inbound = InboundFragments::default();
-    let session = server.peer_session_id(caller.node_id()).unwrap();
     let request = |call_id: u64| {
-        let mut request = RpcRequestPayload {
-            service: "guarded".into(),
-            deadline_ns: 0,
-            flags: 0,
-            headers: vec![],
-            body: Bytes::from(vec![b'x'; 22_000]),
-        };
         let expires = std::time::SystemTime::now() + Duration::from_secs(20);
-        let expires = expires.duration_since(std::time::UNIX_EPOCH).unwrap();
-        let proof = OrgCallProof::sign_for_call(
-            &caller.identity,
-            OrgMembershipCert::try_issue(&org, me.clone(), 1, 3600).unwrap(),
-            OrgDispatcherGrant::try_issue(&org, me.clone(), DispatcherScope::Any, 3600).unwrap(),
-            None,
-            org.org_id(),
-            org.org_id(),
-            server.identity.entity_id().clone(),
-            call_id,
-            CapabilityAuthorityId::for_tag("nrpc:guarded"),
-            expires.as_nanos() as u64,
-            crate::adapter::net::org_admission_gate::org_request_digest(&request).unwrap(),
-        );
-        let header = (ORG_ADMISSION_HEADER.into(), proof.encode().unwrap());
-        request.headers.push(header);
-        let origin = me.origin_hash();
-        let mut events = Vec::new();
-        for piece in pieces_of(&caller, call_id, &request) {
-            let call = (caller.node_id(), origin, call_id);
-            let (payload, held) = match inbound.accept(call, session, &piece, Instant::now()) {
-                Step::Wait => continue,
-                Step::Head(payload, held) | Step::Whole(payload, held) => (payload, held),
-                Step::Refused { why, .. } => panic!("{why}"),
-            };
-            events.push(RpcInboundEvent {
-                held: Some(held),
-                session_id: session,
-                channel_hash: 0,
-                origin_hash: origin,
-                from_node: caller.node_id(),
-                payload,
-            });
-        }
-        let whole = events.pop().unwrap();
-        (events.pop().expect("its headers came first"), whole)
+        let (pair, now) = ((&*caller, &*server), Instant::now());
+        guarded_request(pair, &org, &inbound, call_id, expires, now)
     };
     let pending = caller.rpc_client_pending_arc();
     let answer = |call_id| {
