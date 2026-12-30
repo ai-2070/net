@@ -1,0 +1,21 @@
+web/src/content/docs/releases/RELEASE_v0.52_THE_CHAIN.md
+  s_778d92749f7a73::t_948e2f0eef659b 88,94,135
+net/crates/net/docs/releases/RELEASE_v0.52_THE_CHAIN.md
+  s_778d92749f7a73::t_948e2f0eef659b 84,90,131
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3ada1a163ad32dc84e5c7bf241d481ae7280be4a",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
