@@ -1,0 +1,60 @@
+net/crates/net/wire/src/session.rs
+  s_778d92749f7a73::t_fe1d67e64724c8 463-464,579,1215-1219
+  s_778d92749f7a73::t_55e6876b1c2f66 1220-1221
+net/crates/net/src/adapter/net/cookie.rs
+  s_778d92749f7a73::t_7db0de3195233d 1-191
+net/crates/net/src/adapter/net/mod.rs
+  s_778d92749f7a73::t_a455f5cbf188e8 668-673,727
+net/crates/net/src/adapter/net/handshake_payload.rs
+  s_778d92749f7a73::t_fe1d67e64724c8 465-467,478,499
+net/crates/net/src/adapter/net/seats.rs
+  s_778d92749f7a73::t_fe1d67e64724c8 77-79,81,86,136-139,152-154,156
+  s_778d92749f7a73::t_f9de461167ec62 1-76,80,82-85,87-135,140-151,155,157-159
+docs/internal/plans/OPEN_MESH_ADMISSION_DESIGN.md
+  s_778d92749f7a73::t_f2835487159c66 119-134,142,150-153
+net/crates/net/src/adapter/net/behavior/capability_entry.rs
+  s_778d92749f7a73::t_e3c6b4022d5a92 1249-1251,1262
+  s_778d92749f7a73::t_123790c2551a34 1297-1302,1502-1503,1525,1546,1629-1632,1661,1685,1713,1814,1834
+net/crates/net/src/adapter/net/publishers.rs
+  s_778d92749f7a73::t_e3c6b4022d5a92 1-180
+net/crates/net/tests/public_stranger.rs
+  s_778d92749f7a73::t_e4bcfa5c7b2d34 282-354
+  s_4acdb2b28c5b7e::t_6120e61df30d44 355-358
+net/crates/net/src/adapter/net/mesh_open_flood_tests.rs
+  s_778d92749f7a73::t_25afb34da752a0 1-57,61,66-83,86-103
+  s_778d92749f7a73::t_a3eaa95f6a6509 58-60,62-65,84-85
+net/crates/net/src/adapter/net/capability_parts.rs
+  s_778d92749f7a73::t_123790c2551a34 226-243,1122-1123,1286-1301,1305,1569,1583-1587,2612-2618,2631-2632
+  s_778d92749f7a73::t_e4bcfa5c7b2d34 1581
+  s_778d92749f7a73::t_61037cbcc22829 2633
+docs/internal/plans/PUBLIC_MESH_JOIN_PLAN.md
+  s_778d92749f7a73::t_f2835487159c66 164,166-181
+net/crates/net/src/adapter/net/carriage.rs
+  s_778d92749f7a73::t_fe1d67e64724c8 158-164
+net/crates/net/sdk/src/mesh.rs
+  s_778d92749f7a73::t_e8339e8cf8e8e1 288-289,337-338,731-747,877-882
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "eb60a5c9ec821596184533495e4fefe5850c7301",
+  "prompts": {},
+  "sessions": {
+    "s_4acdb2b28c5b7e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "80271613-1e22-40d3-b484-5efed8a3b28b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    },
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
