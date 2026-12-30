@@ -4,10 +4,11 @@
 #[path = "fixtures/capability_client.rs"]
 mod client;
 
+use parking_lot::Mutex;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -1227,7 +1228,7 @@ fn serve(first: String) -> (std::net::SocketAddr, Arc<Mutex<String>>) {
             while request.read_line(&mut line).unwrap() > 2 {
                 line.clear();
             }
-            let body = served.lock().unwrap().clone();
+            let body = served.lock().clone();
             let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
             let _ = stream.write_all((head + &body).as_bytes());
         }
@@ -1248,7 +1249,7 @@ fn a_failed_fetch_does_not_choose_another_mesh() {
     let [prod, staging] = ["prod", "staging"].map(|name| format!("http://{at}/{name}#{root}"));
     let joined = fx.node(&["up", "--mesh", &prod, LOCAL[0], LOCAL[1]]);
     fx.json(&["down", "--mesh", "prod"]);
-    *body.lock().unwrap() = "<html>Bad gateway</html>".to_string();
+    *body.lock() = "<html>Bad gateway</html>".to_string();
     for args in [
         &["up", "--mesh", &staging][..],
         &["up", "--mesh", &staging, "--state-dir", &fx.arg("new")],
@@ -1306,7 +1307,7 @@ fn a_member_remembers_where_its_descriptor_moved_to() {
     };
     up(&first);
     up(&moved);
-    *body.lock().unwrap() = "<html>Bad gateway</html>".to_string();
+    *body.lock() = "<html>Bad gateway</html>".to_string();
     up(&moved);
 }
 
