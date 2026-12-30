@@ -43032,6 +43032,7 @@ impl MeshNode {
 
     /// The largest event that shares no more than a packet of its own towards
     /// `node_id`, for a sender that may cut its data where it likes.
+    #[cfg(feature = "dataforts")]
     pub(crate) fn event_that_fits(&self, node_id: u64) -> usize {
         let room = self
             .peers

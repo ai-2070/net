@@ -1,5 +1,6 @@
 """Type stubs for net native module."""
 
+import os
 from typing import Iterator, Optional
 
 class IngestResult:
@@ -1516,7 +1517,7 @@ class NetMesh:
         app: str,
         *,
         profile: Optional[str] = None,
-        state_dir: Optional[Union[str, "os.PathLike[str]"]] = None,
+        state_dir: Optional[Union[str, os.PathLike[str]]] = None,
         bind_addr: Optional[str] = None,
         wait_ms: Optional[int] = None,
     ) -> "NetMesh":

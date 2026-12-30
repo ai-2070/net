@@ -87,7 +87,7 @@ pub extern "C" fn net_org_join_open_mesh(
                 let open_mesh = Box::new(NetOrgOpenMesh { link: joined.link });
                 // SAFETY: neither is NULL, and both are writable by contract.
                 unsafe {
-                    out_node.write(MeshNodeHandle::into_raw(node, configs));
+                    out_node.write(Box::into_raw(Box::new(MeshNodeHandle::new(node, configs))));
                 }
                 // SAFETY: as above.
                 unsafe {

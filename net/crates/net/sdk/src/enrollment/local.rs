@@ -25,14 +25,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use net::adapter::net::behavior::enrollment_storage::StorageError;
+#[cfg(feature = "cortex")]
 use net::adapter::net::behavior::org_authority::OrgAuthorityError;
 
 use super::attach::{HubLink, HubLinkState};
 use super::descriptor::{DescriptorError, MeshDescriptor, DESCRIPTOR_PREFIX, MAX_DESCRIPTOR_BYTES};
-use super::node_state::{self, org_left_marker, NodeStateError, AUTHORITY_SUBDIR};
+use super::node_state::{self, NodeStateError};
+#[cfg(feature = "cortex")]
+use super::node_state::{org_left_marker, AUTHORITY_SUBDIR};
 use super::open_mesh::{OpenMeshError, OpenMeshJoin};
 use crate::identity::{EntityId, Identity};
 use crate::mesh::Mesh;
+#[cfg(feature = "cortex")]
 use crate::org::OrgProvisionError;
 
 /// The join of an open mesh, under a node's state directory.
@@ -475,6 +479,7 @@ pub fn read_descriptor(source: &str) -> Result<String> {
 /// Install the organization membership adopted in `state`, if there is one that
 /// has not ended and was not left. Returns whether the node then belongs to an
 /// organization, which anyone on an open mesh can see.
+#[cfg(feature = "cortex")]
 pub fn install_membership(
     mesh: &Mesh,
     state: &Path,
@@ -612,6 +617,11 @@ impl Mesh {
             .mesh_builder(bind)
             .map_err(|e| connect(e.to_string()))?;
         let mesh = mesh.build().await.map_err(|e| connect(e.to_string()))?;
+        // Without `cortex` the SDK has no organizations: the node joins as
+        // anybody does.
+        #[cfg(not(feature = "cortex"))]
+        let _ = state;
+        #[cfg(feature = "cortex")]
         install_membership(&mesh, &state)
             .map_err(|e| LocalMeshError::State(format!("org authority: {e}")))?;
         mesh.start().map_err(|e| connect(e.to_string()))?;
