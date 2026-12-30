@@ -1,0 +1,31 @@
+web/src/content/docs/releases/RELEASE_v0.52_THE_CHAIN.md
+  s_778d92749f7a73::t_7acc0ebb7be3cd 62
+  s_778d92749f7a73::t_92406eeea8e1e4 52,61
+  s_778d92749f7a73::t_f19ac423ddac62 1-51,53-60,63-168
+docs/data/tiers.yaml
+  s_778d92749f7a73::t_5bcefad7d62f23 111
+web/scripts/sync-releases.mjs
+  s_778d92749f7a73::t_5bcefad7d62f23 123
+net/crates/net/docs/releases/RELEASE_v0.52_THE_CHAIN.md
+  s_778d92749f7a73::t_92406eeea8e1e4 48,57
+  s_778d92749f7a73::t_5bcefad7d62f23 1-47,49-56,59-164
+  s_778d92749f7a73::t_7acc0ebb7be3cd 58
+web/src/docs.order.ts
+  s_778d92749f7a73::t_5bcefad7d62f23 178
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2ac01743f657679dfab0ea903c3e0ef48e49ae5d",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
