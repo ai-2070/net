@@ -76,6 +76,10 @@ change that hangs a test fails by name instead of stalling the run.
 - Two things that sound promising and are not, both measured: optimising
   dependencies with `[profile.dev.package."*"]`, and swapping in a faster
   linker. Neither pays for itself. Don't re-litigate them without new numbers.
+- One dependency is optimised, `curve25519-dalek`, and it does pay. On x86-64
+  its AVX2 code is extremely slow without: a `vehicle` test went from 32 s to
+  4.4 s on the same CI processor. An ARM Mac does not take that path, so it
+  shows nothing there.
 
 ## Working in a loop (humans, and agents especially)
 

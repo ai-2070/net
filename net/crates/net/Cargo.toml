@@ -919,6 +919,13 @@ panic = "unwind"
 opt-level = 0
 debug = "line-tables-only"
 
+# On x86-64 this crate picks AVX2 code, in which every vector instruction is a
+# function call unless it is optimized. That was most of the CPU time of a debug
+# build with many nodes: a `vehicle` test took 32 s on a CI machine, and takes
+# 4.4 s with this. No other dependency came near (TESTS.md).
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
 # Release with debug symbols for profiling
 [profile.release-with-debug]
 inherits = "release"
