@@ -85,12 +85,13 @@ A node now measures what each path takes, also through relays, and cuts anything
 
 A new example, `vehicle`, runs the computers of a BMW G90 and a Mercedes W214 on Net, with parts that sleep, reset and break. These came out of it:
 
-- **`serve_org_from`** accepts calls only from callers attached to a subnet that you name. A node stays in one with `stay_in_subnet`, also after it reconnects. These are in Rust, for unary calls.
+- **`serve_org_from`** accepts calls only from callers attached to a subnet that you name. Others are refused before the body of a large request is taken in. A node stays in a subnet with `stay_in_subnet`, also after it reconnects or renews its credentials. These are in Rust, for unary calls.
 - **Everything works through a relay** that works between neighbours: announcements, streams, heartbeats, and calls of any size.
 - **A node that stops says so,** and calls to it fail at once.
 - **Lost announcements are repaired sooner.** On Linux, one lost packet could hide a service for minutes.
 - **Asking for a channel that does not exist yet** no longer counts as a failed login. It could lock a caller out for 30 seconds.
 - **Clocks may differ by up to 15 seconds** in protected calls and in discovery. A clock that was 20 ms ahead had every protected call refused.
+- **Large protected requests may take their time.** All of one had to arrive within 30 seconds, which for 4 MiB needs about 1.2 Mbit/s. Now its first packet has to come in time, and the rest may take up to five minutes. This holds in the browser too.
 - **`close_stream_gracefully`** in Rust closes a stream once everything on it has arrived.
 
 | Measured on an M1 Max, one run each | Before | After |
@@ -131,6 +132,7 @@ Everything published moves to **0.52.0**: every manifest and pin, the Python bou
 **Rust API**
 
 - `AdmissionDenied` has a new variant, `CallerOutsideSubnets`. Exhaustive matches need an update.
+- `AdmissionContext` has two new public fields, `verified` and `request_began`, and `request_began_ns` in the browser leaf. `AdmissionContext::new` is not affected.
 - `OwnerScope::allows` in `net-mesh-mcp` takes the proven origin of the caller, or `None`.
 - `ReliableStream::DEFAULT_MAX_PENDING` in the wire crate goes from 32 to 1,024, and `set_fragment_group` takes more arguments.
 - New public fields in `MeshNodeConfig` break struct literals: `enable_shared_datagrams`, `max_datagram_bytes`, `find_datagram_size`, `public_psk`, `carry`, `hub_addr`, `sessions_per_source` and `max_sessions`.
