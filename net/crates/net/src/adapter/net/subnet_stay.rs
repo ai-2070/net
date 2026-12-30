@@ -81,6 +81,9 @@ struct AtPeer {
     /// The peer said during a visit that it holds nothing. It may have said so
     /// after the answer that the visit ends with.
     told_out: bool,
+    /// `answer` was that this node is in, and the peer may have dropped it
+    /// since. It counts for calls until the next visit starts.
+    doubted: bool,
 }
 
 impl AtPeer {
@@ -94,6 +97,7 @@ impl AtPeer {
             next: Some(now),
             held: Vec::new(),
             told_out: false,
+            doubted: false,
         }
     }
 
@@ -103,6 +107,13 @@ impl AtPeer {
         self.failures = 0;
         self.next = Some(now);
         self.told_out = false;
+        self.doubted = false;
+    }
+
+    /// Visit the peer again, soon.
+    fn look_again(&mut self, now: Instant) {
+        let earliest = self.asked.map_or(now, |asked| asked + AGAIN_AT_MOST_EVERY);
+        self.next = Some(self.next.unwrap_or(earliest).min(earliest).max(now));
     }
 
     /// What an attempt to get into `subnet` says about where this node is.
@@ -209,6 +220,9 @@ impl State {
                     room -= 1;
                     at.busy = true;
                     at.asked = Some(now);
+                    if std::mem::take(&mut at.doubted) {
+                        at.answer = None;
+                    }
                     let wanted = self.wanted.clone();
                     let stays = wanted.as_ref().map(|wanted| &wanted.subnet);
                     let leave = at.held.iter().filter(|held| Some(*held) != stays);
@@ -245,9 +259,10 @@ impl State {
             // with the session.
             self.at.remove(&visit.peer);
         } else if let Some(answer) = visited.answer {
+            at.doubted = at.told_out && answer.is_ok();
             at.answered(answer, now);
             if std::mem::take(&mut at.told_out) {
-                self.ask_again(visit.peer, now);
+                at.look_again(now);
             }
         }
     }
@@ -268,9 +283,18 @@ impl State {
                 at.told_out = true;
                 return;
             }
-            let earliest = at.asked.map_or(now, |asked| asked + AGAIN_AT_MOST_EVERY);
             at.answer = None;
-            at.next = Some(at.next.unwrap_or(earliest).min(earliest).max(now));
+            at.doubted = false;
+            at.look_again(now);
+        }
+    }
+
+    /// Whether `peer` may give an answer on `session` before `until`.
+    fn may_answer(&self, peer: u64, session: u64, until: Instant) -> bool {
+        match self.at.get(&peer).filter(|at| at.session == session) {
+            Some(at) => at.busy || at.next.is_some_and(|next| next <= until),
+            // A new session: the visit is about to start.
+            None => true,
         }
     }
 }
@@ -360,10 +384,11 @@ impl SubnetStay {
         }
     }
 
-    fn answer(&self, peer: u64, session: u64) -> Option<Result<(), SubnetAdmissionError>> {
+    /// The last answer of `peer`, and whether it is doubted.
+    fn answer(&self, peer: u64, session: u64) -> Option<(Result<(), SubnetAdmissionError>, bool)> {
         let state = self.state.lock();
         let at = state.at.get(&peer).filter(|at| at.session == session)?;
-        at.answer.clone()
+        at.answer.clone().map(|answer| (answer, at.doubted))
     }
 }
 
@@ -399,18 +424,26 @@ impl MeshNode {
         within: Duration,
     ) -> Result<(), SubnetAdmissionError> {
         use SubnetAdmissionError::Timeout;
-        self.subnet_answer(peer, within, is_final)
+        let ends = |answer: &_, doubted| !doubted && is_final(answer);
+        self.subnet_answer(peer, within, ends)
             .await
             .unwrap_or(Err(Timeout))
     }
 
     /// Before a protected call: if this node is just attaching at `peer`,
-    /// give that the time it needs. Whatever comes of it, the call goes ahead.
+    /// give that the time it needs. Whatever comes of it, the call goes ahead,
+    /// and at once if nothing can come of it in time.
     /// A browser is never asked, so there is nothing to wait for.
     pub(in crate::adapter::net) async fn settle_in_subnet(&self, peer: u64, within: Duration) {
         if self.subnet_stay.is_on() && self.peers.get(&peer).is_some_and(|p| p.is_native()) {
             let within = within.min(CALL_WAITS);
-            let _ = self.subnet_answer(peer, within, |_| true).await;
+            let until = Instant::now() + within;
+            let can_come = self.peer_session_id(peer).is_some_and(|session| {
+                (self.subnet_stay.state.lock()).may_answer(peer, session, until)
+            });
+            if can_come {
+                let _ = self.subnet_answer(peer, within, |_, _| true).await;
+            }
         }
     }
 
@@ -418,7 +451,7 @@ impl MeshNode {
         &self,
         peer: u64,
         within: Duration,
-        ends: impl Fn(&Result<(), SubnetAdmissionError>) -> bool,
+        ends: impl Fn(&Result<(), SubnetAdmissionError>, bool) -> bool,
     ) -> Option<Result<(), SubnetAdmissionError>> {
         let mut changed = None;
         let until = tokio::time::Instant::now() + within;
@@ -431,7 +464,7 @@ impl MeshNode {
                 return Some(Err(SubnetAdmissionError::NoSession));
             };
             let answer = self.subnet_stay.answer(peer, session);
-            if let Some(answer) = answer.filter(|answer| ends(answer)) {
+            if let Some((answer, _)) = answer.filter(|(answer, doubted)| ends(answer, *doubted)) {
                 return Some(answer);
             }
             // Listen first, then look again: an answer in between counts.
@@ -712,6 +745,43 @@ mod tests {
         node.wants(None);
         let visit = node.next().expect("is still there");
         assert_eq!(does(&visit), (vec![subnet(1)], None));
+    }
+
+    /// The peer's word that it holds nothing may be older than its answer.
+    /// Until this node asks again, calls go by the answer.
+    ///
+    /// RED when the answer was dropped at once: for up to a second every call
+    /// waited for a visit that had not started.
+    #[test]
+    fn a_call_does_not_wait_for_a_visit_that_is_not_due() {
+        let answer = |node: &Node| node.state.at[&PEER].answer.clone();
+        let soon = |node: &Node| {
+            let until = node.now + CALL_WAITS;
+            node.state.may_answer(PEER, node.sessions[&PEER], until)
+        };
+        let mut node = Node::new();
+        node.wants(wish(1));
+        assert!(soon(&node), "before the first visit");
+        let visit = node.next().expect("asks");
+        assert!(soon(&node), "during it");
+        node.state.ask_again(PEER, node.now);
+        node.ends(&visit, Some(Ok(())));
+        assert!(matches!(answer(&node), Some(Ok(()))), "it was let in");
+        assert!(node.state.at[&PEER].doubted, "but asks again");
+        assert!(node.next().is_none(), "later");
+
+        node.now += AGAIN_AT_MOST_EVERY;
+        let visit = node.next().expect("asks again");
+        assert!(answer(&node).is_none() && soon(&node), "calls wait for it");
+        node.ends(&visit, Some(Ok(())));
+        assert!(!node.state.at[&PEER].doubted);
+
+        // Told so while nothing is under way, it is out. A call waits only if
+        // the visit starts while it does.
+        node.state.ask_again(PEER, node.now);
+        assert!(answer(&node).is_none() && !soon(&node));
+        node.now += AGAIN_AT_MOST_EVERY - CALL_WAITS;
+        assert!(soon(&node));
     }
 
     #[test]
