@@ -55103,9 +55103,16 @@ impl MeshNode {
     fn asks_too_much(from_node: u64, ctx: &DispatchCtx) -> bool {
         let entry = ctx.auth_failures.get(&from_node);
         entry.is_some_and(|entry| {
-            let limit = f64::from(ctx.max_auth_failures_per_window) * ABSENT_PER_FAILURE;
+            let limit = Self::absent_channel_limit(ctx);
             Self::absent_channels(&entry, std::time::Instant::now(), ctx) > limit - 1.0
         })
+    }
+
+    /// How many channels that are not there a peer may ask for at once, and
+    /// per window from then on. A limit of 0 failures is as one of 1, as it is
+    /// for the failures themselves: nothing would ever wear off.
+    fn absent_channel_limit(ctx: &DispatchCtx) -> f64 {
+        f64::from(ctx.max_auth_failures_per_window.max(1)) * ABSENT_PER_FAILURE
     }
 
     /// What is left at `now` of the asks for channels that are not there.
@@ -55117,7 +55124,7 @@ impl MeshNode {
         let Some((count, at)) = entry.absent else {
             return 0.0;
         };
-        let limit = f64::from(ctx.max_auth_failures_per_window) * ABSENT_PER_FAILURE;
+        let limit = Self::absent_channel_limit(ctx);
         let window = ctx.auth_failure_window.as_secs_f64();
         let passed = now.saturating_duration_since(at).as_secs_f64();
         // Without a window, everything has worn off (and not NaN).

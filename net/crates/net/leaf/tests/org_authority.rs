@@ -27,7 +27,8 @@ use bytes::Bytes;
 
 use net_leaf::identity::{hex_lower, unhex, EntityKeypair};
 use net_leaf::org::admission::{
-    verify_org_admission, AdmissionContext, AdmissionDenied, CoarseAdmissionReason, OrgAdmission,
+    precheck_org_admission, verify_org_admission, AdmissionContext, AdmissionDenied,
+    CoarseAdmissionReason, OrgAdmission,
 };
 use net_leaf::org::cert::{OrgError, OrgId, OrgKeypair, OrgMembershipCert, OrgRevocationBundle};
 use net_leaf::org::digest::org_request_digest;
@@ -44,6 +45,7 @@ use net_leaf::org::replay::{
     AdmissionReplayConfig, AdmissionReplayGuard, ReplayOutcome, ReplayPrincipal,
 };
 use net_leaf::org::revocation::RevocationFacts;
+use net_leaf::org::MAX_TOKEN_CLOCK_SKEW_SECS;
 use net_leaf::rpc_wire::RpcRequestPayload;
 
 // ---------------------------------------------------------------------------
@@ -986,6 +988,47 @@ fn replayed_call_id_is_refused_as_replay() {
     )
     .unwrap_err();
     assert_eq!(err, AdmissionDenied::Replay);
+}
+
+/// The proof of a large request is held against the moment its first packet
+/// came. That opens no second use of it: nothing is admitted once the replay
+/// guard may have forgotten the call.
+#[test]
+fn a_large_request_is_judged_by_when_it_began_and_runs_once() {
+    let digest = org_request_digest(&request()).unwrap();
+    let (caller_id, provider_id) = (caller_id(), provider_id());
+    let facts = RevocationFacts::default();
+    let guard = AdmissionReplayGuard::with_defaults();
+    let header = same_org_proof(digest, 7, NOW_NS).encode().unwrap();
+    // `secs` after the proof expired, for a request that took `took` seconds.
+    let admit = |secs: u64, took: u64| {
+        let now_ns = NOW_NS + secs * 1_000_000_000;
+        let ctx = unary_ctx(
+            OrgAdmission::OwnerDelegated,
+            &caller_id,
+            &provider_id,
+            owner().org_id(),
+            7,
+            digest,
+            &facts,
+        )
+        .with_request_began(Some(now_ns - took * 1_000_000_000));
+        let (now_ms, headers) = (NOW_MONO_MS + secs * 1_000, [header.as_slice()]);
+        let early = precheck_org_admission(&ctx, &headers, now_ns);
+        let out = verify_org_admission(&ctx, &headers, &guard, now_ns, now_ms, || true, |_| true);
+        assert!(
+            early.is_ok() || out.is_err(),
+            "refused early, then admitted"
+        );
+        out.map(|_| ())
+    };
+    assert_eq!(admit(10, 10), Err(AdmissionDenied::ProofExpired));
+    assert_eq!(admit(10, 15), Ok(()), "it began in time");
+    let kept = MAX_TOKEN_CLOCK_SKEW_SECS;
+    assert_eq!(admit(kept - 1, kept + 10), Err(AdmissionDenied::Replay));
+    for late in [kept, kept + 1] {
+        assert_eq!(admit(late, late + 10), Err(AdmissionDenied::ProofExpired));
+    }
 }
 
 #[test]

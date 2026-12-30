@@ -845,6 +845,50 @@ async fn nobody_tries_channel_names_without_end() {
     }
 }
 
+/// With no failure allowed at all, a refusal still costs a peer the throttle
+/// and no more, and so does asking for a channel that is not there.
+///
+/// RED when the allowance for absent channels was a multiple of zero: one
+/// refusal of either kind locked the peer out until the node restarted.
+#[tokio::test]
+async fn a_limit_of_zero_locks_nobody_out_for_good() {
+    use net::adapter::net::behavior::capability::CapabilityFilter;
+
+    let (window, throttle) = (Duration::from_secs(10), Duration::from_millis(300));
+    let cfg = test_config().with_auth_failure_limit(0, window, throttle);
+    let a = build_node_with_cfg(cfg).await;
+    let gated = ChannelConfig::new(ChannelId::new(ChannelName::new("auth/gated").unwrap()));
+    let gated = gated.with_subscribe_caps(CapabilityFilter::new().require_tag("gpu"));
+    a.registry.insert(gated);
+    let open = ChannelId::new(ChannelName::new("auth/open").unwrap());
+    a.registry.insert(ChannelConfig::new(open));
+
+    for (first, answer) in [
+        ("auth/gated", "Unauthorized"),
+        ("auth/absent", "UnknownChannel"),
+    ] {
+        let b = build_node().await;
+        handshake(&a.mesh, &b.mesh).await;
+        let ask = |name: &str| {
+            let channel = ChannelName::new(name).unwrap();
+            b.mesh.subscribe_channel(a.mesh.node_id(), channel)
+        };
+        let refused = ask(first).await.expect_err("not for it").to_string();
+        assert!(refused.contains(answer), "got {refused}");
+        if first == "auth/gated" {
+            let refused = ask("auth/open").await.expect_err("none is allowed");
+            assert!(refused.to_string().contains("RateLimited"), "{refused}");
+        }
+        let began = std::time::Instant::now();
+        while let Err(refused) = ask("auth/open").await {
+            assert!(refused.to_string().contains("RateLimited"), "{refused}");
+            let waited = began.elapsed();
+            assert!(waited < Duration::from_secs(3), "locked out by {first}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
 // ============================================================================
 // Config robustness — regression for a cubic-flagged panic
 // ============================================================================

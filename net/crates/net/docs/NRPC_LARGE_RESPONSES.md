@@ -61,15 +61,17 @@ A browser that has not enrolled may not send fragments to an anchor.
 
 A caller is admitted over the whole request, since its signature covers the
 body. Until then it could make a provider hold up to 4 MiB, so a provider also
-checks the credentials once the request's headers are in: membership, grants,
-revocation, expiry and the rate limit. A caller refused there is told at once,
-and the rest of its request is ignored. This early check only refuses. It takes
+checks the credentials once the request's headers are in: the caller's subnet
+where the service names some, membership, grants, revocation, expiry and the rate
+limit. A caller refused there is told at once, and the rest of its request is
+ignored. This early check only refuses. It takes
 no replay slot, checks no call signature and starts nothing; the full admission
 still runs, against the authority and the revocations of that moment.
 
-A proof is valid for at most 30 seconds, so a large request has to arrive within
-that time. For 4 MiB this takes about 1.2 Mbit/s. A browser leaf that
-serves makes the same early check.
+A proof is valid for at most 30 seconds, and the SDK makes it valid for 15. It has
+to be valid when the first packet of a request arrives. The rest may take longer,
+until 5 minutes after the proof expired: that is as long as a provider remembers
+the calls it has answered. A browser leaf that serves makes the same early check.
 
 ## Sending
 

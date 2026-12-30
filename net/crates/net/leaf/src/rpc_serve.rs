@@ -663,8 +663,10 @@ impl ServeRegistry {
     /// empty body.
     ///
     /// `Some` is a refusal, already answered; the caller drops what it holds.
-    /// `None` admits nothing: [`Self::on_request`] decides over the whole
-    /// request, against the facts of that time.
+    /// `None` admits nothing: [`Self::on_request_that_began`] decides over the
+    /// whole request, against the facts of that time. `began_unix_ns` is when
+    /// its first packet came, as there.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_request_head(
         &mut self,
         from: &ServePeer,
@@ -672,6 +674,7 @@ impl ServeRegistry {
         call_id: u64,
         head: &RpcRequestPayload,
         now_unix_ns: u64,
+        began_unix_ns: u64,
         admission: &ServeAdmission<'_>,
     ) -> Option<OpenOutcome> {
         let now_mono_ms = now_unix_ns / 1_000_000;
@@ -691,7 +694,8 @@ impl ServeRegistry {
             head.flags,
             [0; 32],
             admission,
-        );
+        )
+        .with_request_began(Some(began_unix_ns));
         precheck_org_admission(&ctx, &proof_headers(head), now_unix_ns)
             .err()
             .map(|reason| self.refuse_denied(from, served_service, call_id, now_mono_ms, reason))
@@ -711,6 +715,30 @@ impl ServeRegistry {
         call_id: u64,
         payload: RpcRequestPayload,
         now_unix_ns: u64,
+        admission: &ServeAdmission<'_>,
+    ) -> OpenOutcome {
+        self.on_request_that_began(
+            from,
+            served_service,
+            call_id,
+            payload,
+            now_unix_ns,
+            None,
+            admission,
+        )
+    }
+
+    /// [`Self::on_request`] for one that came in several packets, the first of
+    /// them at `began_unix_ns`. Its proof has to be good at that moment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_request_that_began(
+        &mut self,
+        from: &ServePeer,
+        served_service: &str,
+        call_id: u64,
+        payload: RpcRequestPayload,
+        now_unix_ns: u64,
+        began_unix_ns: Option<u64>,
         admission: &ServeAdmission<'_>,
     ) -> OpenOutcome {
         // One supplied clock for the whole admission: the paired
@@ -756,7 +784,8 @@ impl ServeRegistry {
             flags,
             request_digest,
             admission,
-        );
+        )
+        .with_request_began(began_unix_ns);
         let epoch_at_reserve = admission.facts.epoch;
         let poisoned_at_reserve = admission.facts.poisoned;
         let policy = opts.policy.clone();

@@ -107,6 +107,8 @@ struct Partial {
     peer: NodeId,
     assembly: Assembly,
     total: usize,
+    /// When its first fragment came.
+    began: Instant,
     last: Instant,
     /// A request whose headers have not been looked at yet.
     wants_head: bool,
@@ -118,10 +120,11 @@ pub(crate) enum Arrival {
     /// More is to come, or it belongs to a frame that was given up.
     Wait,
     /// The headers of a request whose body is still arriving, with an empty
-    /// body: time to refuse the caller, and then [`Arriving::drop_call`].
-    Head(RpcRequestPayload),
-    /// The whole frame.
-    Whole(Bytes),
+    /// body: time to refuse the caller, and then [`Arriving::drop_call`]. Also
+    /// when its first fragment came.
+    Head(RpcRequestPayload, Instant),
+    /// The whole frame, and when its first fragment came.
+    Whole(Bytes, Instant),
     /// The frame is dropped, and its call cannot go on.
     Refused {
         /// Whether there was no room, rather than something wrong.
@@ -194,6 +197,7 @@ impl Arriving {
                 peer,
                 assembly,
                 total,
+                began: now,
                 last: now,
                 wants_head: header.dispatch == DISPATCH_RPC_REQUEST,
             };
@@ -204,7 +208,7 @@ impl Arriving {
         };
         if partial.assembly.is_complete() {
             return match self.frames.remove(&key) {
-                Some(partial) => Arrival::Whole(partial.assembly.into_frame()),
+                Some(partial) => Arrival::Whole(partial.assembly.into_frame(), partial.began),
                 None => Arrival::Wait,
             };
         }
@@ -215,7 +219,7 @@ impl Arriving {
             Ok(None) => Arrival::Wait,
             Ok(Some(head)) => {
                 partial.wants_head = false;
-                Arrival::Head(head)
+                Arrival::Head(head, partial.began)
             }
             Err(_) => {
                 self.frames.remove(&key);
@@ -280,7 +284,7 @@ mod tests {
             assert_eq!(arriving.accept(7, KEY, true, piece, now), Arrival::Wait);
         }
         let last = arriving.accept(7, KEY, true, &pieces[2], now);
-        assert_eq!(last, Arrival::Whole(whole));
+        assert_eq!(last, Arrival::Whole(whole, now));
         assert_eq!(arriving.len(), 0);
     }
 
