@@ -239,6 +239,12 @@ pub struct NetSocket {
     whole: super::whole::Whole,
 }
 
+/// How long a node waits for its port when something else still holds it, and
+/// how often it looks. Long enough for a node that shut down in this process,
+/// short enough that a real conflict is reported at once.
+const PORT_FREE_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
+const PORT_LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(2);
+
 impl NetSocket {
     /// Create a new Net socket bound to the given address with default (production) buffer sizes.
     pub async fn new(bind_addr: SocketAddr) -> io::Result<Self> {
@@ -285,7 +291,23 @@ impl NetSocket {
         // because the language bindings hold its serve registrations until
         // shutdown (CODE_REVIEW_2026_10_28 AIB-7). Same kind, so callers
         // matching on `AddrInUse` are unaffected.
-        socket2.bind(&bind_addr.into()).map_err(|e| {
+        //
+        // First give a node that has just shut down the moment it needs: its
+        // services let go of the socket a millisecond or two after it is
+        // dropped, and its successor may be quicker than that.
+        let give_up = tokio::time::Instant::now() + PORT_FREE_WITHIN;
+        let bound = loop {
+            match socket2.bind(&bind_addr.into()) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::AddrInUse
+                        && tokio::time::Instant::now() < give_up =>
+                {
+                    tokio::time::sleep(PORT_LOOK_AGAIN).await;
+                }
+                bound => break bound,
+            }
+        };
+        bound.map_err(|e| {
             if e.kind() == io::ErrorKind::AddrInUse {
                 io::Error::new(
                     io::ErrorKind::AddrInUse,
@@ -1375,6 +1397,22 @@ mod tests {
         test_socket(addr)
             .await
             .expect("the port is free once its node lets go of it");
+    }
+
+    /// A node that restarts on its port waits for the last one to let go.
+    ///
+    /// RED against a single try: the vehicle example restarted fourteen nodes
+    /// one after another, and on Linux one of them found its port taken.
+    #[tokio::test]
+    async fn a_successor_waits_for_the_port_of_the_last_node() {
+        let first = test_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = first.local_addr();
+        let lets_go = tokio::spawn(async move {
+            tokio::time::sleep(PORT_FREE_WITHIN / 10).await;
+            drop(first);
+        });
+        test_socket(addr).await.expect("it was freed in time");
+        lets_go.await.unwrap();
     }
 
     #[tokio::test]
