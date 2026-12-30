@@ -1,0 +1,27 @@
+.github/workflows/measure.yml
+  s_778d92749f7a73::t_f06e836dc19f2b 1,8-9,11,15,24-30
+TESTS.md
+  s_778d92749f7a73::t_5b27ce8b862ed5 79-82
+net/crates/net/Cargo.toml
+  s_778d92749f7a73::t_5d3d1ac5e474ec 922-928
+net/crates/net/docs/releases/RELEASE_v0.52_THE_CHAIN.md
+  s_778d92749f7a73::t_516cdf363b1e77 87
+net/crates/net/src/adapter/net/transport.rs
+  s_778d92749f7a73::t_5a33ba38900d36 242-247,294-310,1402-1417
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cb4228f422a92fc90e36ee059b81ca928cb507f6",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
