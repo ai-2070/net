@@ -122,6 +122,10 @@ Approved the same day, after review of the first draft of §7 and §8:
 9. **Capability targets are exact names or prefixes only.** Provable and boring
    beats expressive and unprovable. (§8)
 10. **The forward creates child tokens.** Holders do not make them offline. (§8)
+11. **The longest certificate a forward accepts is set per organization**, 30 days by
+    default. (§7)
+12. **The renewal warning is loud and early**: from day 20 of 30, as the first item
+    an operator sees, not a log line on day 29. (§7)
 
 "Forward" and "adapter" name the same process in this plan.
 
@@ -571,12 +575,26 @@ Mechanism (decision 8), with no change to the core:
    `src/adapter/net/behavior/org_grant.rs:72`, read at `3ada1a163`). That bounds
    what a revived identity can call, but not its membership or what it can serve.
    The forward therefore refuses to host an identity whose certificate is valid for
-   longer than a set maximum. Proposed: 30 days, so that one signing session renews
-   certificates and grants together. G3 sets the number.
+   longer than a maximum that each organization sets (decision 11). The default is 30
+   days, so that one signing session renews certificates and grants together. The
+   value belongs in the signed roster, so that changing it takes the organization
+   root and not only access to the forward. A higher value widens the time in which a
+   stolen copy is useful, and the docs must say so.
 
 The cost of short certificates is that the organization root has to sign renewals
 at least that often. If a renewal is missed, the deployment's sessions end when its
-certificate does. The forward must warn well before that.
+certificate does.
+
+**The renewal warning** (decision 12) is part of the contract, not a log message:
+
+- It starts when two thirds of the lifetime have passed: day 20 of 30, and in
+  proportion where the organization set another maximum. Grants get the same
+  warning, since a 7-day grant runs out long before the certificate.
+- It is the first item in the forward's status output and is in its health report, so
+  that monitoring can alert on it. Every lease renewal also returns it, which puts it
+  in front of the deployment automation.
+- It names the deployment, what expires and when, and the command that renews it.
+- It stays until the renewed certificate or grant is installed. Nobody can dismiss it.
 
 **What "instantly" means.** At the forward, revoking a token or stopping the
 process takes effect at once. On other nodes a kill takes effect when each has
@@ -749,8 +767,8 @@ asynchronous invocation retries on its own; and request and response bounds
 must sit inside the platform's synchronous payload limit.
 
 **Added 2026-12-30.** Stage 0 also freezes the scope grammar, the bearer token
-type (§8), the lease lengths (§2), and the formats of the roster and kill bundle and
-the longest certificate the forward accepts (§7).
+type (§8), the lease lengths (§2), and the formats of the roster (with the
+certificate maximum) and of the kill bundle (§7).
 
 ### Stage 1 — Portable contract and npm client
 
@@ -789,7 +807,9 @@ is refused at registration, at update and at delivery; the forward refuses an
 identity that is not on the roster or whose certificate is valid for too long; and
 after a kill, every identity on the roster
 is refused by the organization's nodes **even when it is started again from a copy
-of the forward's state**.
+of the forward's state**. The renewal warning appears in all three places at two
+thirds of a lifetime, with a default and with a changed maximum, and goes away only
+once the renewal is installed.
 
 **Withdrawal and revocation bounds to build on (read at `a49b58e3a`).** The
 named bounds should be composed from what the org plane already does, not a
@@ -892,6 +912,7 @@ commit, tag, push, provision paid resources or publish on its own.
 | Leases | A renewed registration stays callable while the function is scaled to zero | An expired one is withdrawn; a late renewal does not revive it |
 | Quota | A token within its limits is served | Many children together cannot exceed the limit of any ancestor; a refused request charges nobody |
 | Breaker | A restart brings the same identities back | After a kill, no hosted identity is accepted, not even from a copy of the state directory |
+| Renewal warning | From two thirds of a certificate's or grant's lifetime it is the first item in status, and is in the health report and the lease renewal reply | A deployment never loses its sessions to expiry without that warning having been up; the warning cannot be dismissed |
 | Lifecycle | Update/withdraw/restart has defined bounded effects | Late completion/update cannot revive withdrawn registration |
 | Retry safety | One execution, successful result; known refusal remains typed | Lost response returns unknown outcome without executing a different target |
 | Latency | Valid comparable fresh observations influence eligible ranking | Unknown/stale not zero; gateway ping alone cannot impersonate service timing |
@@ -936,7 +957,7 @@ per probe; docs-only planning requires no Cargo build.
 |---|---|---|
 | G1 | Caller authority, provider identity/representation, signed or delegated HTTP-to-mesh binding. **Approved 2026-12-30 (§3): custodial per-deployment identities hosted by the adapter, with a shared identity for simple callers only** | Any production bridge or security claim |
 | G2 | First platform, supported runtime, endpoint auth and invocation mode. AWS Lambda remains the candidate; synchronous invocation only (§6); workload key vs platform-native identity | Platform wrapper and hosted acceptance; not a portable contract draft |
-| G3 | Exact HTTP schema/bounds, registration persistence, target-org selection seam; dispatcher scope per deployment (`Exact` per capability vs `Any`); workload-request replay window across adapter restart; supported deployments per adapter; scope encoding, bearer token format and maximum lifetime, quota counters across restart (§8); lease lengths (§2); roster and kill-bundle format, longest certificate for a hosted identity (§7) | Public exports, registry and request execution |
+| G3 | Exact HTTP schema/bounds, registration persistence, target-org selection seam; dispatcher scope per deployment (`Exact` per capability vs `Any`); workload-request replay window across adapter restart; supported deployments per adapter; scope encoding, bearer token format and maximum lifetime, quota counters across restart (§8); lease lengths (§2); roster and kill-bundle format, including the per-organization certificate maximum (§7) | Public exports, registry and request execution |
 | G4 | Latency observation/ranking seam and unknown fallback | Latency-selection claim; not basic fallback-only invocation |
 | G5 | Hosted account/resource/cost approval and secret provisioning | Cloud deployment/hosted tests, never satisfied by publishing credentials in a report |
 
@@ -1013,3 +1034,8 @@ bounded; do not convert every optional follow-on into a prerequisite.
   hosted identities, because the 365-day default would leave expiry of little use as
   the passive kill. The 30 days are a proposal for G3. Documentation only; no build,
   test or proof was run.
+- 2026-12-30 owner riders: the certificate maximum is set per organization, 30 days
+  by default, which settles the number the entry above left to G3; and the renewal
+  warning starts at day 20 of 30 and comes first in status. Proposed here: the
+  maximum is stored in the signed roster, the warning scales to two thirds of any
+  lifetime, and it covers grants too. Documentation only.
