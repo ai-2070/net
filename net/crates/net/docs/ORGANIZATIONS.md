@@ -369,8 +369,9 @@ signature of the call, and again just before it records the call. So a caller is
 out as soon as its subnet credentials expire or are revoked. A floor for a whole
 scope, or a new topology epoch, drops every attachment under that authority; the
 provider tells those members, and the ones it is not about are back within about a
-second. Naming another subnet leaves the first one, also where the new one is
-refused, and `mesh.leave_subnet()` leaves for good. The service stays
+second. A floor for one member drops that member's attachment and tells it, so one
+that was given newer credentials before is back as soon. Naming another subnet
+leaves the first one, also where the new one is refused, and `mesh.leave_subnet()` leaves for good. The service stays
 discoverable from outside, and a refusal is the same coarse `Denied` as any
 other.
 

@@ -302,6 +302,10 @@ impl SubnetContextStore {
     /// right the context holds). Every other peer's context — every
     /// sibling — is left exactly as it was: no re-admission, no churn.
     /// Returns how many were dropped.
+    ///
+    /// A context made with credentials above the floor is dropped as well:
+    /// presenting them again decides that exactly. So the subject has to be
+    /// told, as after the other invalidations, or it never presents them.
     pub fn invalidate_subject(
         &self,
         authority: &EntityId,
@@ -319,7 +323,7 @@ impl SubnetContextStore {
                     c.rights,
                 )
         });
-        self.remove_sampled(stale)
+        self.drop_and_note(stale)
     }
 
     /// Drop contexts minted under a superseded topology epoch.
@@ -340,9 +344,9 @@ impl SubnetContextStore {
         dropped
     }
 
-    /// The peers whose context was dropped with everybody's since the last
-    /// call. They do not know, and one that the revocation was not about can
-    /// come back at once.
+    /// The peers whose context an invalidation dropped since the last call.
+    /// They do not know, and one that the revocation was not about, or that has
+    /// newer credentials, can come back at once.
     pub(crate) fn take_dropped(&self) -> Vec<u64> {
         std::mem::take(&mut self.dropped.lock())
     }

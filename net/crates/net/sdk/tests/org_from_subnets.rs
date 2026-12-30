@@ -312,6 +312,10 @@ async fn a_service_nobody_could_call_is_not_served() {
 
 /// The member's word where it is, as the root signed it.
 fn credentials(root: &EntityKeypair, member: &Member, path: &[u8]) -> Vec<u8> {
+    credentials_of(1, root, member, path)
+}
+
+fn credentials_of(generation: u32, root: &EntityKeypair, member: &Member, path: &[u8]) -> Vec<u8> {
     let grant = SubnetGrant::try_issue(
         root,
         root.entity_id().clone(),
@@ -319,7 +323,7 @@ fn credentials(root: &EntityKeypair, member: &Member, path: &[u8]) -> Vec<u8> {
         0,
         member.mesh.node().entity_id().clone(),
         SubnetRights::ATTACH,
-        1,
+        generation,
         unix_now_secs() - 60,
         HOUR,
     );
@@ -527,6 +531,65 @@ async fn a_revocation_locks_out_only_whom_it_is_about() {
     let at = provider.node_id();
     let now = [&spared, &meant].map(|member| member.mesh.node().peer_session_id(at));
     assert_eq!(sessions, now, "nobody reconnected");
+}
+
+/// Credentials are renewed first and the old ones revoked then. The floor drops
+/// the attachment made with the new ones as well, and the node comes back with
+/// them on the same session.
+///
+/// RED before the provider told it: it was refused until it reconnected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_what_a_node_has_replaced_does_not_lock_it_out() {
+    let org = Org::new();
+    let provider = org.member(1).await.mesh;
+    let (_served, _) = serve(&provider, vec![org.at(DYNAMICS)]);
+    let member = org.member(2).await;
+    join(&member, &provider).await;
+    let (at, id) = (provider.node_id(), member.mesh.node_id());
+    let renewed = credentials_of(2, &org.subnets, &member, DYNAMICS);
+    let stays = member.mesh.stay_in_subnet(&renewed, org.at(DYNAMICS));
+    stays.expect("well formed");
+    member.mesh.wait_in_subnet(at, WAIT).await.expect("inside");
+    let session = member.mesh.node().peer_session_id(at);
+
+    let revoke = |generation, revision| {
+        let subject = member.mesh.node().entity_id().clone();
+        let (rights, now) = (SubnetRights::ATTACH, unix_now_secs());
+        let scope = org.at(DYNAMICS);
+        let floor = SubnetSubjectFloor::try_issue(
+            &org.subnets,
+            scope,
+            0,
+            subject,
+            rights,
+            generation,
+            revision,
+            now,
+        );
+        let floor = floor.expect("a floor");
+        assert!((provider.node().apply_subnet_subject_floor(&floor)).expect("applied"));
+    };
+    revoke(2, 1);
+    let until = Instant::now() + WAIT;
+    while provider.node().subnet_context_for(id).is_none() {
+        assert!(Instant::now() < until, "locked out");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(call(&member).await.expect("inside again"), 2);
+    assert_eq!(member.mesh.node().peer_session_id(at), session);
+
+    // It is told that these are gone too, and does not get in with them.
+    revoke(3, 2);
+    let refused = async {
+        while !matches!(
+            member.mesh.wait_in_subnet(at, WAIT).await,
+            Err(SubnetAdmissionError::Refused(_))
+        ) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    (tokio::time::timeout(WAIT, refused).await).expect("it learns of it");
+    assert!(is_refused(&member).await, "revoked");
 }
 
 /// A call that waits for the attachment ends when it is cancelled.
