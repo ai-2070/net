@@ -213,7 +213,7 @@ async fn a_window_too_small_for_pieces_gets_the_event_whole() {
     let (a, b) = pair(&wire).await;
     let inbox = b.open_stream_inbox(STREAM, 4_096).expect("inbox");
     let reliable = StreamConfig::new().with_reliability(Reliability::Reliable);
-    let small = reliable.clone().with_window_bytes(8_300);
+    let small = reliable.with_window_bytes(8_300);
     let _first = a.open_stream(b.node_id(), STREAM, small).expect("open");
     let second = a.open_stream(b.node_id(), STREAM, reliable).expect("open");
     let sent = [event(1, 8_104)];

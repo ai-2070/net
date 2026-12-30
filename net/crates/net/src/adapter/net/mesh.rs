@@ -80324,8 +80324,25 @@ mod protected_forward_allocation_pins {
             "dispatch_packet must not await send_datagram on a forwarding path — \
              it carries a send deadline, which is a bounded wait, not a drop",
         );
+        // The relay's egress is a function of its own, which is held to the same.
         assert!(
-            body.contains(&format!("try_send{}", "(")),
+            body.contains(&format!("relay_onwards{}", "(")),
+            "the relay must forward through relay_onwards, which is checked below",
+        );
+        let start = src
+            .find("\nfn relay_onwards(")
+            .expect("relay_onwards must exist in mesh.rs, and not be async");
+        let egress = &src[start..];
+        let egress = &egress[..egress.find("\n}\n").expect("its end")];
+        for banned in [spawn, awaited_send, format!(".aw{}", "ait")] {
+            assert!(
+                !egress.contains(&banned),
+                "relay_onwards must send now or drop, found `{banned}`",
+            );
+        }
+        assert!(
+            egress.contains(&format!("sink.try_send{}", "("))
+                && egress.contains(&format!("sink.try_send_whole{}", "(")),
             "the forwarding egress must be the non-blocking send",
         );
     }
