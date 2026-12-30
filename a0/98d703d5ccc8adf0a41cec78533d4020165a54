@@ -1,0 +1,29 @@
+net/crates/net/payments/tests/mcp_wrap_paid_e2e.rs
+  s_778d92749f7a73::t_32ada61a49f28b 344-349
+net/crates/net/sdk/src/enrollment/local.rs
+  s_778d92749f7a73::t_32ada61a49f28b 28,33-35,39,482,620-624
+net/crates/net/bindings/python/python/net/_net.pyi
+  s_778d92749f7a73::t_32ada61a49f28b 3,1520
+net/crates/net/src/ffi/mesh.rs
+  s_778d92749f7a73::t_32ada61a49f28b 667-675,679,954,956
+net/crates/net/bindings/go/org-ffi/src/open_mesh.rs
+  s_778d92749f7a73::t_32ada61a49f28b 90
+net/crates/net/src/adapter/net/mesh.rs
+  s_778d92749f7a73::t_9f2ff7e12e52b9 43035
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a098d703d5ccc8adf0a41cec78533d4020165a54",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
