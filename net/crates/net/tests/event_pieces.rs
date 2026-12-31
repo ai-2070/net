@@ -19,7 +19,8 @@ use net::adapter::net::cortex::{
 use net::adapter::net::mesh_rpc::CallOptions;
 use net::adapter::net::{
     ChannelName, ChannelPublisher, EntityKeypair, MeshNode, MeshNodeConfig, OnFailure,
-    PublishConfig, Reliability, StreamConfig, StreamInbox, EVENT_PIECES_CAPABILITY_TAG,
+    PublishConfig, Reliability, StreamConfig, StreamError, StreamInbox,
+    EVENT_PIECES_CAPABILITY_TAG,
 };
 use tokio::net::UdpSocket;
 
@@ -264,6 +265,31 @@ async fn a_lossy_stream_delivers_whole_events_or_none() {
     got.pop();
     let mut sent = events.iter();
     assert!(got.iter().all(|one| sent.any(|event| event == one)));
+}
+
+/// What is lost must not hold the window of a stream without repair. It did for
+/// 2 to 4 s, and a sender that lost a window's worth stood still that long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lossy_stream_goes_on_however_much_it_loses() {
+    let wire = Arc::new(Wire::default());
+    let (a, b) = pair(&wire).await;
+    let _inbox = b.open_stream_inbox(STREAM, 4_096).expect("inbox");
+    wire.lose_every.store(4, Ordering::SeqCst);
+    let config = StreamConfig::new().with_reliability(Reliability::FireAndForget);
+    let stream = a.open_stream(b.node_id(), STREAM, config).expect("open");
+    let mut longest = Duration::ZERO;
+    // A quarter of it is four windows.
+    for n in 0..1_000 {
+        let began = Instant::now();
+        while let Err(error) = a.send_on_stream(&stream, &[event(n, 1_100)]).await {
+            assert!(matches!(error, StreamError::Backpressure), "{error}");
+            assert!(began.elapsed() < Duration::from_secs(10), "{n}: shut");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        longest = longest.max(began.elapsed());
+        tokio::time::sleep(Duration::from_micros(200)).await;
+    }
+    assert!(longest < Duration::from_secs(1), "it waited {longest:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

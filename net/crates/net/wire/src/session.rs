@@ -7,6 +7,7 @@ use crate::atomic64::AtomicU64;
 use bytes::Bytes;
 use crossbeam_queue::SegQueue;
 use dashmap::DashMap;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +25,7 @@ use crate::route_hop::SharedHopReplayWindow;
 // `SharedPacketPool` is intentionally absent — `NetSession` uses
 // only `SharedLocalPool` as the single TX-side AEAD source.
 use crate::parsed_packet::ParsedPacket;
-use crate::path::Path;
+use crate::path::{LeastRoundTrip, Path};
 use crate::pool::SharedLocalPool;
 use crate::protocol::{NackPayload, PacketFlags};
 use crate::reliability::nack::Missing;
@@ -42,9 +43,31 @@ use crate::stream_window::{NamedSeq, StreamNack, StreamReset, StreamResetAck, St
 /// Nothing retransmits on such a stream, so a byte not consumed by then
 /// never will be — but without a write-off its credit was outstanding
 /// forever, and a window's worth of loss wedged the stream for good.
-/// Long against a round trip (a grant follows every received packet),
-/// short against a game's patience.
+///
+/// Time only decides where no grant does. One that names a later packet tells
+/// what was lost before it at once. This is for what was lost last, for a grant
+/// that was lost itself, and for a receiver older than 0.51, which names nothing.
+/// Once a round trip is known, the wait is four of them, but at least 20 ms. It
+/// doubles while the peer stays silent, up to this.
+///
+/// While the round trips show a queue on the path, and for a second after,
+/// nothing is written off sooner than this. Nothing else slows such a stream
+/// down: what it loses to an overloaded path narrows its window, and that keeps
+/// the queue short for everyone else.
 pub const FIRE_AND_FORGET_RECLAIM_AFTER: Duration = Duration::from_secs(2);
+
+/// See [`FIRE_AND_FORGET_RECLAIM_AFTER`]. It can be short: what was written off
+/// and arrives after all is taken back.
+const RECLAIM_ROUND_TRIPS: u32 = 4;
+const LEAST_RECLAIM_AFTER: Duration = Duration::from_millis(20);
+
+/// A round trip that is longer than the shortest by this, or by a quarter if
+/// that is more, shows a queue. A receiver can take some milliseconds to grant.
+const LOSSY_QUEUE: Duration = Duration::from_millis(10);
+
+/// How long a queue counts after the last round trip that showed it. All of the
+/// window can be lost to it, and then the stream stands still for as long.
+const QUEUE_HOLDS: Duration = Duration::from_secs(1);
 
 /// TIME_WAIT-style quarantine window after `close_stream`. A
 /// `StreamWindow` grant that arrives for a stream closed within
@@ -1905,6 +1928,8 @@ impl NetSession {
                 // Not a claim that can be lost: the lowest reliable
                 // sequence is the first one taken under this lock.
                 state.promote_tx_at(first_seq);
+            } else {
+                state.mark_sent(first_seq + u64::from(positions));
             }
             let boundary = state.tx_mode_boundary.load(Ordering::Acquire);
             (epoch, first_seq, boundary, reliable, tracked, cleared)
@@ -3633,6 +3658,107 @@ struct ReclaimCheckpoint {
     at: Instant,
 }
 
+/// How many bytes a fire-and-forget stream had sent up to some of its
+/// sequences.
+///
+/// A grant for such a stream says how many bytes arrived and the highest
+/// sequence among them ([`NamedSeq`]). With what was sent up to there, that
+/// tells what was lost. A packet that was only overtaken counts as lost until it
+/// arrives, and then no more ([`StreamState::apply_grant`]).
+///
+/// One for each part of the window will do. A loss is then known a little later,
+/// and the marks of a whole window fit in a few cache lines.
+#[derive(Debug, Default)]
+struct SentMarks {
+    /// Oldest first.
+    marks: VecDeque<SentMark>,
+    /// How long it took from the newest mark that a grant named to that grant.
+    /// One that names a later sequence tells nothing: that may have been sent
+    /// much later, after a pause.
+    round_trip: Option<Duration>,
+    least_round_trip: LeastRoundTrip,
+    /// Since when every round trip was long. If one that began after that is
+    /// long as well, there is a queue. Otherwise something only stopped for a
+    /// moment, such as a busy host, and what was on its way then was late.
+    slow_since: Option<Instant>,
+    /// When a round trip last showed a queue.
+    queued_at: Option<Instant>,
+    /// How often time has decided since the peer was heard.
+    silent: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SentMark {
+    /// The sequences below `end` have this many `bytes`.
+    end: u64,
+    bytes: u64,
+    at: Instant,
+}
+
+impl SentMarks {
+    /// Marks per window.
+    const PER_WINDOW: u32 = 32;
+    /// What is on its way fits in the window, but for control sends.
+    const MOST: usize = 2 * Self::PER_WINDOW as usize;
+
+    /// The sequences below `end` were sent, `bytes` in all.
+    fn sent(&mut self, end: u64, bytes: u64, window: u32) {
+        let apart = u64::from(window / Self::PER_WINDOW);
+        if (self.marks.back()).is_some_and(|last| bytes < last.bytes.saturating_add(apart)) {
+            return;
+        }
+        if self.marks.len() == Self::MOST {
+            self.marks.pop_front();
+        }
+        let at = SystemClock::now();
+        self.marks.push_back(SentMark { end, bytes, at });
+    }
+
+    /// The peer has seen sequences below `end`. The bytes that were sent below
+    /// it: at least, if that is news, and at most, if that is known.
+    fn seen(&mut self, end: u64) -> (Option<u64>, Option<u64>) {
+        self.silent = 0;
+        let mut newest = None;
+        while let Some(mark) = self.marks.front().copied().filter(|mark| mark.end <= end) {
+            newest = Some(mark);
+            self.marks.pop_front();
+        }
+        let named = newest.filter(|mark| mark.end == end);
+        if let Some(mark) = named {
+            let now = SystemClock::now();
+            let round_trip = now.saturating_duration_since(mark.at);
+            let least = self.least_round_trip.with(round_trip, now);
+            if round_trip <= least + LOSSY_QUEUE.max(least / 4) {
+                self.slow_since = None;
+            } else if mark.at >= *self.slow_since.get_or_insert(now) {
+                self.queued_at = Some(now);
+            }
+            self.round_trip = Some(round_trip);
+        }
+        let at_most = named.or(self.marks.front().copied());
+        let at_least = newest.filter(|_| !self.is_queued());
+        (at_least.map(|m| m.bytes), at_most.map(|m| m.bytes))
+    }
+
+    /// Whether there is a queue on the path, or was one a moment ago.
+    fn is_queued(&self) -> bool {
+        self.queued_at.is_some_and(|at| at.elapsed() < QUEUE_HOLDS)
+    }
+
+    /// See [`FIRE_AND_FORGET_RECLAIM_AFTER`].
+    fn reclaim_after(&self) -> Duration {
+        let most = FIRE_AND_FORGET_RECLAIM_AFTER;
+        let round_trip = self.round_trip.filter(|_| !self.is_queued());
+        round_trip.map_or(most, |round_trip| {
+            round_trip
+                .saturating_mul(RECLAIM_ROUND_TRIPS)
+                .max(LEAST_RECLAIM_AFTER)
+                .saturating_mul(1 << self.silent.min(16))
+                .min(most)
+        })
+    }
+}
+
 /// Per-stream state for multiplexing.
 pub struct StreamState {
     /// Next sequence number to send
@@ -3834,6 +3960,9 @@ pub struct StreamState {
     /// grant or a refused send of a fire-and-forget stream, never on
     /// the admitted-send hot path.
     tx_reclaim_checkpoint: parking_lot::Mutex<ReclaimCheckpoint>,
+    /// Forgotten whenever `tx_bytes_sent` changes for sequences that were given
+    /// out before: time decides about those.
+    tx_marks: parking_lot::Mutex<SentMarks>,
     /// Number of `send_on_stream` calls that returned
     /// `StreamError::Backpressure` since this stream opened.
     backpressure_events: AtomicU64,
@@ -4265,6 +4394,7 @@ impl StreamState {
                 sent: 0,
                 at: SystemClock::now(),
             }),
+            tx_marks: Default::default(),
             backpressure_events: AtomicU64::new(0),
             credit_grants_received: AtomicU64::new(0),
             credit_grants_sent: AtomicU64::new(0),
@@ -4418,6 +4548,7 @@ impl StreamState {
                     });
                 }
                 self.tx_reclaim_checkpoint.lock().sent = 0;
+                self.tx_marks.lock().marks.clear();
                 // The predecessor's debt is owed to a receiver that no longer
                 // exists; the fresh one never reports it.
                 let window = u64::from(self.tx_window());
@@ -4430,7 +4561,8 @@ impl StreamState {
             *continued = None;
         }
         drop(continued);
-        self.apply_authoritative_grant(total_consumed);
+        let seen = (!named.acknowledged).then_some(named.seq);
+        self.apply_total(total_consumed, seen);
         if left > 0 {
             // Lost, or it comes yet, out of order: then a later total gives the
             // credit for it back.
@@ -5034,7 +5166,27 @@ impl StreamState {
             .update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 v.saturating_sub(bytes as u64)
             });
+        self.tx_marks.lock().marks.clear();
         self.take_back_write_off();
+    }
+
+    /// A fire-and-forget send was given the sequences before `end`. Under the
+    /// lock of `reliability`.
+    fn mark_sent(&self, end: u64) {
+        if self.opened_window > 0 {
+            let mut marks = self.tx_marks.lock();
+            // Read under the lock: a refund changes it and then forgets the marks.
+            let bytes = self.tx_bytes_sent.load(Ordering::Acquire);
+            marks.sent(end, bytes, self.tx_window());
+        }
+    }
+
+    /// How long what was sent may be neither reported nor overtaken.
+    fn reclaim_after(&self) -> Duration {
+        match self.tx_promoted() {
+            true => FIRE_AND_FORGET_RECLAIM_AFTER,
+            false => self.tx_marks.lock().reclaim_after(),
+        }
     }
 
     /// After a refund: a send that took long enough was written off already, or
@@ -5180,6 +5332,13 @@ impl StreamState {
     /// re-presented and the window stayed shut forever. Settle from
     /// the `u64` delta, then narrow what survives.
     pub fn apply_authoritative_grant(&self, total_consumed: u64) {
+        self.apply_total(total_consumed, None);
+    }
+
+    /// [`Self::apply_authoritative_grant`], from a receiver that waits for
+    /// nothing and has `seen` sequences below that. What it did not count of
+    /// those is lost, and is written off.
+    fn apply_total(&self, total_consumed: u64, seen: Option<u64>) {
         self.credit_grants_received.fetch_add(1, Ordering::Relaxed);
         if self.opened_window == 0 {
             return;
@@ -5196,9 +5355,21 @@ impl StreamState {
         // overshoot (never more than was written off) so a wrong
         // write-off does not stay in every later grant and add up
         // with the next one.
+        //
+        // If it says how far it has seen, no more than that was sent can have
+        // been consumed, unless it was written off before. A stream that always
+        // has something on its way never comes to the sent watermark.
         let sent = self.tx_bytes_sent.load(Ordering::Acquire);
-        if written_off > 0 && corrected > sent {
-            let overshoot = (corrected - sent).min(written_off);
+        let seen = seen.filter(|_| !self.tx_promoted());
+        let (at_least, at_most) = match seen {
+            Some(end) => self.tx_marks.lock().seen(end),
+            None => (None, None),
+        };
+        let most = at_most.map_or(sent, |most| most.max(self.max_consumed_seen()).min(sent));
+        let mut corrected = corrected;
+        if written_off > 0 && corrected > most {
+            let overshoot = (corrected - most).min(written_off);
+            corrected -= overshoot;
             self.tx_written_off
                 .update(Ordering::AcqRel, Ordering::Acquire, |w| {
                     w.saturating_sub(overshoot)
@@ -5212,8 +5383,12 @@ impl StreamState {
             let fillers = unsent.min(unkept.filled);
             unkept.filled -= fillers;
             self.tx_bytes_sent.fetch_add(fillers, Ordering::AcqRel);
+            self.tx_marks.lock().marks.clear();
         }
         self.apply_consumed_total(corrected);
+        if let Some(sent) = at_least {
+            self.write_off(sent);
+        }
         // Steady loss is reclaimed here, while grants still flow, so a
         // lossy stream never drains its window just from loss. Only a
         // fire-and-forget stream ever reads the clock.
@@ -5342,7 +5517,7 @@ impl StreamState {
     ///
     /// **Invariant.** The checkpoint is `(S, t)`: `S` is the sent
     /// watermark at monotonic instant `t`. Once
-    /// `now - t >= FIRE_AND_FORGET_RECLAIM_AFTER`, every byte sent by
+    /// `now - t` is at least [`Self::reclaim_after`], every byte sent by
     /// `t` has had the whole horizon to arrive and be granted, so
     /// whatever of the first `S` bytes the ledger still counts as
     /// outstanding — `S - max_consumed_seen`, where
@@ -5426,7 +5601,7 @@ impl StreamState {
             // Another caller holds the checkpoint: it is the winner.
             return 0;
         };
-        if now.saturating_duration_since(checkpoint.at) < FIRE_AND_FORGET_RECLAIM_AFTER {
+        if now.saturating_duration_since(checkpoint.at) < self.reclaim_after() {
             return 0;
         }
         let sent_now = self.tx_bytes_sent.load(Ordering::Acquire);
@@ -5448,6 +5623,9 @@ impl StreamState {
             sent: sent_now,
             at: now,
         };
+        if lost > 0 {
+            self.tx_marks.lock().silent += 1;
+        }
         lost
     }
 
@@ -6838,6 +7016,237 @@ mod tests {
         assert!(!st.try_acquire_tx_credit(10));
         assert_eq!(st.tx_written_off(), 0);
         assert_eq!(st.backpressure_events(), 2);
+    }
+
+    /// Both ends of a fire-and-forget stream, for the tests below. Its window
+    /// is as large as a hundred packets.
+    struct Lossy {
+        sender: Arc<NetSession>,
+        /// The bytes that arrived, and one past the highest sequence.
+        consumed: u64,
+        seen: u64,
+    }
+
+    impl Lossy {
+        const ID: u64 = 60;
+        const PACKET: u32 = 1_000;
+        const WINDOW: u32 = 100 * Self::PACKET;
+
+        fn new() -> Self {
+            Self {
+                sender: admission_session(Self::ID, false, Self::WINDOW).0,
+                consumed: 0,
+                seen: 0,
+            }
+        }
+
+        fn state(&self) -> dashmap::mapref::one::Ref<'_, u64, StreamState> {
+            self.sender.try_stream(Self::ID).expect("open")
+        }
+
+        /// The sequence of a packet that went out, unless the window is full.
+        fn send(&self) -> Option<u64> {
+            let TxAdmission::Admitted(mut ticket) =
+                self.sender
+                    .admit_tx(request(Self::ID, 1, Self::PACKET, false))
+            else {
+                return None;
+            };
+            let (seq, descriptor) = (ticket.seq(), tx_descriptor(&ticket));
+            ticket.commit(Self::PACKET, || descriptor);
+            Some(seq)
+        }
+
+        fn arrive(&mut self, seq: u64) {
+            self.consumed += u64::from(Self::PACKET);
+            self.seen = self.seen.max(seq + 1);
+        }
+
+        fn grant(&self) {
+            let named = NamedSeq::seen(self.seen).encode();
+            self.state().apply_grant(self.consumed, named);
+        }
+
+        /// How much of the window is not to be had, in packets.
+        fn taken(&self) -> u32 {
+            (Self::WINDOW - self.state().tx_credit_remaining()) / Self::PACKET
+        }
+    }
+
+    /// A camera on a cable that loses packets came to a halt every 64 KiB of
+    /// loss, for 2 to 4 s: only time told what was lost. What a grant names is
+    /// written off by that grant, so that no loss ever takes from the window.
+    #[test]
+    fn what_was_lost_before_a_packet_that_arrived_takes_no_credit() {
+        let (mut link, mut lost) = (Lossy::new(), 0);
+        // Half of 40 windows is lost, 30 packets at a time.
+        for n in 0..4_000 {
+            let seq = link.send().expect("the window is open");
+            if n % 60 < 30 {
+                lost += u64::from(Lossy::PACKET);
+                continue;
+            }
+            link.arrive(seq);
+            link.grant();
+            // Marks are three packets apart, or four with rounding up.
+            assert!(link.taken() <= 4, "{n}: {} packets", link.taken());
+        }
+        let state = link.state();
+        assert_eq!(state.backpressure_events(), 0);
+        let left = lost - state.tx_written_off();
+        assert!(left <= 4 * u64::from(Lossy::PACKET), "{left}");
+    }
+
+    /// Packets that were only overtaken are written off, and arrive after all.
+    /// If they stayed written off, the window would be wider by as much for good:
+    /// a stream that always has something on its way never reports all it sent.
+    #[test]
+    fn packets_that_were_overtaken_do_not_widen_the_window() {
+        let mut link = Lossy::new();
+        let mut on_its_way = VecDeque::new();
+        for n in 0..1_000 {
+            while let Some(seq) = link.send() {
+                on_its_way.push_back(seq);
+            }
+            if n % 250 == 249 {
+                assert!(on_its_way.len() <= 104, "{n}: {}", on_its_way.len());
+            }
+            // Now and then, one passes the 80 before it.
+            let at = if n % 250 == 0 { 80 } else { 0 };
+            let seq = on_its_way.remove(at).expect("a window is on its way");
+            link.arrive(seq);
+            link.grant();
+        }
+        for seq in on_its_way {
+            link.arrive(seq);
+            link.grant();
+        }
+        assert_eq!((link.taken(), link.state().tx_written_off()), (0, 0));
+    }
+
+    /// A receiver older than 0.51 does not say what it has seen.
+    #[test]
+    fn a_grant_that_names_nothing_leaves_loss_to_time() {
+        let mut link = Lossy::new();
+        for _ in 0..50 {
+            link.send().expect("open");
+        }
+        let seq = link.send().expect("open");
+        link.arrive(seq);
+        link.state().apply_grant(link.consumed, 0);
+        assert_eq!(link.taken(), 50);
+        let_a_horizon_pass(&link.state());
+        link.state().apply_grant(link.consumed, 0);
+        let_a_horizon_pass(&link.state());
+        link.state().apply_grant(link.consumed, 0);
+        assert_eq!(link.taken(), 0);
+    }
+
+    /// A packet that was admitted and not sent gives its bytes back. Those that
+    /// come after it are then not where they were marked.
+    #[test]
+    fn a_cancelled_send_is_not_written_off_as_well() {
+        let mut link = Lossy::new();
+        let cancelled = link
+            .sender
+            .admit_tx(request(Lossy::ID, 1, 40 * Lossy::PACKET, false));
+        let seqs: Vec<_> = (0..20).map(|_| link.send().expect("open")).collect();
+        drop(cancelled);
+        link.arrive(seqs[9]);
+        link.grant();
+        assert_eq!(link.taken(), 19, "nothing is known of the others yet");
+        for (n, seq) in seqs.into_iter().enumerate().filter(|(n, _)| *n != 9) {
+            link.arrive(seq);
+            link.grant();
+            assert!(link.taken() <= 19, "{n}");
+        }
+        assert_eq!((link.taken(), link.state().tx_written_off()), (0, 0));
+    }
+
+    /// Nothing overtakes what was lost last. The wait for it follows the round
+    /// trip once one is known.
+    #[test]
+    fn a_silent_path_is_waited_for_by_its_round_trip() {
+        let mut link = Lossy::new();
+        assert_eq!(link.state().reclaim_after(), FIRE_AND_FORGET_RECLAIM_AFTER);
+        let seq = link.send().expect("open");
+        link.arrive(seq);
+        link.grant();
+        assert_eq!(link.state().reclaim_after(), LEAST_RECLAIM_AFTER);
+        let set = |change: fn(&mut SentMarks)| change(&mut link.state().tx_marks.lock());
+        set(|marks| marks.round_trip = Some(Duration::from_millis(100)));
+        assert_eq!(link.state().reclaim_after(), Duration::from_millis(400));
+        set(|marks| marks.silent = 2);
+        assert_eq!(link.state().reclaim_after(), Duration::from_millis(1_600));
+        set(|marks| marks.silent = 100);
+        assert_eq!(link.state().reclaim_after(), FIRE_AND_FORGET_RECLAIM_AFTER);
+
+        // The link is cut: each window is lost. The next one is sent soon, and
+        // the one after that later, as a peer may only be busy.
+        set(|marks| (marks.round_trip, marks.silent) = (Some(Duration::from_millis(1)), 0));
+        let cut = Instant::now();
+        let mut windows = 0;
+        while cut.elapsed() < Duration::from_millis(600) {
+            while link.send().is_some() {
+                windows += 1;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let windows = windows / 100;
+        assert!((2..=6).contains(&windows), "{windows} windows into nothing");
+    }
+
+    /// On an overloaded path, giving back what was lost would only keep the
+    /// queue full, and everything else on that path waits in it.
+    #[test]
+    fn loss_with_a_queue_on_the_path_narrows_the_window() {
+        let mut link = Lossy::new();
+        // Twelve packets are lost and the next arrives. It has a mark, as the
+        // first and then each fourth has.
+        let lose = |link: &mut Lossy, wait: Duration| {
+            for _ in 0..12 {
+                link.send().expect("open");
+            }
+            let seq = link.send().expect("open");
+            std::thread::sleep(wait);
+            link.arrive(seq);
+            link.grant();
+        };
+        let slow = 2 * LOSSY_QUEUE;
+        lose(&mut link, Duration::ZERO);
+        assert_eq!(link.taken(), 0, "a bad cable");
+        lose(&mut link, slow);
+        assert_eq!(link.taken(), 0, "it may only have stopped for a moment");
+        lose(&mut link, Duration::ZERO);
+        lose(&mut link, slow);
+        assert_eq!(link.taken(), 0, "and once more");
+        lose(&mut link, slow);
+        assert_eq!(link.taken(), 12, "a queue");
+        assert_eq!(link.state().reclaim_after(), FIRE_AND_FORGET_RECLAIM_AFTER);
+        lose(&mut link, Duration::ZERO);
+        assert_eq!(link.taken(), 24, "it may be back at once");
+
+        let long_ago = SystemClock::now() - QUEUE_HOLDS;
+        link.state().tx_marks.lock().queued_at = Some(long_ago);
+        lose(&mut link, Duration::ZERO);
+        assert_eq!(link.taken(), 0, "it is gone");
+    }
+
+    /// The time between two pictures of a camera is no round trip, though a
+    /// grant for the second is the first to go past what the first one sent.
+    #[test]
+    fn a_pause_between_sends_is_no_queue() {
+        let mut link = Lossy::new();
+        for _ in 0..4 {
+            // The last ones are lost, or the grant for them is. The next one that
+            // arrives has no mark of its own, as only each fourth has.
+            let seqs: Vec<_> = (0..17).map(|_| link.send().expect("open")).collect();
+            link.arrive(seqs[0]);
+            link.grant();
+            std::thread::sleep(2 * LOSSY_QUEUE);
+        }
+        assert!(link.state().tx_marks.lock().queued_at.is_none());
+        assert!(link.taken() <= 20, "{}", link.taken());
     }
 
     /// Only fire-and-forget bytes are ever presumed lost: a reliable

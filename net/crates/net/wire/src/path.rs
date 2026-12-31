@@ -68,6 +68,34 @@ pub(crate) enum Loss {
     Again,
 }
 
+/// The shortest round trip of late: since `since`, and in the period of
+/// [`LEAST_ROUND_TRIP_KEPT`] before that.
+#[derive(Debug, Default)]
+pub(crate) struct LeastRoundTrip {
+    least: Option<Duration>,
+    before: Option<Duration>,
+    since: Option<Instant>,
+}
+
+impl LeastRoundTrip {
+    pub(crate) fn get(&self) -> Option<Duration> {
+        self.least.into_iter().chain(self.before).min()
+    }
+
+    /// The shortest, `round_trip` included.
+    pub(crate) fn with(&mut self, round_trip: Duration, now: Instant) -> Duration {
+        let age = self.since.map(|since| now.duration_since(since));
+        if age.is_none_or(|age| age >= LEAST_ROUND_TRIP_KEPT) {
+            let recent = age.is_some_and(|age| age < 2 * LEAST_ROUND_TRIP_KEPT);
+            self.before = self.least.take().filter(|_| recent);
+            self.since = Some(now);
+        }
+        let least = self.least.map_or(round_trip, |least| least.min(round_trip));
+        self.least = Some(least);
+        self.before.map_or(least, |before| before.min(least))
+    }
+}
+
 /// See the [module](self).
 #[derive(Debug)]
 pub struct Path {
@@ -103,11 +131,7 @@ struct State {
     cut_lost: u64,
     /// Until then, streams with their share in flight leave room to others.
     yield_until: Option<Instant>,
-    /// The shortest round trip since `least_since`, and in the period of
-    /// [`LEAST_ROUND_TRIP_KEPT`] before that.
-    least_round_trip: Option<Duration>,
-    least_before: Option<Duration>,
-    least_since: Option<Instant>,
+    least_round_trip: LeastRoundTrip,
     /// The newest round trip.
     round_trip: Duration,
     /// The current round, which lasts until something sent in it is
@@ -136,9 +160,7 @@ impl Default for Path {
                 cut_from: 0,
                 cut_lost: 0,
                 yield_until: None,
-                least_round_trip: None,
-                least_before: None,
-                least_since: None,
+                least_round_trip: LeastRoundTrip::default(),
                 round_trip: Duration::ZERO,
                 round_began: None,
                 round_least: Duration::MAX,
@@ -177,20 +199,14 @@ impl Path {
 
     /// The shortest round trip seen of late, if any was.
     pub(crate) fn least_round_trip(&self) -> Option<Duration> {
-        let state = self.state.lock();
-        state
-            .least_round_trip
-            .into_iter()
-            .chain(state.least_before)
-            .min()
+        self.state.lock().least_round_trip.get()
     }
 
     #[cfg(test)]
     pub(crate) fn set_least_round_trip(&self, round_trip: Duration) {
-        let mut state = self.state.lock();
-        state.least_round_trip = Some(round_trip);
-        state.least_before = None;
-        state.least_since = Some(SystemClock::now());
+        let mut least = LeastRoundTrip::default();
+        least.with(round_trip, SystemClock::now());
+        self.state.lock().least_round_trip = least;
     }
 
     /// The newest round trip, if there was one.
@@ -281,7 +297,7 @@ impl State {
     fn watch_round_trip(&mut self, round_trip: Duration, sent_at: Instant, used: bool) {
         let now = SystemClock::now();
         self.round_trip = round_trip;
-        let least = self.least_with(round_trip, now);
+        let least = self.least_round_trip.with(round_trip, now);
         // On a short path 4 ms are many round trips. A socket on Linux holds
         // some 40 full packets, and overflows long before.
         let queue = (least / 8)
@@ -309,21 +325,6 @@ impl State {
         if self.queued {
             self.threshold = self.threshold.min(self.window);
         }
-    }
-
-    /// The shortest round trip of late, `round_trip` included.
-    fn least_with(&mut self, round_trip: Duration, now: Instant) -> Duration {
-        let age = self.least_since.map(|since| now.duration_since(since));
-        if age.is_none_or(|age| age >= LEAST_ROUND_TRIP_KEPT) {
-            let recent = age.is_some_and(|age| age < 2 * LEAST_ROUND_TRIP_KEPT);
-            self.least_before = self.least_round_trip.take().filter(|_| recent);
-            self.least_since = Some(now);
-        }
-        let least = self
-            .least_round_trip
-            .map_or(round_trip, |least| least.min(round_trip));
-        self.least_round_trip = Some(least);
-        self.least_before.map_or(least, |before| before.min(least))
     }
 
     fn grow(&mut self, bytes: u64) {
@@ -636,12 +637,11 @@ mod tests {
     /// A path that got longer is not taken for one with a queue for good.
     #[test]
     fn the_shortest_round_trip_is_forgotten_in_time() {
-        let (path, _) = shares::<0>();
-        let mut state = path.state.lock();
+        let mut kept = LeastRoundTrip::default();
         let start = SystemClock::now();
         let mut least = |round_trip, at_secs| {
             let at = start + Duration::from_secs(at_secs);
-            let least = state.least_with(Duration::from_millis(round_trip), at);
+            let least = kept.with(Duration::from_millis(round_trip), at);
             least.as_millis()
         };
         assert_eq!(least(50, 0), 50);
@@ -671,7 +671,8 @@ mod tests {
         state.watch_round_trip(ms(50), long_ago, true);
         assert!(round(&mut state));
         for _ in 0..2 {
-            state.least_since = state.least_since.map(|since| since - LEAST_ROUND_TRIP_KEPT);
+            let since = &mut state.least_round_trip.since;
+            *since = since.map(|since| since - LEAST_ROUND_TRIP_KEPT);
             round(&mut state);
         }
         assert!(!round(&mut state));
