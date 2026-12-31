@@ -163,6 +163,8 @@ mesh.close_stream(&stream)?;
 
 **Back-pressure.** `send_on_stream` returns `StreamError::Backpressure` when the stream's remaining send credit is below the payload size it wants to push. Credit is measured in **bytes**, seeded at open time from `StreamConfig::window_bytes` (default 64 KB, which a reliable stream doubles up to 1 MiB while it is the limit; `0` disables backpressure entirely), decremented on each socket send, and replenished by receiver-driven `StreamWindow` grants (subprotocol `0x0B00`). The signal catches both concurrent callers racing on the same window AND a serial sender outrunning a slow receiver across the network — the latter no longer surfaces as `StreamError::Transport(String)` when the kernel buffer fills.
 
+**What a lossy stream loses gives its credit back.** Nothing sends a fire-and-forget packet again, so its bytes are never reported as consumed. A grant for such a stream also names the highest sequence the receiver has seen. The sender knows how much it had sent up to there (to within a 32nd of the window), and what the receiver did not count of that is lost and written off at once. If a packet was only overtaken, its arrival takes that back. What was lost last is overtaken by nothing. It is written off after four round trips, but at least 200 ms and at most 2 s. That also holds for a receiver older than 0.51, which names no sequence and is waited for 2 s. Loss does not slow a lossy stream down otherwise: its window is what it may have on its way, and does not grow.
+
 *Backpressure is a signal, not a policy.* The transport never retries, sleeps, or buffers on its own. Daemons pick one of three patterns per stream:
 
 ```rust

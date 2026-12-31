@@ -93,6 +93,10 @@ zero stay distinct: use `net.WindowBytesOf(n)` or `net.UnboundedWindow()`.
 The window is the whole mechanism. Once that much data is in flight and
 unacknowledged, sends fail with a backpressure error until the peer catches up.
 
+On a fire-and-forget stream, what gets lost does not count against the window
+for longer than about a round trip. If the peer falls silent, the sender waits
+at least 200 ms, and at most 2 seconds, before it takes what is missing for lost.
+
 ## Backpressure is a signal, not a policy
 
 **The transport never retries or buffers on your behalf.** When the window is
