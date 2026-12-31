@@ -1,0 +1,27 @@
+net/crates/net/browser-ts/CHANGELOG.md
+  s_fc24630b08c695::t_6fb20279e0cd1c 21
+net/crates/net/docs/TRANSPORT.md
+  s_fc24630b08c695::t_645cdd5ccc80b7 166-168
+net/crates/net/wire/src/path.rs
+  s_fc24630b08c695::t_0bce4eb2061767 71-98,134,163,202,207-209,300,640,644,674-675
+net/crates/net/wire/src/session.rs
+  s_fc24630b08c695::t_1c10e3f3d876c5 28,49-57,60-61,63-71,3676-3678,3680-3688,3721,3727-3735,3737,3739-3759,5187-5190,5365-5368,5627-5629,7177-7183,7185-7187,7189-7193,7196-7247
+web/src/content/docs/guides/mesh-streams.md
+  s_fc24630b08c695::t_2278d872bcfa3e 97-99
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7eee2ea1f70e02b6df60b03582cc626775db604b",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "unknown"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
