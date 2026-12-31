@@ -73480,6 +73480,7 @@ mod stream_ack_batching_tests {
         let all = ControlSupport {
             ack_ranges: true,
             shared_datagrams: true,
+            routed_shared_datagrams: true,
             event_pieces: true,
         };
         cache.insert(1, (all, stale_at));
