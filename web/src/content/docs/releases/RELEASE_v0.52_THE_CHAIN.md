@@ -165,7 +165,7 @@ Bump to 0.52.0 and rebuild. The minimum Rust version stays 1.101. Nodes can be u
 
 ---
 
-Released 2026-12-30.
+Released 2026-12-31.
 
 ## License
 
