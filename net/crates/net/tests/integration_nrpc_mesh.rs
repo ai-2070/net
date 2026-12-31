@@ -1251,6 +1251,88 @@ async fn calls_survive_the_loss_of_shared_datagrams() {
     assert!(shared.iter().all(|&n| n > 0), "{shared:?}");
 }
 
+/// Calls that nobody waits for any more are not delivered, and nothing waits for
+/// them. For a second the server hears nothing, and a call is made every 10 ms
+/// that is given up on after 50. Each used to be sent again until it arrived,
+/// and its CANCEL too, with every later call behind them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_given_up_on_in_an_outage_are_not_made_up_for() {
+    an_outage(true).await;
+}
+
+/// The same for callers that set no deadline, and drop the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nor_are_calls_that_were_dropped() {
+    an_outage(false).await;
+}
+
+async fn an_outage(by_deadline: bool) {
+    const LOST: usize = 100;
+    let (caller, server) = (build_node().await, build_node().await);
+    handshake_pair(&caller, &server).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let handler = CountingHandler {
+        count: count.clone(),
+    };
+    let _serve = server.serve_rpc("count", Arc::new(handler)).unwrap();
+    for node in [&caller, &server] {
+        let announced = node.announce_capabilities(Default::default()).await;
+        announced.expect("announce");
+    }
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let call = |patience_ms| {
+        let (caller, target) = (caller.clone(), server.node_id());
+        let patience = Duration::from_millis(patience_ms);
+        let opts = CallOptions {
+            deadline: by_deadline.then(|| Instant::now() + patience),
+            ..Default::default()
+        };
+        async move {
+            let call = caller.call(target, "count", Bytes::new(), opts);
+            match by_deadline {
+                true => call.await.map_err(|error| error.to_string()),
+                false => (tokio::time::timeout(patience, call).await)
+                    .map_err(|dropped| dropped.to_string())?
+                    .map_err(|error| error.to_string()),
+            }
+        }
+    };
+    for _ in 0..20 {
+        call(5_000).await.expect("call");
+    }
+    let resent = || {
+        let stats = caller.control_plane_stats();
+        stats.retransmit_packets_sent.load(Ordering::Relaxed)
+    };
+
+    server.block_peer(caller.local_addr());
+    let mut lost = Vec::new();
+    for _ in 0..LOST {
+        lost.push(tokio::spawn(call(50)));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for call in lost {
+        let ended = call.await.unwrap();
+        assert!(ended.is_err(), "{ended:?}");
+    }
+    let resent_before = resent();
+    server.unblock_peer(&caller.local_addr());
+    let begun = Instant::now();
+    call(5_000).await.expect("the first call after it");
+    let took = begun.elapsed();
+    for _ in 0..20 {
+        call(5_000).await.expect("call");
+    }
+    let (ran, resent) = (count.load(Ordering::Relaxed), resent() - resent_before);
+    let skips = caller.control_plane_stats();
+    let skips = skips.skip_packets_sent.load(Ordering::Relaxed);
+    println!("answered after {took:?}; {ran} ran, {resent} resent, {skips} skips");
+    // One that is given up on as soon as it is sent may be on its way, and stays.
+    assert!((41..=41 + LOST / 10).contains(&ran), "{ran} calls ran");
+    assert!(resent < LOST as u64 / 5, "{resent} packets sent again");
+    assert!(skips > 0);
+}
+
 /// A call that is lost has nothing behind it by which the server could notice.
 /// The caller sends it again soon, and does not wait for the timeout.
 #[cfg(feature = "fixtures")]

@@ -242,6 +242,13 @@ pub const SHARED_DATAGRAM_CAPABILITY_TAG: &str = "net.reliable.shared_datagram@1
 /// is and does not have to know. Nodes of 0.52.0 take them only directly.
 pub const ROUTED_SHARED_DATAGRAM_CAPABILITY_TAG: &str = "net.reliable.routed_shared_datagram@1";
 
+/// Capability tag: this node takes [`SUBPROTOCOL_STREAM_SKIP`], which says that
+/// what is missing on a stream will not come because nobody wants it. A call
+/// that times out before its request arrived is dropped from its stream that
+/// way. For any other peer it is sent again until it arrives, as before.
+/// Announced like [`ACK_RANGES_CAPABILITY_TAG`].
+pub const STREAM_SKIP_CAPABILITY_TAG: &str = "net.reliable.stream_skip@1";
+
 /// First two bytes (little-endian) of a pingwave batch datagram: `magic`,
 /// a version byte (`1`), a count byte, then `count` 72-byte pingwaves.
 ///
@@ -396,6 +403,10 @@ pub struct ControlPlaneStats {
     pub reset_packets_sent: AtomicU64,
     /// Individual `StreamReset` events emitted.
     pub reset_events_sent: AtomicU64,
+    /// `StreamSkip` packets sent: of what is missing there, nothing will come.
+    pub skip_packets_sent: AtomicU64,
+    /// Streams that those told the peer to go on with.
+    pub skip_events_sent: AtomicU64,
     /// Data packets re-sent by the reliability layer: NACK-driven
     /// fast retransmits + RTO-driven timeout retransmits.
     pub retransmit_packets_sent: AtomicU64,
@@ -1197,6 +1208,55 @@ fn resend_from_dispatch(
     });
 }
 
+/// Tell the peer to skip what it asked for: nobody wants it any more.
+fn skip_from_dispatch(
+    session: &NetSession,
+    skip: StreamReset,
+    parsed: &ParsedPacket,
+    from_node: u64,
+    ctx: &DispatchCtx,
+) {
+    let packet = {
+        let pool = session.thread_local_pool();
+        let mut builder = pool.get();
+        builder.build_subprotocol(
+            CONTROL_STREAM_ID,
+            session.next_control_tx_seq(),
+            &[Bytes::copy_from_slice(&skip.encode())],
+            PacketFlags::NONE,
+            SUBPROTOCOL_STREAM_SKIP,
+        )
+    };
+    let route = (ctx.peers.get(&from_node))
+        .map(|p| p.wire_route(ctx.local_node_id))
+        .filter(|r| r.addr == parsed.source)
+        .unwrap_or(WireRoute {
+            addr: parsed.source,
+            header: None,
+        });
+    let (sink, stats) = (ctx.sink.clone(), ctx.control_stats.clone());
+    tokio::spawn(async move {
+        if (sink.send(&route.frame(&packet), route.addr).await).is_ok() {
+            ControlPlaneStats::record_packet(&stats.skip_packets_sent, &stats.skip_events_sent, 1);
+        }
+    });
+}
+
+/// The peer has got or skipped requests that were withdrawn. Their CANCELs go
+/// out now, as each may have arrived: many to a packet, where each call would
+/// have sent its own.
+#[cfg(feature = "cortex")]
+fn send_after_skip(session: &NetSession, stream_id: u64, from_node: u64, ctx: &DispatchCtx) {
+    let cancels = session.take_after_skip(stream_id);
+    if cancels.is_empty() {
+        return;
+    }
+    let Some(node) = ctx.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+        return;
+    };
+    tokio::spawn(async move { node.publish_cancels(from_node, stream_id, &cancels).await });
+}
+
 /// What a peer says it takes from this node's control plane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ControlSupport {
@@ -1208,6 +1268,8 @@ struct ControlSupport {
     routed_shared_datagrams: bool,
     /// [`EVENT_PIECES_CAPABILITY_TAG`].
     event_pieces: bool,
+    /// [`STREAM_SKIP_CAPABILITY_TAG`].
+    stream_skip: bool,
 }
 
 impl ControlSupport {
@@ -1242,6 +1304,7 @@ fn control_support(
         shared_datagrams: has(SHARED_DATAGRAM_CAPABILITY_TAG),
         routed_shared_datagrams: has(ROUTED_SHARED_DATAGRAM_CAPABILITY_TAG),
         event_pieces: has(EVENT_PIECES_CAPABILITY_TAG),
+        stream_skip: has(STREAM_SKIP_CAPABILITY_TAG),
     };
     cache.insert(node_id, (support, Instant::now()));
     support
@@ -1649,7 +1712,8 @@ use super::subnet::{
 use super::subprotocol::stream_window::{
     NamedSeq, StreamAckRanges, StreamNack, StreamReset, StreamResetAck, StreamWindow,
     MAX_ACK_RANGES, STREAM_WINDOW_SIZE, SUBPROTOCOL_STREAM_ACK, SUBPROTOCOL_STREAM_NACK,
-    SUBPROTOCOL_STREAM_RESET, SUBPROTOCOL_STREAM_RESET_ACK, SUBPROTOCOL_STREAM_WINDOW,
+    SUBPROTOCOL_STREAM_RESET, SUBPROTOCOL_STREAM_RESET_ACK, SUBPROTOCOL_STREAM_SKIP,
+    SUBPROTOCOL_STREAM_WINDOW,
 };
 use super::subprotocol::MigrationSubprotocolHandler;
 use super::transport::{
@@ -39786,6 +39850,8 @@ impl MeshNode {
                             }
                             drop(state);
                             resend_from_dispatch(session, resends, &parsed, from_node, ctx);
+                            #[cfg(feature = "cortex")]
+                            send_after_skip(session, grant.stream_id, from_node, ctx);
                             ctx.tx_progress
                                 .advanced(session.session_id(), grant.stream_id);
                         }
@@ -39819,6 +39885,55 @@ impl MeshNode {
                 };
                 let descriptors = session.answer_nack(&sn);
                 resend_from_dispatch(session, descriptors, &parsed, from_node, ctx);
+                if let Some(skip) = session.skip_for_nack(&sn) {
+                    skip_from_dispatch(session, skip, &parsed, from_node, ctx);
+                }
+            }
+            return;
+        }
+
+        // Of what is missing on these streams, nothing will come, as nobody
+        // wants it any more. Go on without it, and say so.
+        if parsed.header.subprotocol_id == SUBPROTOCOL_STREAM_SKIP {
+            let events = EventFrame::read_events(decrypted, parsed.header.event_count);
+            for skip in events.iter().filter_map(|e| StreamReset::decode(e).ok()) {
+                session.enforce_stream_cap(ctx.max_streams);
+                let Some((consumed, ack_seq)) = session.apply_stream_skip(skip) else {
+                    continue;
+                };
+                while let Some((held, lifetime)) =
+                    session.take_in_order_frame_with_lifetime(skip.stream_id)
+                {
+                    Self::dispatch_local_packet(
+                        held.parsed,
+                        held.decrypted,
+                        from_node,
+                        session,
+                        ctx,
+                        Some(lifetime),
+                    );
+                }
+                let Some(peer) = Self::resolve_grant_peer(&ctx.peers, &ctx.addr_to_node, session)
+                else {
+                    continue;
+                };
+                let total_consumed = (ctx.inbound).consumed_to_report(
+                    &peer.session,
+                    skip.stream_id,
+                    consumed,
+                    ack_seq,
+                    0,
+                );
+                let grant = PendingStreamGrant {
+                    session: peer.session,
+                    peer_addr: peer.addr,
+                    total_consumed,
+                    ack_seq,
+                    wait: None,
+                };
+                if (ctx.pending_stream_grants.lock()).queue(skip.stream_id, grant) {
+                    ctx.pending_stream_grants_notify.notify_one();
+                }
             }
             return;
         }
@@ -41805,6 +41920,7 @@ impl MeshNode {
             net_wire::stream_window::SUBPROTOCOL_STREAM_NACK,
             net_wire::stream_window::SUBPROTOCOL_STREAM_RESET,
             net_wire::stream_window::SUBPROTOCOL_STREAM_RESET_ACK,
+            net_wire::stream_window::SUBPROTOCOL_STREAM_SKIP,
             net_wire::stream_window::SUBPROTOCOL_STREAM_ACK,
             super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_ANN,
             super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_PART,
@@ -41874,7 +41990,7 @@ impl MeshNode {
     /// Narrower than [`Self::accounts_inbound_subprotocol`], which
     /// answers the *sequence* question. Every accounted subprotocol
     /// consumes a sequence on the stream it rides and is owed an ack;
-    /// the four stream-control subprotocols are the credit loop
+    /// the stream-control subprotocols are the credit loop
     /// itself, and a grant/ack/nack/reset that had to buy window from
     /// the very window it exists to refill would deadlock the stream.
     /// The leaf's sender excludes exactly this set from its debit
@@ -41890,6 +42006,7 @@ impl MeshNode {
                 | net_wire::stream_window::SUBPROTOCOL_STREAM_NACK
                 | net_wire::stream_window::SUBPROTOCOL_STREAM_RESET
                 | net_wire::stream_window::SUBPROTOCOL_STREAM_RESET_ACK
+                | net_wire::stream_window::SUBPROTOCOL_STREAM_SKIP
                 | net_wire::stream_window::SUBPROTOCOL_STREAM_ACK
         )
     }
@@ -42408,6 +42525,34 @@ impl MeshNode {
                         SUBPROTOCOL_STREAM_RESET_ACK,
                         &control_stats.reset_packets_sent,
                         &control_stats.reset_events_sent,
+                    )
+                    .await;
+                }
+
+                // What a peer need not wait for ([`NetSession::withdraw`]).
+                let mut skips: Vec<(WireRoute, Arc<NetSession>, Vec<StreamReset>)> = Vec::new();
+                for peer in peers.iter() {
+                    let session = &peer.value().session;
+                    let due = session.take_due_skips();
+                    if !due.is_empty() {
+                        skips.push((peer.value().wire_route(local_id), session.clone(), due));
+                    }
+                }
+                for (route, session, due) in skips {
+                    let events: Vec<Bytes> = (due.iter())
+                        .map(|skip| Bytes::copy_from_slice(&skip.encode()))
+                        .collect();
+                    let pool = session.thread_local_pool();
+                    let mut builder = pool.get();
+                    emit_control_chunks(
+                        &sink,
+                        &mut builder,
+                        &session,
+                        route,
+                        &events,
+                        SUBPROTOCOL_STREAM_SKIP,
+                        &control_stats.skip_packets_sent,
+                        &control_stats.skip_events_sent,
                     )
                     .await;
                 }
@@ -56499,6 +56644,28 @@ impl MeshNode {
         Some(packet)
     }
 
+    /// Take the packet with just `event` off a stream to `peer_node_id`, if it is
+    /// not known to have arrived and the peer can be told
+    /// ([`NetSession::withdraw`]). `then` is sent once the peer has got or
+    /// skipped it.
+    #[cfg(feature = "cortex")]
+    pub(super) fn withdraw_sent(
+        &self,
+        peer_node_id: u64,
+        session_id: u64,
+        stream_id: u64,
+        event: &Bytes,
+        then: Bytes,
+    ) -> bool {
+        let session = match self.peers.get(&peer_node_id) {
+            Some(peer) if peer.session.session_id() == session_id => peer.session.clone(),
+            _ => return false,
+        };
+        let (cache, fold) = (&self.control_support_cache, &self.capability_fold);
+        control_support(cache, fold, peer_node_id).stream_skip
+            && session.withdraw(stream_id, event, then)
+    }
+
     /// Fragment sends may wait for credit, but must stay on the request's session.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn try_publish_to_peer_bound(
@@ -57647,6 +57814,7 @@ impl MeshNode {
             .add_tag(crate::adapter::net::compute::large_moves::SNAPSHOT_REF_TAG.to_string())
             .add_tag(REORDER_POOL_CAPABILITY_TAG.to_string())
             .add_tag(EVENT_PIECES_CAPABILITY_TAG.to_string())
+            .add_tag(STREAM_SKIP_CAPABILITY_TAG.to_string())
             .add_tag(PINGWAVE_BATCH_CAPABILITY_TAG.to_string());
         let limits = self.migration_limit_tags();
         let caps = limits.into_iter().fold(caps, |caps, tag| caps.add_tag(tag));
@@ -73481,6 +73649,7 @@ mod stream_ack_batching_tests {
             ack_ranges: true,
             shared_datagrams: true,
             routed_shared_datagrams: true,
+            stream_skip: true,
             event_pieces: true,
         };
         cache.insert(1, (all, stale_at));

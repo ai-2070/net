@@ -330,6 +330,21 @@ pub trait ReliabilityMode: Send + Sync {
     /// delivery, so there is nothing to retract.
     fn abandon_send(&mut self) {}
 
+    /// Nobody waits any more for the packet that was sent with just `event`,
+    /// this very buffer. If it is unacknowledged, it is not sent again, and its
+    /// sequence is returned. Default: `None`, as is the answer for any other
+    /// packet.
+    fn withdraw(&mut self, _event: &Bytes) -> Option<u64> {
+        None
+    }
+
+    /// If the oldest packets are all withdrawn, and late enough to have been
+    /// lost, forget them, and return the sequence that the receiver is to go on
+    /// from.
+    fn skip_withdrawn(&mut self) -> Option<u64> {
+        None
+    }
+
     /// Sender-side: the peer has acknowledged a reset, so every sequence
     /// below `resume_at`, which it named, is written off on both sides and the
     /// send half may go on. What was sent since stays, and so does a failure
@@ -820,6 +835,8 @@ struct UnackedPacket {
     bytes: u64,
     /// Taken for lost, and waiting for room to be sent again.
     lost: bool,
+    /// Nobody wants it any more ([`ReliabilityMode::withdraw`]).
+    withdrawn: bool,
     /// When the packet was first sent, if it was sent more than once. Its
     /// acknowledgement then gives no round trip, as it may answer either
     /// (Karn), but one that it cannot exceed.
@@ -1180,6 +1197,7 @@ impl ReliableStream {
             sent_at: SystemClock::now(),
             bytes,
             lost: false,
+            withdrawn: false,
             first_sent_at: None,
             retries: 0,
             resends_lost: 0,
@@ -1311,7 +1329,7 @@ impl ReliableStream {
             1
         };
         for (index, unacked) in self.window.packets_mut().0.enumerate().take(most) {
-            if !unacked.lost {
+            if !unacked.lost || unacked.withdrawn {
                 continue;
             }
             if !self.share.try_resend(unacked.bytes, index == 0) {
@@ -1796,7 +1814,7 @@ impl ReliabilityMode for ReliableStream {
         let wait = self.probe_wait()?;
         let now = SystemClock::now();
         let newest = self.window.packets_mut().0.next_back()?;
-        let first = newest.first_sent_at.is_none() && !newest.lost;
+        let first = newest.first_sent_at.is_none() && !newest.lost && !newest.withdrawn;
         if !first || now.duration_since(newest.sent_at) < wait {
             return None;
         }
@@ -1811,6 +1829,44 @@ impl ReliabilityMode for ReliableStream {
     fn abandon_send(&mut self) {
         self.failed = true;
         self.send_abandoned = true;
+    }
+
+    fn withdraw(&mut self, event: &Bytes) -> Option<u64> {
+        // What carries it repairs its own losses, so it is not lost but slow.
+        if !self.share.path().least_timeout().is_zero() {
+            return None;
+        }
+        let is_it = |packet: &UnackedPacket| match &packet.descriptor.events[..] {
+            [one] => one.as_ptr() == event.as_ptr() && one.len() == event.len(),
+            _ => false,
+        };
+        // Calls are given up on in the order in which they were made, more or
+        // less, so it is one of the first.
+        let packet = self.window.packets_mut().0.find(|p| is_it(p))?;
+        packet.withdrawn = true;
+        Some(packet.seq())
+    }
+
+    fn skip_withdrawn(&mut self) -> Option<u64> {
+        let (now, rto) = (SystemClock::now(), self.rto);
+        let is_late = |packet: &UnackedPacket| {
+            packet.lost
+                || packet.first_sent_at.is_some()
+                || now.duration_since(packet.sent_at) >= rto
+        };
+        // A sequence that is not in the window has been acknowledged, or its
+        // packet is only now being sent.
+        let all_registered = self.window.reserved() == 0;
+        let mut below: Option<u64> = None;
+        for packet in self.window.packets() {
+            let next = below.is_none_or(|below| all_registered || packet.seq() == below);
+            if !packet.withdrawn || !next || !is_late(packet) {
+                break;
+            }
+            below = Some(packet.seq() + 1);
+        }
+        self.resume_send(below?);
+        below
     }
 
     fn send_failed(&self) -> bool {
