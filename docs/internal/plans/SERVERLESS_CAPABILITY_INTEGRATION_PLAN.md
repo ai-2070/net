@@ -19,8 +19,8 @@ HTTP/authentication dependencies are gated below, not silently selected here.
 
 ## Status
 
-**Draft — G1 proposed 2026-12-16 (§3), awaiting owner approval. Not
-implementation-ready: G2–G5 remain open.**
+**Draft — G1 approved by the owner on 2026-12-30 (§3), together with the
+decisions in the next section. Not implementation-ready: G2–G5 remain open.**
 
 **Baseline: `master` at `a49b58e3a70e1d42f1412c3ac009857f9a160f9a`
 (re-checked 2026-12-17).** The plan was first refreshed on 2026-12-16 to
@@ -79,10 +79,55 @@ Changes from the original baseline to `524f99349` that bear on this plan:
 - **`OrgClient::bind_node` is now `#[doc(hidden)]`**; the public entry point is
   `Mesh::org(credentials)` (`sdk/src/org/client.rs:1209`, `:1328`).
 
+The 2026-12-30 revision did **not** repeat the full baseline check. Citations
+marked `3ada1a163` were read at that `master` commit. All others are still from
+`a49b58e3a`, and `sdk/src/org/` has changed since, so re-read them before Stage 0
+exits. One change since then already matters here:
+
+- **Only current members can connect to an organization's node** (`5994f8694`).
+  Raising a member's revocation floor now ends its sessions, not only its
+  protected calls. This is what the breaker in §7 relies on. Two organizations
+  that work together must list each other as partners, so a cross-org deployment
+  needs that entry on both sides.
+
 This is a **separate capability-integration plan**, not another WebRTC stage.
 It does not reopen the browser/game-store milestone, packaged anchor, Docker,
 WebSocket relay, or cross-language WebRTC-parity work. The older serverless
 browser-control-plane A/B/C proposal solves a different problem.
+
+## Owner decisions (2026-12-30)
+
+1. **Two credential types.** Deployments sign their requests. Scripts and simple
+   HTTP callers use short-lived bearer tokens. (§3)
+2. **One forward per organization.** It hosts one identity per registered
+   deployment, plus an optional shared identity for simple callers only. The G1
+   proposal is unchanged for deployments. (§3)
+3. **Quota and token rules are proved, not only coded.** Usage counts against the
+   token *and every ancestor*. That is a theorem next to
+   `delegation_never_escalates`. The bearer token gets its own type and its own
+   proof before release notes claim anything about it. (§8)
+4. **Offer scopes restrict endpoint hosts.** No arbitrary URL forwarding. (§2, §8)
+5. **Registrations are leases.** Deployment automation renews them. Heartbeats are
+   optional, for providers that are always on. (§2)
+6. **One breaker per organization.** Killing the forward kills every identity it
+   hosts. No orphan identities. (§7)
+
+Approved the same day, after review of the first draft of §7 and §8:
+
+7. **G1 is approved** as proposed: a real identity for every deployment, the shared
+   identity for simple HTTP callers only.
+8. **The kill switch** is a roster signed by the organization root plus a revocation
+   bundle signed in advance and stored away from the forward. The bundle is the
+   active kill; short certificates are the passive one. (§7)
+9. **Capability targets are exact names or prefixes only.** Provable and boring
+   beats expressive and unprovable. (§8)
+10. **The forward creates child tokens.** Holders do not make them offline. (§8)
+11. **The longest certificate a forward accepts is set per organization**, 30 days by
+    default. (§7)
+12. **The renewal warning is loud and early**: from day 20 of 30, as the first item
+    an operator sees, not a log line on day 29. (§7)
+
+"Forward" and "adapter" name the same process in this plan.
 
 ## Product contract
 
@@ -111,7 +156,8 @@ Serverless caller -> authenticated HTTPS -> adapter -> authorized selection
 
 ## Goals
 
-- Advertise deployed services that remain callable when execution scales to zero.
+- Advertise deployed services that remain callable when execution scales to zero,
+  for as long as their registration lease is renewed.
 - Support registration, update and withdrawal under authenticated org authority.
 - Invoke organization-scoped capabilities in both directions with the same
   provider-agnostic caller contract.
@@ -131,6 +177,9 @@ Serverless caller -> authenticated HTTPS -> adapter -> authorized selection
 - Mandatory capacity sensing, a global latency map or autonomous multi-cloud
   placement. An eligible deployment remains usable with unknown measurements.
 - Public gateway credentials that confer blanket organization dispatch power.
+  Bearer tokens are scoped, short-lived and limited to the shared identity (§3).
+- More than one forward per organization, or one forward for several
+  organizations, in v1.
 - Durable workflows, transactions across functions, exactly-once external effects,
   speculative duplicate invocation, or automatic retries after ambiguous execution.
 - Streaming RPC until a named consumer justifies it (see the deferred section
@@ -158,6 +207,10 @@ which was read at `a49b58e3a`.
 | Per-node discovery state | `src/adapter/net/capability_parts.rs:93` (`RELAY_PART_CACHE_BYTES`, 64 MiB), `:1118–1126`; `src/adapter/net/capability_parts_org.rs:60` (`ORG_PART_CACHE_BYTES`, 16 MiB), `:68` (`ORG_REFLOOD_EVERY_REFRESHES`, 4) | Every mesh node keeps its own capability-parts plane. Each node therefore brings up to 64 MiB of public part cache and 16 MiB of org part cache, its own verify and serve budgets, and its own org era, re-flooded every fourth keep-alive. Under the G1 proposal that cost is per hosted deployment (§3). |
 | Existing TS SDK package | `sdk-ts/package.json:57`, `:60` | It still depends on native `@net-mesh/core`; importing it wholesale does not meet the lightweight serverless boundary. |
 | Delegation chains | `sdk/src/delegation.rs:1–30` | `DelegationChain` is a `TokenChain` for *attribution* on channels. Org admission does not read it, so it cannot carry org invocation authority without a core change. |
+| Channel permission tokens and their proof | `src/adapter/net/identity/token.rs:29–62`, `:600–720`; `proofs/token/src/token.rs:288–296` (read at `3ada1a163`) | `delegation_never_escalates` is proved for `PermissionToken`: publish, subscribe, admin and delegate rights on one channel. That token is bound to a subject key, and only that key can delegate it. It has no call/offer/query verbs, targets, hosts or quota, and is not a bearer token. The proof says nothing about the new token (§8). |
+| Relaying is on by default | `sdk/src/mesh.rs:721–731` (`carry`, read at `3ada1a163`) | On a private mesh every node relays for everybody unless told otherwise. The forward's nodes must set `carry(false)`. |
+| One handler per service and node | `src/adapter/net/mesh_rpc.rs:6872` (`AlreadyServing`, read at `3ada1a163`) | Two deployments of one capability cannot share an identity. The shared identity therefore never serves. |
+| Member revocation | `cli/src/commands/org.rs` (`issue-floors`, `remove`); `src/adapter/net/behavior/org.rs:78` (`ORG_CERT_TTL_SECS_RECOMMENDED`, 365 days); read at `3ada1a163` | One signed floor bundle can list many members. Without it a membership certificate stays valid for a year by default, whether or not its node is running (§7). |
 | Credential-forwarding doctrine | `docs/internal/plans/MCP_CREDENTIAL_FORWARDING_PLAN.md` (Preference order) | "Provider-held credentials > Net delegation/identity > forwarded credentials." The G1 proposal sits at the first rung. |
 | HTTP stack already in the graph | `sdk/Cargo.toml:79–157` (axum 0.8, hyper 1, hyper-rustls), gated by `rtc-bootstrap` (`:242–256`); `payments/Cargo.toml:81` (reqwest 0.13, `http-facilitator`) | Reuse these crate versions in the adapter so the lockfile gains no second copy. Do **not** enable `rtc-bootstrap` to get axum: it pulls in the WebRTC stack. |
 | Adapter precedent | `adapters/mcp/`, its dependency-boundary test; repository `AGENTS.md` | Prefer public SDK composition. If a necessary seam is absent, add a reviewed narrow SDK seam rather than reaching into private core modules. |
@@ -180,8 +233,14 @@ persistent connection. Share portable types/code internally where appropriate;
 do not copy the full organization protocol into a second language without a
 reviewed compatibility boundary and vectors.
 
-The Net-connected adapter is operator-deployed. Installing the npm package does
-not start a server. Platform-specific wrappers may use subpath exports, but the
+The Net-connected adapter is operator-deployed, **one per organization**. Every
+identity it hosts is a member of that organization. Its nodes are leaves: they
+set `carry(false)` and never relay for others. Whoever the organization admits
+may run its forward, and clients pin which forward they talk to. One forward is
+also a single point of failure for the organization's serverless traffic; the
+docs must say so.
+
+Installing the npm package does not start a server. Platform-specific wrappers may use subpath exports, but the
 initial platform and exports must be frozen at Stage 0.
 
 ### 2. Register deployments, not running invocations
@@ -196,6 +255,24 @@ require every invocation to re-register or a scaled-to-zero function to renew
 a heartbeat. Registration storage, expiry, withdrawal, endpoint rotation and
 restart behavior must have a bounded policy owned by the adapter/operator.
 
+**Registrations are leases** (decision 5):
+
+- Every registration has an expiry. When it passes without renewal, the forward
+  withdraws the capability. The deployment's identity stays; only the
+  registration ends.
+- Deployment automation renews the lease. A renewal must run on a schedule
+  shorter than the lease, not only at each deploy, or a service that is stable
+  for months disappears. The npm package ships a renew operation for this.
+- Heartbeats are an optional way to renew, for providers that are always on. A
+  function that scales to zero never needs one.
+- A renewal names the registration generation it extends. A late renewal cannot
+  revive a withdrawn or replaced one.
+- G3 sets the default and maximum lease length.
+
+Registering, renewing and withdrawing need the `offer` verb (§8), for one
+deployment identity that the organization has already provisioned. An `offer`
+scope cannot create an identity, and nothing registers under the shared identity.
+
 Update and withdrawal are versioned and authenticated; a delayed update cannot
 revive a withdrawn generation. A deployment remaining registered is not proof
 that an individual invocation will succeed. Provider refusal, throttling and
@@ -206,6 +283,12 @@ Target endpoints, redirect policy and delivery credentials come from validated
 registration/operator configuration. Scope permitted destinations and block
 unintended metadata/private-network access; support private targets only through
 explicit configuration, not caller-chosen URL forwarding.
+
+**An `offer` scope lists the endpoint hosts it may register** (decision 4). An
+empty list allows none. The operator's own destination policy applies as well,
+so a host must pass both. The forward checks the host at registration, at every
+update, and again at delivery: it checks the address the name resolves to and
+does not follow redirects.
 
 ### 3. Authority and provider representation — the G1 gate and its proposal
 
@@ -240,7 +323,7 @@ prove that an arbitrary client is the adapter. The endpoint must not provide a
 public bypass around Net admission. Runtime delivery authentication and the
 provider's own business policy remain separate checks.
 
-#### G1 proposal (2026-12-16) — awaiting owner approval
+#### G1 proposal (2026-12-16) — approved 2026-12-30
 
 **What the current source forces.** Three facts at the refreshed baseline
 decide the shape:
@@ -274,8 +357,8 @@ identity is minted per invocation.
 
 | G1 question | Answer under this proposal |
 |---|---|
-| Who owns each mesh provider identity and signing key; who may register it | The adapter operator holds each deployment's entity key at rest in the adapter's state directory: one authority directory per deployment, the same files `net node adopt` writes (`sdk/src/org/provision.rs:1–19`). Registration is the existing issuance ceremony run by an org-authority holder: `net node adopt`, then `net org issue-cert` and `net org grant-dispatcher` for that identity, plus the provider org's `grant-capability` for cross-org use (`cli/src/commands/org.rs:54–128`). A function cannot register itself, and no unauthenticated HTTP request registers anything. |
-| How a function authenticates its workload identity without an org root | Through a per-deployment workload credential that is not an org credential and cannot mint one. v1 proposal: an ed25519 workload key generated for the deployment, its private half in the platform secret store, its public half registered at the adapter against exactly one deployment identity. Each request to the adapter is signed over the body digest, deployment id, deadline, nonce and timestamp. It authorizes one thing: "use deployment D's org credentials, within D's grants". Platform-native identity (IAM, OIDC) is a G2 follow-on. |
+| Who owns each mesh provider identity and signing key; who may register it | The adapter operator holds each deployment's entity key at rest in the adapter's state directory: one authority directory per deployment, the same files `net node adopt` writes (`sdk/src/org/provision.rs:1–19`). Registration is the existing issuance ceremony run by an org-authority holder: `net node adopt`, then `net org issue-cert` and `net org grant-dispatcher` for that identity, plus the provider org's `grant-capability` for cross-org use (`cli/src/commands/org.rs:54–128`). No HTTP request can create an identity. Once an identity exists, a credential with the `offer` verb for it may register, renew and withdraw capabilities under it (§2). |
+| How a function authenticates its workload identity without an org root | Through a per-deployment workload credential that is not an org credential and cannot mint one. v1 proposal: an ed25519 workload key generated for the deployment, its private half in the platform secret store, its public half registered at the adapter against exactly one deployment identity. Each request to the adapter is signed over the body digest, deployment id, deadline, nonce and timestamp. It authorizes one thing: "use deployment D's org credentials, within D's grants and within the credential's own scope" (§8). Platform-native identity (IAM, OIDC) is a G2 follow-on. |
 | What the provider verifies cryptographically, and what is adapter-attested | The provider's admission engine verifies D's membership, dispatcher grant, any cross-org grant and the call binding, all unchanged; the binding is signed with D's key, which the adapter holds. That the request came from deployment D's code is **adapter-attested** through the workload-credential check, not a function signature. Audit records and docs must say "deployment D, custodied by adapter G", never "signed by the function". |
 | Two deployments of one capability selectable without fabricated NodeIds | Each deployment is its own entity and its own node, so two deployments are two real candidates and existing selection chooses between them. No per-instance identity, no overwritten handler, no hidden balancer. |
 | Same-org and cross-org constraints | Unchanged. D's dispatcher grant (`DispatcherScope::Exact` or `Any`) bounds what D may invoke; cross-org calls additionally need the provider org's capability grant with INVOKE. Membership alone never executes. |
@@ -307,7 +390,8 @@ pair.
 - **Custody is concentrated.** The adapter holds every hosted deployment's
   key. A compromised adapter can act as any of them, bounded by their grants
   and revocable through the org. Narrow grants (`Exact` scope per deployment)
-  are the main limit; one adapter per trust domain is the deployment advice.
+  are the main limit, and one forward per organization keeps the damage inside
+  that organization. §7 says how all of them are revoked together.
 - **One node per deployment.** Every hosted deployment is a separate mesh node
   with its own sessions. Running several org nodes in one process is what the
   live org tests already do (`sdk/src/org/tests_live.rs:58`), but no one has
@@ -328,11 +412,43 @@ The proposal needs no core, admission, wire or leaf change for v1. It
 therefore triggers no OA-style admission review and changes no CI witness
 floor.
 
+#### Simple callers: the shared identity and bearer tokens (decided 2026-12-30)
+
+A script or a plain HTTP client has no deployment and no identity of its own.
+For these callers only, the forward may host one **shared identity**. It is
+optional and off by default.
+
+| | Deployment | Simple caller |
+|---|---|---|
+| Credential | Workload key; every request is signed | Short-lived bearer token |
+| Mesh identity | Its own | The forward's shared identity |
+| Verbs | `call`, `query`, `offer`, `delegate` | `call`, `query`, `delegate` |
+| Reach | Its grants, cross-org included | The forward's own organization only |
+| What a provider sees | Deployment D | The shared identity, not which client |
+| If intercepted | One request, which cannot be replayed | The token's full scope until it expires |
+
+- **The shared identity never serves.** Two registrations of one capability would
+  collide on it, and it would need a hidden load balancer.
+- **Its own dispatcher grant is the upper bound for all bearer tokens.** A token
+  can only narrow it. `Exact` or `Any` is a G3 choice; prefer `Exact`.
+- **Its callers share the providers' limits**, for example 256 active calls per
+  caller by default (`CallLimits`, `org_stream_registry.rs:419`, read at
+  `3ada1a163`). The forward's token quotas are what keep one client from using up
+  the share of the others.
+- **Only the forward can tell simple callers apart.** Its ledger records each
+  action under a hash of the token, plus the hash of the token at the root of its
+  chain. The token itself is never stored or logged. Audit records say "shared
+  identity of forward G, token hash H", never a client's name as if it were proved.
+- **A fake forward can harvest bearer tokens.** The answers are short lifetimes, a
+  token that names the one forward it is for, clients that pin that forward, and
+  signed requests for anything long-lived. Naming the forward does not stop a
+  thief from using the token there, so the first two only limit the damage.
+
 **Rejected for v1.**
 
 | Alternative | Why not |
 |---|---|
-| The adapter calls under its own identity | Every function shares the adapter's authority and providers cannot tell callers apart: the powerful shared adapter credential this section forbids. |
+| Deployments call under one shared adapter identity | Every function shares the adapter's authority and providers cannot tell callers apart: the powerful shared adapter credential this section forbids. The shared identity for simple callers above is the one exception, with the limits stated there. |
 | The function runs the wasm leaf as its own node, through the adapter | Passes admission unchanged, but needs a new leaf transport other than WebRTC, pays two Noise handshakes per cold start, and covers only the caller direction. A provider scaled to zero still needs a live node. |
 | The function signs its own proofs and the adapter carries them (non-custodial) | Fails admission step 5 today. It needs a new carried-proof admission rule (an org-issued gateway grant, with the gateway bound into the transcript), mirrored in the leaf port, with cross-language vectors and an OA-style review. It also costs two function↔adapter round trips per call, because the proof names the exact callee and call id. Kept as Phase 2. |
 
@@ -358,7 +474,8 @@ submission, not retarget an already-submitted call.
 The adapter needs an explicit identity/credential binding for each caller under
 G1. Under the G1 proposal that binding is one verified workload key mapped to
 exactly one hosted deployment identity; a workload key can never select
-another deployment's credentials. Function A invoking B uses A's approved
+another deployment's credentials. A bearer token maps to the shared identity
+and can never select a deployment's. Function A invoking B uses A's approved
 scope. Delegating the original requester's authority through A is outside v1
 unless separately approved.
 
@@ -424,6 +541,133 @@ retries for ambiguous non-idempotent invocation; any duplicate-suppression
 contract must name its retention/restart boundaries. Do not label a transport
 request ID an exactly-once mechanism.
 
+### 7. One breaker per organization, and no orphan identities
+
+Decision 6: if the forward is killed, every identity it hosts dies with it.
+Stopping the process is not enough. A hosted identity is an ordinary member with
+a certificate that is valid for a year by default. A backup or a stolen copy of
+the state directory could bring it back on another machine. So there are two
+different operations:
+
+- **Stop or restart.** Sessions end and nothing can be called through the
+  forward. Nothing is revoked, and the same identities come back.
+- **Kill.** The organization revokes every hosted identity, the shared one
+  included. It is final: new service needs newly issued certificates.
+
+Mechanism (decision 8), with no change to the core:
+
+1. **A roster signed by the organization root** lists every identity the forward
+   may host. The forward refuses to start an identity that is not on it. The
+   organization keeps its own copy, because a compromised forward cannot be
+   trusted to say what it hosts.
+2. **Adding an identity, or raising the generation of its certificate, also
+   produces a new kill bundle**: one signed floor bundle
+   (`net org issue-floors`) that raises the floor of every identity on the roster.
+   It is signed in advance and kept away from the forward, so a kill does not have
+   to wait for the offline root key.
+3. **A kill** stops the forward and applies that bundle to the organization's
+   nodes. Each node that applies it ends its sessions with those identities and
+   refuses new ones.
+4. **Hosted identities get short certificates**, so that a node the bundle never
+   reached stops accepting them too. This does not happen by itself: `net org
+   issue-cert` defaults to 365 days and allows two years. Only grants are short
+   today, 7 days by default and 30 at most (`cli/src/commands/org.rs:52`,
+   `src/adapter/net/behavior/org_grant.rs:72`, read at `3ada1a163`). That bounds
+   what a revived identity can call, but not its membership or what it can serve.
+   The forward therefore refuses to host an identity whose certificate is valid for
+   longer than a maximum that each organization sets (decision 11). The default is 30
+   days, so that one signing session renews certificates and grants together. The
+   value belongs in the signed roster, so that changing it takes the organization
+   root and not only access to the forward. A higher value widens the time in which a
+   stolen copy is useful, and the docs must say so.
+
+The cost of short certificates is that the organization root has to sign renewals
+at least that often. If a renewal is missed, the deployment's sessions end when its
+certificate does.
+
+**The renewal warning** (decision 12) is part of the contract, not a log message:
+
+- It starts when two thirds of the lifetime have passed: day 20 of 30, and in
+  proportion where the organization set another maximum. Grants get the same
+  warning, since a 7-day grant runs out long before the certificate.
+- It is the first item in the forward's status output and is in its health report, so
+  that monitoring can alert on it. Every lease renewal also returns it, which puts it
+  in front of the deployment automation.
+- It names the deployment, what expires and when, and the command that renews it.
+- It stays until the renewed certificate or grant is installed. Nobody can dismiss it.
+
+**What "instantly" means.** At the forward, revoking a token or stopping the
+process takes effect at once. On other nodes a kill takes effect when each has
+applied the bundle, and `net org remove` never assumes that a node which was not
+asked has done so. The kill command must report the nodes that have not confirmed.
+Partner organizations learn of floors by the existing relay path
+(`net/crates/net/docs/ORGANIZATIONS.md`, "Cross-org revocations: relay and
+freshness"). Stage 2 must
+name both bounds.
+
+Smaller breakers remain: revoke one token with everything derived from it,
+disable one workload key, or revoke one deployment identity.
+
+### 8. Scopes, quotas and what has to be proved
+
+Both credential types use one scope grammar. G3 freezes the encoding.
+
+- **Verbs:** `call`, `query`, `offer`, `delegate`. `call` needs the INVOKE right
+  and `query` the DISCOVER right of the identity that is used. Neither implies the
+  other.
+- **Targets:** organization, subnet, and capability. A capability target is an exact
+  name or a prefix, nothing richer (decision 9): with patterns, "narrower than" is
+  hard to decide and hard to prove.
+- **Endpoint hosts**, for `offer` only: exact host names (§2).
+- **Limits:** expiry, rate and concurrency.
+
+**A child is never wider than its parent** in verbs, targets, hosts, expiry or
+limits. The verifier checks this itself on every link and does not trust whoever
+made the child.
+
+**Usage counts against the token and every ancestor.** A child whose limit is no
+larger than its parent's is not enough: ten children could each spend the parent's
+whole quota. A request is admitted only if every token up to the root has room.
+Then all of them are charged, or none is. When a call ends, each gets its slot back
+exactly once.
+
+**New type.** The bearer token is not a `PermissionToken` and does not extend it.
+
+**The forward creates every child token** (decision 10). A holder with the
+`delegate` verb presents its token and the narrower scope it wants. The forward
+checks it, records the child and its parent in the ledger, and returns the child. A
+token the forward did not record is refused. So every ancestor is known before a
+child is first used, which is what charging all of them relies on, and revoking a
+token reaches everything derived from it. The price is that nobody can delegate
+while the forward is down.
+
+**Theorems**, in `net/crates/net/proofs/token`, next to `delegation_never_escalates`:
+
+| Theorem (proposed name) | Says |
+|---|---|
+| `bearer_attenuation_never_escalates` | However often a token is narrowed, no descendant allows a verb, target or host that an ancestor does not, none has a higher limit, and none outlives an ancestor |
+| `bearer_verifier_trusts_no_holder` | Whatever is presented, if the verifier accepts it, then it goes back to an issuer the forward trusts, every link is no wider than the one before, every link was live, and none was revoked |
+| `usage_counts_against_every_ancestor` | For any requests over any tree of tokens, in any order, what is admitted for a token and all its descendants together never exceeds that token's rate and concurrency limits. A refused request charges nobody |
+| `bearer_refuses_only_for_a_reason` | A refusal always has one of the stated causes, so the others do not hold merely because everything is refused |
+
+Conditions for that proof to mean something:
+
+- The package compiles the **real source files**, as it does for `token.rs`, so the
+  token type and the quota ledger live in files of their own with few dependencies.
+  Add those files to the path filter of `.github/workflows/proofs-core.yml`, or a
+  change to them does not run the proof.
+- `mutants.sh` gains broken versions that must be refused, at least: only the leaf
+  is charged, the root is skipped, a refused request stays charged, a slot is given
+  back twice, a child has an extra host, and a child outlives its parent.
+- The proof's README says what is **not** covered: theft of tokens, that a hash
+  identifies a token, the clock, and usage across a restart. The theorem holds for
+  one run of the forward. Whether rate counters survive a restart is a G3 decision;
+  if they do not, a restart refills them, and the docs must say so.
+
+**Until these proofs pass in CI, no release note, README or guide may say that the
+bearer token is proved, or that its scopes or quotas cannot be exceeded.** The
+existing theorems are about `PermissionToken` and may not be cited for it.
+
 ## Deferred: streaming RPC — named consumer required
 
 The initial integration is unary. Server-streaming, client-streaming and
@@ -485,6 +729,8 @@ factoring while retaining the dependency boundaries and acceptance outcomes.
 | Portable npm package | New `net/crates/net/sdk-serverless/` with `src/`, `test/`, `examples/`, manifest and lockfile |
 | Rust HTTPS adapter | New `net/crates/net/adapters/serverless/`, depending on public `net-mesh-sdk` only, with a dependency-boundary test modelled on `adapters/mcp/tests/dependency_boundary.rs`. Hosts one mesh node per registered deployment identity (G1 proposal). HTTP crates at the versions already locked (axum 0.8, hyper 1, rustls 0.23), taken directly rather than through the SDK's `rtc-bootstrap` feature |
 | Narrow org SDK seams | None required by the G1 proposal for v1. Phase 2 (non-custodial callers, end-to-end re-verification) would need core admission changes and a raw-proof pass-through; separately gated |
+| Bearer token and quota ledger | New files of their own in `net/crates/net/adapters/serverless/src/`, compiled by the proof package as well |
+| Proofs | Existing `net/crates/net/proofs/token/`, with new theorems and mutants; path filter in `.github/workflows/proofs-core.yml` |
 | Contract fixtures | New `net/crates/net/adapters/serverless/tests/fixtures/`, consumed by Rust and TS tests |
 | Integration/packaging CI | Existing `.github/workflows/ci.yml` plus a scoped hosted acceptance job if credentialed execution needs separation |
 | Release documentation | Existing `net/crates/net/docs/releases/RELEASE_STEPS.md` and release-note/mirror conventions; new package publication job only after release approval |
@@ -511,7 +757,7 @@ or public npm exports before this gate. No dependence on unmerged WebRTC work.
 **Progress (2026-12-16 revision).** Done: baseline re-read and diffed
 (Status); SDK selection traced through admission (§3 G1 proposal, §5);
 reusable HTTP and credential dependencies inventoried (Context table); G1
-proposed for owner approval. Remaining before Stage 0 can exit: G1 approval;
+approved (2026-12-30). Remaining before Stage 0 can exit:
 G2 (first platform, runtime, invocation mode, endpoint and workload
 authentication); G3 (HTTP schema and bounds, registration persistence, the
 target-org selection seam, dispatcher-scope policy, the workload replay
@@ -520,6 +766,10 @@ follow from §6: on Lambda only synchronous invocation fits, because
 asynchronous invocation retries on its own; and request and response bounds
 must sit inside the platform's synchronous payload limit.
 
+**Added 2026-12-30.** Stage 0 also freezes the scope grammar, the bearer token
+type (§8), the lease lengths (§2), and the formats of the roster (with the
+certificate maximum) and of the kill bundle (§7).
+
 ### Stage 1 — Portable contract and npm client
 
 Create validators, codecs, typed outcomes and dependency-boundary tests. Write
@@ -527,7 +777,12 @@ malformed, oversized, wrong-version, wrong-binding and ambiguous-outcome tests
 first; then implement the minimal client against a local controlled endpoint.
 Examples are real strict-TypeScript consumers of the proposed exports.
 
-**Exit:** typecheck/build/test green, bounds discriminate inverses, abort/timeout
+Implement the bearer token type and the quota ledger in this stage too, with
+their proofs (§8). They need no mesh and no HTTP server, and later stages rely on
+them.
+
+**Exit:** the §8 theorems and their mutants pass in CI; typecheck/build/test green,
+bounds discriminate inverses, abort/timeout
 semantics explicit, no native or browser-runtime dependency. These tests are
 contract/client evidence, not proof of mesh authority or cloud interoperability.
 
@@ -545,6 +800,16 @@ cannot register another org or redirect an existing provider. Unsupported
 representation fails explicitly rather than collapsing targets silently. Under
 the G1 proposal, also: a supported number of deployment nodes per adapter
 process, stated from a measurement, not assumed.
+
+Also required for this exit (decisions 4–6): a lease that is not renewed is
+withdrawn, and a late renewal does not revive it; a host outside the `offer` scope
+is refused at registration, at update and at delivery; the forward refuses an
+identity that is not on the roster or whose certificate is valid for too long; and
+after a kill, every identity on the roster
+is refused by the organization's nodes **even when it is started again from a copy
+of the forward's state**. The renewal warning appears in all three places at two
+thirds of a lifetime, with a default and with a changed maximum, and goes away only
+once the renewal is installed.
 
 **Withdrawal and revocation bounds to build on (read at `a49b58e3a`).** The
 named bounds should be composed from what the org plane already does, not a
@@ -600,6 +865,11 @@ requests fail before handler effects. Calling A never implicitly delegates the
 original caller's authority to A's outbound call. No caller-side provider ID or
 load-balancer loop required.
 
+Simple callers are part of this stage: a bearer token reaches a same-org provider
+through the shared identity; a cross-org call, an `offer`, and any use of a
+deployment's identity are refused; and two children that together exceed their
+parent's quota are stopped at the parent's limit.
+
 ### Stage 5 — Optional latency ranking and failure semantics
 
 Wire scoped passive observations into the approved selection seam. Unknown
@@ -623,7 +893,8 @@ promising zero cold-start latency or unlimited platform concurrency.
 
 **Exit:** exact-head main and hosted gates green, inverse receipts reproducible,
 credentials redacted, target resources cleaned up, installation/docs/release
-versions agree. Publication requires explicit approval; the plan does not
+versions agree, and every claim about bearer tokens or quotas names a §8 theorem
+that passes at the released commit. Publication requires explicit approval; the plan does not
 commit, tag, push, provision paid resources or publish on its own.
 
 ## Acceptance matrix
@@ -636,6 +907,12 @@ commit, tag, push, provision paid resources or publish on its own.
 | Cross-org | Matching discovery/invocation grants permit the approved relation | DISCOVER-only does not invoke; INVOKE-only does not reveal private discovery |
 | Provider delivery | Registered endpoint accepts valid bound request | Direct unauthenticated HTTP call and altered body/context fail |
 | Platform independence | Native and serverless destinations share invocation semantics | Unknown target kind fails explicitly, never arbitrary URL forwarding |
+| Credential separation | A signed request acts as its deployment; a bearer token acts as the shared identity | A bearer token cannot select a deployment identity, register a capability, or call another organization |
+| Endpoint hosts | A host listed in the `offer` scope registers | An unlisted host, a redirect, and a listed name that resolves to a private address are refused |
+| Leases | A renewed registration stays callable while the function is scaled to zero | An expired one is withdrawn; a late renewal does not revive it |
+| Quota | A token within its limits is served | Many children together cannot exceed the limit of any ancestor; a refused request charges nobody |
+| Breaker | A restart brings the same identities back | After a kill, no hosted identity is accepted, not even from a copy of the state directory |
+| Renewal warning | From two thirds of a certificate's or grant's lifetime it is the first item in status, and is in the health report and the lease renewal reply | A deployment never loses its sessions to expiry without that warning having been up; the warning cannot be dismissed |
 | Lifecycle | Update/withdraw/restart has defined bounded effects | Late completion/update cannot revive withdrawn registration |
 | Retry safety | One execution, successful result; known refusal remains typed | Lost response returns unknown outcome without executing a different target |
 | Latency | Valid comparable fresh observations influence eligible ranking | Unknown/stale not zero; gateway ping alone cannot impersonate service timing |
@@ -678,9 +955,9 @@ per probe; docs-only planning requires no Cargo build.
 
 | Gate | Required decision | Blocks |
 |---|---|---|
-| G1 | Caller authority, provider identity/representation, signed or delegated HTTP-to-mesh binding. **Proposed 2026-12-16 (§3): custodial per-deployment identities hosted by the adapter; awaiting owner approval** | Any production bridge or security claim |
+| G1 | Caller authority, provider identity/representation, signed or delegated HTTP-to-mesh binding. **Approved 2026-12-30 (§3): custodial per-deployment identities hosted by the adapter, with a shared identity for simple callers only** | Any production bridge or security claim |
 | G2 | First platform, supported runtime, endpoint auth and invocation mode. AWS Lambda remains the candidate; synchronous invocation only (§6); workload key vs platform-native identity | Platform wrapper and hosted acceptance; not a portable contract draft |
-| G3 | Exact HTTP schema/bounds, registration persistence, target-org selection seam; dispatcher scope per deployment (`Exact` per capability vs `Any`); workload-request replay window across adapter restart; supported deployments per adapter | Public exports, registry and request execution |
+| G3 | Exact HTTP schema/bounds, registration persistence, target-org selection seam; dispatcher scope per deployment (`Exact` per capability vs `Any`); workload-request replay window across adapter restart; supported deployments per adapter; scope encoding, bearer token format and maximum lifetime, quota counters across restart (§8); lease lengths (§2); roster and kill-bundle format, including the per-organization certificate maximum (§7) | Public exports, registry and request execution |
 | G4 | Latency observation/ranking seam and unknown fallback | Latency-selection claim; not basic fallback-only invocation |
 | G5 | Hosted account/resource/cost approval and secret provisioning | Cloud deployment/hosted tests, never satisfied by publishing credentials in a report |
 
@@ -708,6 +985,8 @@ bounded; do not convert every optional follow-on into a prerequisite.
 - `net/crates/net/sdk/src/org/{client,call,serve}.rs` — inspected caller binding,
   provider registration and invocation seams at the baseline.
 - `net/crates/net/docs/ORGANIZATIONS.md` — organization contract.
+- `net/crates/net/proofs/token/README.md` — what is proved about permission
+  tokens today, and what is not.
 - `AGENTS.md` — build, CI, binding and release discipline.
 
 ## Review log
@@ -740,3 +1019,23 @@ bounded; do not convert every optional follow-on into a prerequisite.
   discovery state to the cost of one node per deployment, and gave Stage 2
   the existing withdrawal and revocation bounds plus a late-attacher witness
   to run. Source read only; no build, test or hosted evidence is claimed.
+- 2026-12-30 owner decisions: two credential types; one forward per organization
+  with a shared identity for simple callers only; quota and bearer-token rules as
+  theorems before any claim; `offer` scopes that list endpoint hosts; leases renewed
+  by deployment automation; one breaker per organization. Added §7 and §8, and
+  updated §1–§4, the surfaces, stages, acceptance matrix and gates. Proposed here
+  and not yet decided: the signed roster and prepared kill bundle, prefix-only
+  capability targets, and child tokens made at the forward. Only the citations
+  marked `3ada1a163` were read at that commit; the others were not re-checked.
+  Documentation only; no build, test or proof was run.
+- 2026-12-30 owner approvals: G1; the roster and prepared kill bundle; exact or
+  prefix capability targets; child tokens created by the forward. This settles what
+  the entry above lists as not yet decided. Added a maximum certificate lifetime for
+  hosted identities, because the 365-day default would leave expiry of little use as
+  the passive kill. The 30 days are a proposal for G3. Documentation only; no build,
+  test or proof was run.
+- 2026-12-30 owner riders: the certificate maximum is set per organization, 30 days
+  by default, which settles the number the entry above left to G3; and the renewal
+  warning starts at day 20 of 30 and comes first in status. Proposed here: the
+  maximum is stored in the signed roster, the warning scales to two thirds of any
+  lifetime, and it covers grants too. Documentation only.
