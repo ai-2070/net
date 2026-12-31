@@ -341,3 +341,35 @@ in turn:
   each. It is 1 s.
 - **Going on with a part of the window** while there is a queue does not work: a quarter or
   less of it kept the p99 at 7 to 48 ms.
+
+## An hour, and what it found
+
+Run on 31 December 2026 on another machine than the rest of this page: Windows, Docker
+Desktop with 32 processors. Compare these numbers with each other only.
+
+**A long drive needs minutes to show anything.** The default of 5 s is too short. With
+`--driving nothing --seconds 600` for example, and a call that fails makes the run fail:
+
+| Ten minutes | Before | Now |
+|---|---|---|
+| First call refused after | 94 to 109 s | none |
+| Calls refused, G90 and W214 | 31 %, 21 % (beside the update) | none (nothing beside them) |
+| Memory of the whole car at the end | 1.4, 1.6 GB | 0.57, 0.74 GB |
+
+The provider's replay guard was full. It holds 30 s of calls now, where it held 330. Part of
+the memory was a table that only builds for tests have.
+
+**Rough cables, a quarter of a core per node.** Five seeds, median and worst:
+
+| | Before | Now |
+|---|---|---|
+| Calls cross the gateway again after it starts, G90 | 2.40 s, never | 0.62, 0.71 s |
+| The same, W214 | 2.57, 3.06 s | 0.54, 0.73 s |
+| Calls past a cockpit that restarts, longest gap, G90 | 78, 233 ms | 52, 121 ms |
+| The same, W214 | 351, 542 ms | 309, 410 ms |
+
+- **The last row is still too long.** 120 ms are allowed. The W214's gateway works at the
+  limit of its quarter of a core all the time, and a node that starts adds about a thousand
+  packets of announcements in 0.2 s, in the old format as well as in parts.
+- **A heartbeat of 100 ms** is still too short for a car that starts on such cables: nodes
+  take each other for failed while all of them are busy. 200 ms works.
