@@ -38,7 +38,7 @@
 //! A proof can be good for minutes: its remaining life plus the 300 s skew
 //! ceiling, about 330 s for the default 30 s proof. What the limits need to
 //! know of a call, they need for its first [`HELD_FOR`] only. After that
-//! [`Spent`] goes on refusing it in a tenth of the space, to the same moment.
+//! `Spent` goes on refusing it in a tenth of the space, to the same moment.
 //!
 //! The caps are therefore RATE limits: a cap of N admits about N / 30 calls a
 //! second for as long as a caller keeps going.
@@ -88,12 +88,12 @@ mod core_calls;
 
 /// How long the full record of an admitted call is kept, the one the limits
 /// count. The call is refused for as long as its proof could be accepted,
-/// which is up to minutes longer: see [`Spent`].
+/// which is up to minutes longer: see `Spent`.
 pub const HELD_FOR: Duration = Duration::from_secs(30);
 
 /// Ceiling on tracked in-flight+recent admissions (plan §2.5). At
 /// [`HELD_FOR`] an entry it admits ~17,000 protected calls a second per
-/// provider node. With what [`Spent`] keeps that is ~500 MiB, and ~60 MiB at
+/// provider node. With what `Spent` keeps that is ~500 MiB, and ~60 MiB at
 /// 3,000 a second, allocated only as calls arrive. When entries were held for
 /// 330 s, twice as many were ~3,100 a second in ~250 MiB, and the brake unit of
 /// the `vehicle` example gets 5,600.
