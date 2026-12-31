@@ -7237,16 +7237,16 @@ mod tests {
     #[test]
     fn a_pause_between_sends_is_no_queue() {
         let mut link = Lossy::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             // The last ones are lost, or the grant for them is. The next one that
-            // arrives has no mark of its own.
-            let seqs: Vec<_> = (0..18).map(|_| link.send().expect("open")).collect();
+            // arrives has no mark of its own, as only each fourth has.
+            let seqs: Vec<_> = (0..17).map(|_| link.send().expect("open")).collect();
             link.arrive(seqs[0]);
             link.grant();
             std::thread::sleep(2 * LOSSY_QUEUE);
         }
-        assert!(link.state().reclaim_after() < LOSSY_QUEUE * 3);
-        assert!(link.taken() <= 24, "{}", link.taken());
+        assert!(link.state().tx_marks.lock().queued_at.is_none());
+        assert!(link.taken() <= 20, "{}", link.taken());
     }
 
     /// Only fire-and-forget bytes are ever presumed lost: a reliable
