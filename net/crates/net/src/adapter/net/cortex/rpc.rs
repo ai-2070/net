@@ -5276,8 +5276,8 @@ pub struct ProtectedCallRegistry {
     /// The grant-revocation feed, held beside the raise feed and replaced
     /// with it.
     grant_subscription: Mutex<Option<RaiseSubscription>>,
-    /// Test and fixture builds only: it keeps one entry per completed call
-    /// and is never pruned, so a production node must not carry it.
+    /// Test and fixture builds only: it keeps one entry per completed call,
+    /// of the last 100,000 at most.
     #[cfg(any(test, feature = "fixtures"))]
     removals: Mutex<HashMap<(ProtectedCallKey, u64), usize>>,
 }
@@ -6198,11 +6198,14 @@ impl ProtectedCallRegistry {
         self.bytes.wake_call(key, incarnation);
         #[cfg(any(test, feature = "fixtures"))]
         {
-            *self
-                .removals
-                .lock()
-                .entry((key.clone(), incarnation))
-                .or_insert(0) += 1;
+            // A test asks right after the call. The `vehicle` example is a
+            // fixture build too, and makes twelve thousand calls a second.
+            const MOST_REMOVALS: usize = 100_000;
+            let mut removals = self.removals.lock();
+            if removals.len() >= MOST_REMOVALS {
+                removals.clear();
+            }
+            *removals.entry((key.clone(), incarnation)).or_insert(0) += 1;
         }
         true
     }
