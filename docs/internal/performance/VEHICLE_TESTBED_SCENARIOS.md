@@ -309,3 +309,35 @@ it may. The rows with 1.3 KB are from a testbed that hands Net one event of 1,30
 a time; that change is not committed. Since then Net does the same by itself, with nothing
 set ([measured](../plans/PATH_SIZED_PACKETS_PLAN.md#with-nothing-configured)).
 `VEHICLE_DATAGRAM=8210` brings the 8 KB packets back.
+
+### Cameras over cables that lose packets
+
+The G90's six cameras for 5 s, with nothing else but the calls. 918 pictures are due, of
+100 KB each, on streams without repair. Before and after a lossy stream writes off at once
+what it lost (31 December 2026, MacBook Pro M1 Max, Docker with 8 cores). Four runs each,
+in turn:
+
+| Cables | | Pictures sent | Arrived whole | Oldest on arrival | Other calls, p99 |
+|---|---|---|---|---|---|
+| 1 Gbit/s, 0.5 % lost | before | 406 to 469 | 171 to 207 | 0.05 to 3.0 s | 9 to 12 ms |
+| | after | 912 to 918 | 379 to 448 | 0.02 to 0.10 s | 9 to 12 ms |
+| 1 Gbit/s, 2 % lost | before | 125 to 247 | 2 to 6 | under 5 ms | 14 to 17 ms |
+| | after | 914 to 918 | 37 to 44 | 0.01 to 0.04 s | 14 to 15 ms |
+| 50 Mbit/s, overloaded | before | 529 to 577 | 262 to 266 | 0.2 to 4.2 s | 6 to 8 ms |
+| | after | 541 to 587 | 249 to 258 | 0.2 to 2.3 s | 8 to 29 ms |
+
+- **All pictures are sent.** That most of them still lose a packet on the way is what a
+  stream without repair does. A picture is some 78 packets, and each crosses two cables that
+  lose some, to the gateway and from it. The 4 to 5 % that arrive whole at 2 % loss, and 41
+  to 49 % at 0.5 %, are what chance leaves of twice that many.
+- **A busy computer can still look like a queue.** With a compiler running beside it, one
+  more run at 0.5 % loss sent 816 pictures, and the oldest was 0.3 s on arrival.
+- **The overloaded cable is a little worse for the others.** The cameras ask for three times
+  what it carries. The old flaw stopped them for seconds, and that kept the queue short.
+  Writing off everything at once put the p99 of the other calls at 50 to 63 ms. So while the
+  round trips show a queue, lost bytes stay charged. How long that holds after the last sign
+  of a queue is a choice between them and a false alarm, which stops a camera for as long:
+  0.25 s gave 14 to 46 ms, 0.5 s 28 to 41 ms, 1 s 8 to 28 ms and 2 s 8 to 29 ms, three runs
+  each. It is 1 s.
+- **Going on with a part of the window** while there is a queue does not work: a quarter or
+  less of it kept the p99 at 7 to 48 ms.

@@ -45,13 +45,12 @@ use crate::stream_window::{NamedSeq, StreamNack, StreamReset, StreamResetAck, St
 /// forever, and a window's worth of loss wedged the stream for good.
 ///
 /// Time only decides where no grant does. One that names a later packet tells
-/// what was lost before it at once ([`SentMarks`]). This is for what was lost
-/// last, for a grant that was lost itself, and for a receiver older than 0.51,
-/// which names nothing. Once a round trip is known, the wait is
-/// [`RECLAIM_ROUND_TRIPS`] of them, but at least [`LEAST_RECLAIM_AFTER`]. It
+/// what was lost before it at once. This is for what was lost last, for a grant
+/// that was lost itself, and for a receiver older than 0.51, which names nothing.
+/// Once a round trip is known, the wait is four of them, but at least 20 ms. It
 /// doubles while the peer stays silent, up to this.
 ///
-/// While the round trips show a queue on the path, and for [`QUEUE_HOLDS`] after,
+/// While the round trips show a queue on the path, and for a second after,
 /// nothing is written off sooner than this. Nothing else slows such a stream
 /// down: what it loses to an overloaded path narrows its window, and that keeps
 /// the queue short for everyone else.

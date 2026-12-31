@@ -158,9 +158,10 @@ pictures due in 5 s, two runs each:
 | 1,472 bytes | 410–431 | 187–188 |
 | 1,232 bytes | 402–426 | 155–172 |
 
-Small packets help, but half the pictures are still never sent. The likely cause is
-the stream's credit: bytes that were lost hold their part of the window until the sender
-writes them off. That is not looked into yet, and is not part of this plan.
+Small packets help, but half the pictures are still never sent. The cause was
+the stream's credit: bytes that were lost held their part of the window until the sender
+wrote them off, 2 to 4 s later. That is fixed since: see "Cameras over cables that lose
+packets" in [the measurements](../performance/VEHICLE_TESTBED_SCENARIOS.md).
 
 ### With nothing configured
 
