@@ -7204,7 +7204,9 @@ mod tests {
         // Twelve packets are lost and the next arrives. It has a mark, as the
         // first and then each fourth has.
         let lose = |link: &mut Lossy, wait: Duration| {
-            (0..12).for_each(|_| drop(link.send().expect("open")));
+            for _ in 0..12 {
+                link.send().expect("open");
+            }
             let seq = link.send().expect("open");
             std::thread::sleep(wait);
             link.arrive(seq);
