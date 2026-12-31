@@ -451,8 +451,8 @@ export interface ProtectedCallLimits {
 }
 
 /**
- * {@link MeshNodeConfig.admissionReplay}. The guard remembers each call for
- * about 330 s, so a cap of N admits about N / 330 calls a second, sustained.
+ * {@link MeshNodeConfig.admissionReplay}. A call counts towards these limits for
+ * 30 s, so a cap of N admits about N / 30 calls a second, sustained.
  * An unset field keeps its default; an inconsistent set fails `create`.
  */
 export interface AdmissionReplayLimits {

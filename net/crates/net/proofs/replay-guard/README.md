@@ -64,6 +64,10 @@ guards satisfy it.
 - What a limiter guarantees for a peer that was dropped: it starts again with a full burst.
 - What is around the state: the leaf's `RefCell`, the core's mutex, and the metrics. `AdmissionReplayGuard::admit`
   in both borrows or locks, makes one call to the `ReplayState::admit` that is proved, and counts the denial.
+- What the core remembers of a call after `HELD_FOR`, 30 s. The `ReplayState` that is proved is given an
+  `expires_at` no later than that, so what is proved about a call ends there. `Spent`, beside it, refuses the call for
+  the minutes for which its proof may still be good. `forgetting_the_details_changes_no_answer` in the core's
+  tests compares the two together with a guard that keeps everything.
 - `validate`, which refuses some configurations. No theorem about the guards needs it.
 - That a proof is what its caller signed, and that the call id is part of what is signed.
 - How long an admission takes.

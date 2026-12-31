@@ -1130,8 +1130,8 @@ class NetMesh:
         - ``admission_replay``: the size of the replay guard those calls pass
           through: ``max_entries``, ``max_entries_per_caller``,
           ``owner_reserved_entries``, ``max_entries_per_external_org``,
-          ``fair_share_from_percent``. It remembers each call for about 330 s,
-          so a cap of N admits about N / 330 calls a second, sustained.
+          ``fair_share_from_percent``. A call counts for 30 s, so a cap of N
+          admits about N / 30 calls a second, sustained.
         """
         ...
 

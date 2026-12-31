@@ -1517,9 +1517,9 @@ mod mesh_bindings {
         /// How many protected (org-admitted) calls to this node may be
         /// active at once. A call holds its slot until its handler returns.
         pub protected_call_limits: Option<ProtectedCallLimitsJs>,
-        /// The size of the replay guard protected calls pass through. It
-        /// remembers each call for about 330 s, so a cap of N admits about
-        /// N / 330 calls a second, sustained.
+        /// The size of the replay guard protected calls pass through. A call
+        /// counts for 30 s, so a cap of N admits about N / 30 calls a second,
+        /// sustained.
         pub admission_replay: Option<AdmissionReplayJs>,
         /// Pin this node to a specific subnet. Defaults to
         /// `SubnetId::GLOBAL` (no restriction). Visibility checks on

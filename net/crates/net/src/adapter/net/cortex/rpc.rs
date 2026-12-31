@@ -4380,8 +4380,7 @@ impl CallLimits {
     /// The defaults: 4096 / 256 / 512, 30 s verification deadline. The Q1
     /// initial per-caller ceiling was 64, which a caller with a 100 ms handler
     /// met at 640 calls a second. 256 is a sixteenth of the node, the share the
-    /// replay guard gives a caller, and at that handler time leaves the replay
-    /// guard the limit (~1,600 a second). Two callers can now fill their
+    /// replay guard gives a caller, and at that handler time allows 2,560. Two callers can now fill their
     /// organization's 512.
     pub const fn q1_defaults() -> Self {
         Self {
