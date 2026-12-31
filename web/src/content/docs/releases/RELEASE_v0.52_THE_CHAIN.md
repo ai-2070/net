@@ -4,7 +4,7 @@ description: "Release notes for Net v0.52.0 — The Chain — what shipped, what
 ---
 # Net v0.52 — "The Chain"
 
-*Fleetwood Mac, 1977. Until now you needed an invite or a secret key to get on a mesh. v0.52 adds open meshes, which anybody may join with one command, and hubs that anybody may run. Packets now fit the path they take, so large transfers get through networks that lose data. And a pretend car, built to find what breaks, made calls through relays, restarts and shutdowns better. 0.51 and 0.52 nodes work together, except that a wrapped tool limited to certain callers refuses callers on 0.51: upgrade those first.*
+*Fleetwood Mac, 1977. Until now you needed an invite or a secret key to get on a mesh. v0.52 adds open meshes, which anybody may join with one command, and hubs that anybody may run. Packets now fit the path they take, so large transfers get through networks that lose data. And two whole cars now run on Net, modelled computer by computer on a BMW M5 and a Mercedes E-Class. The bugs they found in Net are fixed for everybody. 0.51 and 0.52 nodes work together, except that a wrapped tool limited to certain callers refuses callers on 0.51: upgrade those first.*
 
 ## What's in it
 
@@ -13,6 +13,7 @@ description: "Release notes for Net v0.52.0 — The Chain — what shipped, what
 - **Tools for strangers.** `net-mesh wrap --public` opens a tool to everybody on an open mesh, with limits on calls. Every other tool stays closed to them.
 - **A private mesh beside it.** `--private` runs a mesh of your own on the same machine, with its own key and identity.
 - **Callers prove who they are.** A wrapped tool now goes by the identity a caller has proven. **This applies to private meshes too. Read "How to upgrade" first.**
+- **Two cars on Net.** 10 and 12 computers, about 150 sensors and actuators each, and about 200 services, in an example that you can run. They brake, lose computers, flood and restart, while Net checks every protected call.
 - **Packets that fit.** A node finds the largest packet that each path takes. With 0.5% of the pieces lost, a transfer that failed every time now runs at 110 MB/s.
 - **Calls limited to a part of the mesh.** A service can require that its caller is attached to a certain subnet.
 - **Less traffic and faster protected calls,** and nodes that say goodbye when they stop.
@@ -63,6 +64,47 @@ A node can announce 256 tags and 128 KiB on an open mesh, which is enough for ab
 
 ---
 
+## Two cars on Net
+
+Cars are moving from a hundred small controllers to a few computers that share the work and have to trust each other. The new example `vehicle` builds two of them on Net: a BMW M5 (G90) and a Mercedes-Benz E-Class (W214). Each car is one organization, with a subnet for each domain and a protected service for each thing that a unit can read or do.
+
+| | G90 | W214 |
+|---|---|---|
+| Computers on Net | 10 | 12 |
+| Sensors and actuators behind them | 143 | 150 |
+| Services | 188 | 202 |
+| Calls that the design allows, all answered | 316 | 352 |
+| Other calls, refused | 1,621 | 2,114 |
+
+115 and 134 more calls get through, because units on one computer share its identity. With a node for each partition of a computer there are none.
+
+**It drives, and things go wrong.** Seven scenarios cover braking in a corner, regenerative braking, a cockpit that resets, starting with the key, updating a parked car, the workshop, and a car with only half its software updated. Eleven faults kill nodes, cut cables, make a sensor flood and set a clock wrong. All end as the design says. On cables that lose packets, two answers came late.
+
+| Measured on an M1 Max | |
+|---|---|
+| A unit with priority takes over the brakes | 1 to 5 ms |
+| The unit that holds the brakes dies, and the next one holds them | 81 to 108 ms, of which the design waits up to 100 |
+| A broken sensor sends about 38,000 values in 2 seconds | about 400 get onto Net, and no other call fails |
+| A protected call from one domain to another, through the gateway | 0.2 ms at the median |
+| A computer restarts and finds every service again | 44 to 47 ms at the median |
+| One packet in 200 is lost on every cable | calls take longer, and none fails |
+
+The first three rows were measured again on 0.52.0. The others are from Linux on 29 December, before the last changes to this release.
+
+Run it from `net/crates/net` in a checkout, with `--car g90` or `--car w214`:
+
+```bash
+cargo run --release -p net-mesh-sdk --features net,cortex --example vehicle -- --car g90 --scenario all
+```
+
+`--fault all` runs the faults. `sdk/examples/vehicle/linux.sh` gives each domain a network of its own, in Docker. A recorded run can be replayed, and decides the same again.
+
+**This is a model, not a car.** It is built from public documents, and what those do not say is assumed and marked so in `g90.json` and `w214.json`. BMW and Mercedes-Benz have no part in it. The times are those of a laptop, and nothing here is evidence for a safety certificate. All measurements are in `docs/internal/performance/VEHICLE_TESTBED_SCENARIOS.md`.
+
+The bugs it found in Net are fixed in this release, and most of the next two sections comes from it. What it showed to be missing is under "Not in this release".
+
+---
+
 ## Packets that fit the path
 
 Net filled packets up to 8 KB. On Ethernet that is six pieces, and one lost piece loses all of them. On Linux, enough of these losses made the kernel drop every large packet for up to 30 seconds.
@@ -82,8 +124,6 @@ A node now measures what each path takes, also through relays, and cuts anything
 ---
 
 ## Services, subnets and relays
-
-A new example, `vehicle`, runs the computers of a BMW G90 and a Mercedes W214 on Net, with parts that sleep, reset and break. These came out of it:
 
 - **`serve_org_from`** accepts calls only from callers attached to a subnet that you name. Others are refused before the body of a large request is taken in. A node stays in a subnet with `stay_in_subnet`, also after it reconnects or renews its credentials. These are in Rust, for unary calls.
 - **Everything works through a relay** that works between neighbours: announcements, streams, heartbeats, and calls of any size.
@@ -161,6 +201,7 @@ Bump to 0.52.0 and rebuild. The minimum Rust version stays 1.101. Nodes can be u
 - **Load:** a hub has not been measured with thousands of members.
 - **Rust only so far:** packet size settings, `serve_org_from`, `stay_in_subnet` and `close_stream_gracefully`.
 - **Subnets** limit calls, not packets.
+- **Versions of protected services** are not announced. A caller learns that a provider has another one only when it is refused.
 - **Cheaper bulk data** on small frames, by sending many packets in one system call.
 
 ---
