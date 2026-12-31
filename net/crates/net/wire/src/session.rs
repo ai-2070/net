@@ -7238,8 +7238,9 @@ mod tests {
     fn a_pause_between_sends_is_no_queue() {
         let mut link = Lossy::new();
         for _ in 0..3 {
-            // The last ones are lost, or the grant for them is.
-            let seqs: Vec<_> = (0..20).map(|_| link.send().expect("open")).collect();
+            // The last ones are lost, or the grant for them is. The next one that
+            // arrives has no mark of its own.
+            let seqs: Vec<_> = (0..18).map(|_| link.send().expect("open")).collect();
             link.arrive(seqs[0]);
             link.grant();
             std::thread::sleep(2 * LOSSY_QUEUE);
