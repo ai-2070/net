@@ -237,6 +237,11 @@ pub const PINGWAVE_BATCH_CAPABILITY_TAG: &str = "net.pingwave.batch@1";
 /// Announced like [`ACK_RANGES_CAPABILITY_TAG`].
 pub const SHARED_DATAGRAM_CAPABILITY_TAG: &str = "net.reliable.shared_datagram@1";
 
+/// Capability tag: this node takes such a datagram also behind one routing
+/// header, from a peer it reaches through a relay. The relay passes it on as it
+/// is and does not have to know. Nodes of 0.52.0 take them only directly.
+pub const ROUTED_SHARED_DATAGRAM_CAPABILITY_TAG: &str = "net.reliable.routed_shared_datagram@1";
+
 /// First two bytes (little-endian) of a pingwave batch datagram: `magic`,
 /// a version byte (`1`), a count byte, then `count` 72-byte pingwaves.
 ///
@@ -1199,8 +1204,21 @@ struct ControlSupport {
     ack_ranges: bool,
     /// [`SHARED_DATAGRAM_CAPABILITY_TAG`].
     shared_datagrams: bool,
+    /// [`ROUTED_SHARED_DATAGRAM_CAPABILITY_TAG`].
+    routed_shared_datagrams: bool,
     /// [`EVENT_PIECES_CAPABILITY_TAG`].
     event_pieces: bool,
+}
+
+impl ControlSupport {
+    /// Whether the peer takes an acknowledgement in front of another packet, on
+    /// a path of that kind.
+    fn shares(self, routed: bool) -> bool {
+        match routed {
+            true => self.routed_shared_datagrams,
+            false => self.shared_datagrams,
+        }
+    }
 }
 
 /// [`ControlSupport`] of the peer `node_id`, from its tags in the capability
@@ -1222,6 +1240,7 @@ fn control_support(
     let support = ControlSupport {
         ack_ranges: has(ACK_RANGES_CAPABILITY_TAG),
         shared_datagrams: has(SHARED_DATAGRAM_CAPABILITY_TAG),
+        routed_shared_datagrams: has(ROUTED_SHARED_DATAGRAM_CAPABILITY_TAG),
         event_pieces: has(EVENT_PIECES_CAPABILITY_TAG),
     };
     cache.insert(node_id, (support, Instant::now()));
@@ -36860,6 +36879,82 @@ impl MeshNode {
         });
     }
 
+    /// One Net packet that came to this node behind `routing_header`.
+    ///
+    /// The inner packet is encrypted with the *sender's* session key (not the
+    /// relay's), so we look up the session by session_id in the inner header,
+    /// not by source address.
+    fn take_routed_packet(
+        inner: Bytes,
+        routing_header: RoutingHeader,
+        source: PeerAddr,
+        ctx: &DispatchCtx,
+    ) {
+        let peers = &ctx.peers;
+        let parsed = match ParsedPacket::parse(inner, source) {
+            Some(p) => p,
+            None => return,
+        };
+        // Routed handshake arrival. Strip routing header and
+        // hand to the responder/msg2 dispatcher.
+        if parsed.header.flags.is_handshake() {
+            Self::schedule_routed_handshake(parsed, routing_header, source, ctx);
+            return;
+        }
+        // PERF_AUDIT §2.4 — O(1) reverse-index lookup
+        // (`session_id → node_id`) instead of the prior
+        // O(peers) `iter().find(session_id matches)` scan.
+        // `dispatch_packet` runs on the single receive
+        // task, so the scan serialized ingress at relay
+        // peer counts. The reverse index is populated
+        // alongside `peers.insert` at every registration
+        // site (connect / accept / routed-msg1) and
+        // cleared alongside `peers.remove` in the sweep
+        // loop, so a hit here resolves to the same
+        // `(node_id, session)` pair the scan would have
+        // returned.
+        //
+        // Defensive cross-check: confirm the resolved
+        // entry's session actually carries the matching
+        // session_id. A stale reverse-index entry (the
+        // peer was re-handshaken under the same node_id
+        // but a new session_id, and the rollback /
+        // eviction race left us pointing at the new
+        // entry while the inbound packet was for the
+        // old) would otherwise route the packet to the
+        // wrong session and AEAD would fail open as a
+        // silent drop. The check keeps behavior aligned
+        // with the pre-fix scan, which would have
+        // returned None in the same scenario.
+        let session_id = parsed.header.session_id;
+        let matched = ctx
+            .session_id_to_node
+            .get(&session_id)
+            .map(|e| *e.value())
+            .and_then(|node_id| {
+                peers
+                    .get(&node_id)
+                    .map(|e| (node_id, e.value().session.clone()))
+            })
+            .filter(|(_, session)| session.session_id() == session_id);
+        if let Some((peer_node_id, session)) = matched {
+            // It vouches for the far end of the session, not for
+            // the hop it came by.
+            if parsed.header.flags.is_heartbeat() {
+                if !session.is_receive_lifetime_retired()
+                    && session.verify_and_touch_heartbeat(&parsed)
+                {
+                    Self::publish_heartbeat_liveness(ctx, peer_node_id, source, &session, false);
+                }
+                return;
+            }
+            if Self::process_local_packet(parsed, peer_node_id, &session, ctx) {
+                Self::note_authenticated_liveness(peer_node_id, source, &session, ctx);
+            }
+            session.touch();
+        }
+    }
+
     /// Blind-relay boundary for one UDP datagram. `Some` passes the
     /// (possibly unwrapped) packet on to [`Self::dispatch_packet`]; `None`
     /// means it was a relay control reply, consumed here.
@@ -37414,7 +37509,6 @@ impl MeshNode {
         }
 
         let local_node_id = ctx.local_node_id;
-        let peers = &ctx.peers;
         let router = &ctx.router;
         // Distinguish routed packets from direct packets.
         //
@@ -37459,78 +37553,14 @@ impl MeshNode {
             // Routed packet: parse routing header, decide forward or local
             if let Some(routing_header) = RoutingHeader::from_bytes(&data[..ROUTING_HEADER_SIZE]) {
                 if routing_header.dest_id == local_node_id {
-                    // For us — strip routing header, process the inner Net packet.
-                    // The inner packet is encrypted with the *sender's* session key
-                    // (not the relay's), so we look up the session by session_id
-                    // in the inner header, not by source address.
+                    // For us: strip the routing header. An acknowledgement may
+                    // be in front of another packet, as in a direct datagram.
                     let inner = data.slice(ROUTING_HEADER_SIZE..);
-                    let parsed = match ParsedPacket::parse(inner, source) {
-                        Some(p) => p,
-                        None => return,
-                    };
-                    // Routed handshake arrival. Strip routing header and
-                    // hand to the responder/msg2 dispatcher.
-                    if parsed.header.flags.is_handshake() {
-                        Self::schedule_routed_handshake(parsed, routing_header, source, ctx);
-                        return;
-                    }
-                    // PERF_AUDIT §2.4 — O(1) reverse-index lookup
-                    // (`session_id → node_id`) instead of the prior
-                    // O(peers) `iter().find(session_id matches)` scan.
-                    // `dispatch_packet` runs on the single receive
-                    // task, so the scan serialized ingress at relay
-                    // peer counts. The reverse index is populated
-                    // alongside `peers.insert` at every registration
-                    // site (connect / accept / routed-msg1) and
-                    // cleared alongside `peers.remove` in the sweep
-                    // loop, so a hit here resolves to the same
-                    // `(node_id, session)` pair the scan would have
-                    // returned.
-                    //
-                    // Defensive cross-check: confirm the resolved
-                    // entry's session actually carries the matching
-                    // session_id. A stale reverse-index entry (the
-                    // peer was re-handshaken under the same node_id
-                    // but a new session_id, and the rollback /
-                    // eviction race left us pointing at the new
-                    // entry while the inbound packet was for the
-                    // old) would otherwise route the packet to the
-                    // wrong session and AEAD would fail open as a
-                    // silent drop. The check keeps behavior aligned
-                    // with the pre-fix scan, which would have
-                    // returned None in the same scenario.
-                    let session_id = parsed.header.session_id;
-                    let matched = ctx
-                        .session_id_to_node
-                        .get(&session_id)
-                        .map(|e| *e.value())
-                        .and_then(|node_id| {
-                            peers
-                                .get(&node_id)
-                                .map(|e| (node_id, e.value().session.clone()))
-                        })
-                        .filter(|(_, session)| session.session_id() == session_id);
-                    if let Some((peer_node_id, session)) = matched {
-                        // It vouches for the far end of the session, not for
-                        // the hop it came by.
-                        if parsed.header.flags.is_heartbeat() {
-                            if !session.is_receive_lifetime_retired()
-                                && session.verify_and_touch_heartbeat(&parsed)
-                            {
-                                Self::publish_heartbeat_liveness(
-                                    ctx,
-                                    peer_node_id,
-                                    source,
-                                    &session,
-                                    false,
-                                );
-                            }
-                            return;
-                        }
-                        if Self::process_local_packet(parsed, peer_node_id, &session, ctx) {
-                            Self::note_authenticated_liveness(peer_node_id, source, &session, ctx);
-                        }
-                        session.touch();
+                    if let Some((ack, rest)) = split_shared_datagram(&inner) {
+                        Self::take_routed_packet(ack, routing_header, source, ctx);
+                        Self::take_routed_packet(rest, routing_header, source, ctx);
+                    } else {
+                        Self::take_routed_packet(inner, routing_header, source, ctx);
                     }
                 } else {
                     // §12 F1: the `dest_id == local_node_id` test is
@@ -41612,7 +41642,6 @@ impl MeshNode {
             && in_order
             && parsed.header.subprotocol_id == 0
             && parsed.header.flags.is_reliable()
-            && !routed
             && matches!(peer_addr, PeerAddr::Udp(_)))
         .then(|| AckWait::for_packet(Instant::now(), payload_bytes, window))
         .flatten()
@@ -41622,7 +41651,7 @@ impl MeshNode {
                 &ctx.capability_fold,
                 peer_node_id,
             )
-            .shared_datagrams
+            .shares(routed)
         });
         // Enqueue for the per-mesh drainer (`spawn_stream_grant_drainer_loop`).
         // The latest `total_consumed` of a stream wins, because grants are
@@ -56656,8 +56685,13 @@ impl MeshNode {
         let mut dropped_for_test = false;
         for (index, (events, wire_bytes)) in packets.packets.iter().enumerate() {
             // Acknowledgements that waited for a packet to this peer go in front.
-            let shares =
-                index == 0 && route.header.is_none() && matches!(dest_addr, PeerAddr::Udp(_));
+            // What waits, waits for a peer that takes it. But that peer may have
+            // moved behind a relay since, and not take it there.
+            let takes_it = || {
+                let (cache, fold) = (&self.control_support_cache, &self.capability_fold);
+                route.header.is_none() || control_support(cache, fold, peer_node_id).shares(true)
+            };
+            let shares = index == 0 && matches!(dest_addr, PeerAddr::Udp(_)) && takes_it();
             let ack = shares.then(|| {
                 let riding = (self.pending_stream_grants.lock())
                     .take_for_a_ride(session.session_id(), *wire_bytes as usize);
@@ -56680,8 +56714,12 @@ impl MeshNode {
             // routing table's next hop when there was no header: a stale or
             // different entry there sent the first copy one way and its
             // retransmits another (CODE_REVIEW_2026_10_28 AIB-4).
+            let both;
             let wire = match ack.flatten() {
-                Some(ack) => [&ack[..], &packet[..]].concat().into(),
+                Some(ack) => {
+                    both = [&ack[..], &packet[..]].concat();
+                    route.frame(&both)
+                }
                 None => route.frame(&packet),
             };
 
@@ -57600,6 +57638,7 @@ impl MeshNode {
         };
         let caps = if self.config.enable_shared_datagrams {
             caps.add_tag(SHARED_DATAGRAM_CAPABILITY_TAG.to_string())
+                .add_tag(ROUTED_SHARED_DATAGRAM_CAPABILITY_TAG.to_string())
         } else {
             caps
         };

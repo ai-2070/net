@@ -1094,17 +1094,48 @@ async fn rpc_unserved_service_is_answered_not_found_promptly() {
     assert_eq!(&reply.body[..], b"still here");
 }
 
+/// Give the two a session through a third node, which is returned.
+async fn connect_through_a_relay(a: &Arc<MeshNode>, b: &Arc<MeshNode>) -> Arc<MeshNode> {
+    let relay = build_node().await;
+    let at = relay.local_addr();
+    for node in [&relay, a, b] {
+        node.start();
+    }
+    for node in [a, b] {
+        let there = node.connect_via(at, relay.public_key(), relay.node_id());
+        there.await.expect("the relay is there");
+    }
+    let through = a.connect_via(at, b.public_key(), b.node_id());
+    through.await.expect("the relay passes it on");
+    relay
+}
+
 /// What `calls` small calls in turn cost: `(shared, sent)`, the
 /// acknowledgements of both sides that rode with another packet, and the ones
 /// that took a datagram of their own.
 async fn acknowledgements_of(calls: u64, caller_shares: bool, server_shares: bool) -> (u64, u64) {
+    acknowledgements_on(false, calls, caller_shares, server_shares).await
+}
+
+/// `relayed`: the two have no path but through a third node.
+async fn acknowledgements_on(
+    relayed: bool,
+    calls: u64,
+    caller_shares: bool,
+    server_shares: bool,
+) -> (u64, u64) {
     let node = |shares| async move {
         let cfg = test_config().with_shared_datagrams(shares);
         let node = MeshNode::new(EntityKeypair::generate(), cfg).await;
         Arc::new(node.expect("MeshNode::new"))
     };
     let (caller, server) = (node(caller_shares).await, node(server_shares).await);
-    handshake_pair(&caller, &server).await;
+    let _relay = if relayed {
+        Some(connect_through_a_relay(&caller, &server).await)
+    } else {
+        handshake_pair(&caller, &server).await;
+        None
+    };
     let _serve = server.serve_rpc("echo", Arc::new(EchoHandler)).unwrap();
     for node in [&caller, &server] {
         let announced = node.announce_capabilities(Default::default()).await;
@@ -1152,6 +1183,17 @@ async fn an_acknowledgement_rides_with_the_response() {
     let (shared, sent) = acknowledgements_of(CALLS, true, true).await;
     assert!(shared > CALLS, "{shared} shared, {sent} sent alone");
     assert!(sent < CALLS / 2, "{shared} shared, {sent} sent alone");
+}
+
+/// So it is through a relay, which has two datagrams to pass on and not four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledgement_rides_through_a_relay() {
+    const CALLS: u64 = 300;
+    let (shared, sent) = acknowledgements_on(true, CALLS, true, true).await;
+    assert!(shared > CALLS, "{shared} shared, {sent} sent alone");
+    assert!(sent < CALLS / 2, "{shared} shared, {sent} sent alone");
+    let (shared, _) = acknowledgements_on(true, 50, true, false).await;
+    assert_eq!(shared, 0, "to or from a peer that does not take them");
 }
 
 /// A peer that does not announce it, such as an older version, gets one packet
