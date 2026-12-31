@@ -25,7 +25,7 @@ use crate::route_hop::SharedHopReplayWindow;
 // `SharedPacketPool` is intentionally absent — `NetSession` uses
 // only `SharedLocalPool` as the single TX-side AEAD source.
 use crate::parsed_packet::ParsedPacket;
-use crate::path::Path;
+use crate::path::{LeastRoundTrip, Path};
 use crate::pool::SharedLocalPool;
 use crate::protocol::{NackPayload, PacketFlags};
 use crate::reliability::nack::Missing;
@@ -46,15 +46,29 @@ use crate::stream_window::{NamedSeq, StreamNack, StreamReset, StreamResetAck, St
 ///
 /// Time only decides where no grant does. One that names a later packet tells
 /// what was lost before it at once ([`SentMarks`]). This is for what was lost
-/// last, and for a receiver older than 0.51, which names nothing. Once a round
-/// trip is known, the wait is [`RECLAIM_ROUND_TRIPS`] of them, but at least
-/// [`LEAST_RECLAIM_AFTER`] and at most this.
+/// last, for a grant that was lost itself, and for a receiver older than 0.51,
+/// which names nothing. Once a round trip is known, the wait is
+/// [`RECLAIM_ROUND_TRIPS`] of them, but at least [`LEAST_RECLAIM_AFTER`]. It
+/// doubles while the peer stays silent, up to this.
+///
+/// While the round trips show a queue on the path, and for [`QUEUE_HOLDS`] after,
+/// nothing is written off sooner than this. Nothing else slows such a stream
+/// down: what it loses to an overloaded path narrows its window, and that keeps
+/// the queue short for everyone else.
 pub const FIRE_AND_FORGET_RECLAIM_AFTER: Duration = Duration::from_secs(2);
 
-/// See [`FIRE_AND_FORGET_RECLAIM_AFTER`]. A receiver may be busy for a while,
-/// or wait for half a window before it grants.
+/// See [`FIRE_AND_FORGET_RECLAIM_AFTER`]. It can be short: what was written off
+/// and arrives after all is taken back.
 const RECLAIM_ROUND_TRIPS: u32 = 4;
-const LEAST_RECLAIM_AFTER: Duration = Duration::from_millis(200);
+const LEAST_RECLAIM_AFTER: Duration = Duration::from_millis(20);
+
+/// A round trip that is longer than the shortest by this, or by a quarter if
+/// that is more, shows a queue. A receiver can take some milliseconds to grant.
+const LOSSY_QUEUE: Duration = Duration::from_millis(10);
+
+/// How long a queue counts after the last round trip that showed it. All of the
+/// window can be lost to it, and then the stream stands still for as long.
+const QUEUE_HOLDS: Duration = Duration::from_secs(1);
 
 /// TIME_WAIT-style quarantine window after `close_stream`. A
 /// `StreamWindow` grant that arrives for a stream closed within
@@ -3659,8 +3673,19 @@ struct ReclaimCheckpoint {
 struct SentMarks {
     /// Oldest first.
     marks: VecDeque<SentMark>,
-    /// How long the newest mark that a grant went past had taken.
+    /// How long it took from the newest mark that a grant named to that grant.
+    /// One that names a later sequence tells nothing: that may have been sent
+    /// much later, after a pause.
     round_trip: Option<Duration>,
+    least_round_trip: LeastRoundTrip,
+    /// Since when every round trip was long. If one that began after that is
+    /// long as well, there is a queue. Otherwise something only stopped for a
+    /// moment, such as a busy host, and what was on its way then was late.
+    slow_since: Option<Instant>,
+    /// When a round trip last showed a queue.
+    queued_at: Option<Instant>,
+    /// How often time has decided since the peer was heard.
+    silent: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3693,19 +3718,45 @@ impl SentMarks {
     /// The peer has seen sequences below `end`. The bytes that were sent below
     /// it: at least, if that is news, and at most, if that is known.
     fn seen(&mut self, end: u64) -> (Option<u64>, Option<u64>) {
+        self.silent = 0;
         let mut newest = None;
         while let Some(mark) = self.marks.front().copied().filter(|mark| mark.end <= end) {
             newest = Some(mark);
             self.marks.pop_front();
         }
-        if let Some(mark) = newest {
-            self.round_trip = Some(SystemClock::now().saturating_duration_since(mark.at));
-            if mark.end == end {
-                return (Some(mark.bytes), Some(mark.bytes));
+        let named = newest.filter(|mark| mark.end == end);
+        if let Some(mark) = named {
+            let now = SystemClock::now();
+            let round_trip = now.saturating_duration_since(mark.at);
+            let least = self.least_round_trip.with(round_trip, now);
+            if round_trip <= least + LOSSY_QUEUE.max(least / 4) {
+                self.slow_since = None;
+            } else if mark.at >= *self.slow_since.get_or_insert(now) {
+                self.queued_at = Some(now);
             }
+            self.round_trip = Some(round_trip);
         }
-        let at_least = newest.map(|mark| mark.bytes);
-        (at_least, self.marks.front().map(|mark| mark.bytes))
+        let at_most = named.or(self.marks.front().copied());
+        let at_least = newest.filter(|_| !self.is_queued());
+        (at_least.map(|m| m.bytes), at_most.map(|m| m.bytes))
+    }
+
+    /// Whether there is a queue on the path, or was one a moment ago.
+    fn is_queued(&self) -> bool {
+        self.queued_at.is_some_and(|at| at.elapsed() < QUEUE_HOLDS)
+    }
+
+    /// See [`FIRE_AND_FORGET_RECLAIM_AFTER`].
+    fn reclaim_after(&self) -> Duration {
+        let most = FIRE_AND_FORGET_RECLAIM_AFTER;
+        let round_trip = self.round_trip.filter(|_| !self.is_queued());
+        round_trip.map_or(most, |round_trip| {
+            round_trip
+                .saturating_mul(RECLAIM_ROUND_TRIPS)
+                .max(LEAST_RECLAIM_AFTER)
+                .saturating_mul(1 << self.silent.min(16))
+                .min(most)
+        })
     }
 }
 
@@ -5133,15 +5184,10 @@ impl StreamState {
 
     /// How long what was sent may be neither reported nor overtaken.
     fn reclaim_after(&self) -> Duration {
-        let round_trip = match self.tx_promoted() {
-            true => None,
-            false => self.tx_marks.lock().round_trip,
-        };
-        round_trip.map_or(FIRE_AND_FORGET_RECLAIM_AFTER, |round_trip| {
-            round_trip
-                .saturating_mul(RECLAIM_ROUND_TRIPS)
-                .clamp(LEAST_RECLAIM_AFTER, FIRE_AND_FORGET_RECLAIM_AFTER)
-        })
+        match self.tx_promoted() {
+            true => FIRE_AND_FORGET_RECLAIM_AFTER,
+            false => self.tx_marks.lock().reclaim_after(),
+        }
     }
 
     /// After a refund: a send that took long enough was written off already, or
@@ -5316,7 +5362,10 @@ impl StreamState {
         // has something on its way never comes to the sent watermark.
         let sent = self.tx_bytes_sent.load(Ordering::Acquire);
         let seen = seen.filter(|_| !self.tx_promoted());
-        let (at_least, at_most) = seen.map_or((None, None), |end| self.tx_marks.lock().seen(end));
+        let (at_least, at_most) = match seen {
+            Some(end) => self.tx_marks.lock().seen(end),
+            None => (None, None),
+        };
         let most = at_most.map_or(sent, |most| most.max(self.max_consumed_seen()).min(sent));
         let mut corrected = corrected;
         if written_off > 0 && corrected > most {
@@ -5575,6 +5624,9 @@ impl StreamState {
             sent: sent_now,
             at: now,
         };
+        if lost > 0 {
+            self.tx_marks.lock().silent += 1;
+        }
         lost
     }
 
@@ -7122,21 +7174,77 @@ mod tests {
         link.arrive(seq);
         link.grant();
         assert_eq!(link.state().reclaim_after(), LEAST_RECLAIM_AFTER);
-        for (round_trip, wait) in [(100, 400), (400, 1_600), (900, 2_000)] {
-            let round_trip = Some(Duration::from_millis(round_trip));
-            link.state().tx_marks.lock().round_trip = round_trip;
-            let wait = Duration::from_millis(wait);
-            assert_eq!(link.state().reclaim_after(), wait);
-        }
+        let set = |change: fn(&mut SentMarks)| change(&mut link.state().tx_marks.lock());
+        set(|marks| marks.round_trip = Some(Duration::from_millis(100)));
+        assert_eq!(link.state().reclaim_after(), Duration::from_millis(400));
+        set(|marks| marks.silent = 2);
+        assert_eq!(link.state().reclaim_after(), Duration::from_millis(1_600));
+        set(|marks| marks.silent = 100);
+        assert_eq!(link.state().reclaim_after(), FIRE_AND_FORGET_RECLAIM_AFTER);
 
-        // The link is cut: a window is lost, and the next is sent soon.
-        link.state().tx_marks.lock().round_trip = Some(Duration::from_millis(1));
-        while link.send().is_some() {}
+        // The link is cut: each window is lost. The next one is sent soon, and
+        // the one after that later, as a peer may only be busy.
+        set(|marks| (marks.round_trip, marks.silent) = (Some(Duration::from_millis(1)), 0));
         let cut = Instant::now();
-        while link.send().is_none() {
-            assert!(cut.elapsed() < Duration::from_secs(1), "still shut");
+        let mut windows = 0;
+        while cut.elapsed() < Duration::from_millis(600) {
+            while link.send().is_some() {
+                windows += 1;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
+        let windows = windows / 100;
+        assert!((2..=6).contains(&windows), "{windows} windows into nothing");
+    }
+
+    /// On an overloaded path, giving back what was lost would only keep the
+    /// queue full, and everything else on that path waits in it.
+    #[test]
+    fn loss_with_a_queue_on_the_path_narrows_the_window() {
+        let mut link = Lossy::new();
+        // Twelve packets are lost and the next arrives. It has a mark, as the
+        // first and then each fourth has.
+        let lose = |link: &mut Lossy, wait: Duration| {
+            (0..12).for_each(|_| drop(link.send().expect("open")));
+            let seq = link.send().expect("open");
+            std::thread::sleep(wait);
+            link.arrive(seq);
+            link.grant();
+        };
+        let slow = 2 * LOSSY_QUEUE;
+        lose(&mut link, Duration::ZERO);
+        assert_eq!(link.taken(), 0, "a bad cable");
+        lose(&mut link, slow);
+        assert_eq!(link.taken(), 0, "it may only have stopped for a moment");
+        lose(&mut link, Duration::ZERO);
+        lose(&mut link, slow);
+        assert_eq!(link.taken(), 0, "and once more");
+        lose(&mut link, slow);
+        assert_eq!(link.taken(), 12, "a queue");
+        assert_eq!(link.state().reclaim_after(), FIRE_AND_FORGET_RECLAIM_AFTER);
+        lose(&mut link, Duration::ZERO);
+        assert_eq!(link.taken(), 24, "it may be back at once");
+
+        let long_ago = SystemClock::now() - QUEUE_HOLDS;
+        link.state().tx_marks.lock().queued_at = Some(long_ago);
+        lose(&mut link, Duration::ZERO);
+        assert_eq!(link.taken(), 0, "it is gone");
+    }
+
+    /// The time between two pictures of a camera is no round trip, though a
+    /// grant for the second is the first to go past what the first one sent.
+    #[test]
+    fn a_pause_between_sends_is_no_queue() {
+        let mut link = Lossy::new();
+        for _ in 0..3 {
+            // The last ones are lost, or the grant for them is.
+            let seqs: Vec<_> = (0..20).map(|_| link.send().expect("open")).collect();
+            link.arrive(seqs[0]);
+            link.grant();
+            std::thread::sleep(2 * LOSSY_QUEUE);
+        }
+        assert!(link.state().reclaim_after() < LOSSY_QUEUE * 3);
+        assert!(link.taken() <= 24, "{}", link.taken());
     }
 
     /// Only fire-and-forget bytes are ever presumed lost: a reliable

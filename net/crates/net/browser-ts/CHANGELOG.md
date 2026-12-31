@@ -18,7 +18,7 @@ the README on why it is a sibling package rather than a sub-path.
 
 - **A lossy stream no longer stalls while packets are lost.** Lost bytes
   held their part of the 64 KiB send window for 2 to 4 seconds. The peer's
-  next grant now gives it back. No API change.
+  next grant now gives it back, unless the link is overloaded. No API change.
 - **`disconnected` is raised when the anchor is lost.** The leaf notices
   the closed or failed connection, ends the session and fails the calls
   on it. The event has a new optional `peerNode`: compare it with the

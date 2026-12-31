@@ -94,8 +94,9 @@ The window is the whole mechanism. Once that much data is in flight and
 unacknowledged, sends fail with a backpressure error until the peer catches up.
 
 On a fire-and-forget stream, what gets lost does not count against the window
-for longer than about a round trip. If the peer falls silent, the sender waits
-at least 200 ms, and at most 2 seconds, before it takes what is missing for lost.
+for longer than about a round trip. An overloaded link is the exception: there it
+counts for up to a few seconds, so the stream slows down and leaves room for
+others.
 
 ## Backpressure is a signal, not a policy
 
