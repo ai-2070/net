@@ -1,0 +1,19 @@
+net/crates/net/docs/TRANSPORT.md
+  s_fc24630b08c695::t_6d8509803d3c8f 168
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bb2e0eeda29d93a07d36d6b14445b60e3ccbcf9d",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
