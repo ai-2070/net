@@ -5,6 +5,7 @@
 //! the machine's own: on macOS, loopback alone takes several milliseconds now and
 //! then while the machine has little to do.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,6 +62,26 @@ impl Beside {
     }
 }
 
+/// Reads that failed for one reason, and when the first and the last one did.
+#[derive(Clone, Copy, Debug)]
+pub struct Failed {
+    pub times: usize,
+    pub from: Duration,
+    pub to: Duration,
+}
+
+/// By the caller's node, the provider's node and the error.
+type Failures = BTreeMap<String, Failed>;
+
+fn add_failures(all: &mut Failures, more: Failures) {
+    for (why, one) in more {
+        let all = all.entry(why).or_insert(Failed { times: 0, ..one });
+        all.times += one.times;
+        all.from = all.from.min(one.from);
+        all.to = all.to.max(one.to);
+    }
+}
+
 #[derive(Debug)]
 pub struct Driven {
     /// Reads of sensors that change every 10 ms or more often.
@@ -68,7 +89,7 @@ pub struct Driven {
     pub control_late: usize,
     pub other: Times,
     pub other_late: usize,
-    pub failed: usize,
+    pub failures: Failures,
     /// The bare ping.
     pub machine: Times,
     pub took: Duration,
@@ -80,6 +101,12 @@ pub struct Driven {
     pub update_bytes: u64,
     /// The longest that one of its senders waited to send [`UPDATE_CHUNK`].
     pub update_waited: Duration,
+}
+
+impl Driven {
+    pub fn failed(&self) -> usize {
+        self.failures.values().map(|one| one.times).sum()
+    }
 }
 
 impl fmt::Display for Driven {
@@ -95,8 +122,18 @@ impl fmt::Display for Driven {
             self.other,
             rate(&self.other),
             self.other_late,
-            self.failed
+            self.failed()
         )?;
+        let mut failures: Vec<_> = self.failures.iter().collect();
+        failures.sort_by_key(|(_, one)| std::cmp::Reverse(one.times));
+        for (why, one) in failures {
+            let (from, to) = (one.from.as_secs_f64(), one.to.as_secs_f64());
+            let times = one.times;
+            write!(
+                f,
+                "\n    FAILED {times} times from {from:.1} s to {to:.1} s: {why}"
+            )?;
+        }
         write!(f, "\n    without Net: {}", self.machine)?;
         if self.pictures_sent > 0 {
             write!(
@@ -139,10 +176,10 @@ pub async fn drive(
         let callers = service.callers.iter();
         for unit in callers.filter(|unit| car.topology.crosses(unit, service)) {
             let (car, unit, name) = (car.clone(), unit.clone(), service.name.clone());
-            let (period_ms, stop) = (sensor.period_ms, stop.clone());
+            let (host, period_ms, stop) = (service.host.clone(), sensor.period_ms, stop.clone());
             let phase = noise(readers.len() as u64) * period_ms as f64;
             readers.push(tokio::spawn(async move {
-                let (mut times, mut late, mut failed) = (Times::new()?, 0, 0);
+                let (mut times, mut late, mut failures) = (Times::new()?, 0, Failures::new());
                 tokio::time::sleep(Duration::from_secs_f64(phase / 1e3)).await;
                 let mut due = every(period_ms);
                 while !stop.load(Ordering::Relaxed) {
@@ -150,11 +187,21 @@ pub async fn drive(
                     let sent = Instant::now();
                     match car.call(&unit, &name, 0.0, Vec::new()).await {
                         Ok(_) => times.add(sent),
-                        Err(_) => failed += 1,
+                        Err(error) => {
+                            let at = begun.elapsed();
+                            let (from, to) = (car.topology.node_of(&unit), &host);
+                            let why = format!("{from} to {to}: {error:.200}");
+                            let one = Failed {
+                                times: 1,
+                                from: at,
+                                to: at,
+                            };
+                            add_failures(&mut failures, Failures::from([(why, one)]));
+                        }
                     }
                     late += usize::from(sent.elapsed() > Duration::from_millis(period_ms));
                 }
-                Ok::<_, Error>((period_ms, times, late, failed))
+                Ok::<_, Error>((period_ms, times, late, failures))
             }));
         }
     }
@@ -166,7 +213,7 @@ pub async fn drive(
         control_late: 0,
         other: Times::new()?,
         other_late: 0,
-        failed: 0,
+        failures: Failures::new(),
         machine: ping.join().map_err(|_| "the ping panicked")??,
         took,
         pictures_sent: 0,
@@ -176,14 +223,14 @@ pub async fn drive(
         update_waited: Duration::ZERO,
     };
     for reader in readers {
-        let (period_ms, times, late, failed) = reader.await??;
+        let (period_ms, times, late, failures) = reader.await??;
         let (all, all_late) = match period_ms {
             ..=CONTROL_MS => (&mut driven.control, &mut driven.control_late),
             _ => (&mut driven.other, &mut driven.other_late),
         };
         all.merge(&times)?;
         *all_late += late;
-        driven.failed += failed;
+        add_failures(&mut driven.failures, failures);
     }
     // The last pictures are still on their way: until none came for a while.
     let count = |of: &AtomicU64| of.load(Ordering::Relaxed);

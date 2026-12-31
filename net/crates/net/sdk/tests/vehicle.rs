@@ -315,6 +315,28 @@ async fn a_bridge_without_its_limit_is_found_out() {
     assert!(wrong, "{report}");
 }
 
+/// A drive says which of its reads failed and why, and counts no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_names_the_reads_that_fail() {
+    let _machine = MACHINE.write().await;
+    let topology = topology(&G90, "specialized");
+    let car = Car::start(topology, G90.policy, 1, &BTreeMap::new(), None).await;
+    let car = Arc::new(car.expect("the car starts"));
+    let (unit, sensor) = G90.race[2];
+    car.revoke(unit, sensor).await.expect("it is taken back");
+    let time = Duration::from_millis(500);
+    let driven = loads::drive(&car, &G90, loads::Beside::Nothing, time).await;
+    let driven = driven.expect("the car drives");
+    println!("{driven}");
+    assert!(driven.failed() > 0 && driven.control.count() > 0);
+    let between = format!("{} to brake: ", car.topology.node_of(unit));
+    for why in driven.failures.keys() {
+        assert!(why.starts_with(&between), "{why}");
+    }
+    let said = format!("FAILED {} times", driven.failed());
+    assert!(driven.to_string().contains(&said));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_sensor_is_read_beside_cameras_and_an_update() {
     let _machine = MACHINE.write().await;
@@ -328,7 +350,7 @@ async fn every_sensor_is_read_beside_cameras_and_an_update() {
     let driven = loads::drive(&car, &G90, update, Duration::from_secs(1)).await;
     let driven = driven.expect("the car drives");
     println!("{driven}");
-    assert_eq!(driven.failed, 0);
+    assert!(driven.failures.is_empty(), "{driven}");
     assert!(driven.control.count() > 0 && driven.update_bytes > 0);
     // A camera does not wait, and this build is slow: some pictures are refused.
     // What was taken arrives, unless Linux dropped packets that a node was too
