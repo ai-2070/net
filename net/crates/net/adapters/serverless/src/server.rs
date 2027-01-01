@@ -240,21 +240,23 @@ async fn one_ask(stream: TcpStream, forward: Forward, secret: String) -> std::io
         // nothing about the secret.
         Ok(e) if Sha256::digest(&e.secret) == Sha256::digest(&secret) => obey(&forward, e.ask)
             .await
-            .unwrap_or_else(|code| json!({ "refused": code })),
+            .unwrap_or_else(|why| json!({ "refused": why })),
         _ => json!({ "refused": Code::Unauthenticated }),
     };
     write.write_all(format!("{reply}\n").as_bytes()).await
 }
 
-async fn obey(forward: &Forward, ask: Ask) -> Result<Value, Code> {
+async fn obey(forward: &Forward, ask: Ask) -> Result<Value, String> {
+    let text = |code: Code| code.to_string();
     match ask {
-        Ask::Status => serde_json::to_value(forward.status(now_ms())).map_err(|_| Code::Busy),
+        Ask::Status => serde_json::to_value(forward.status(now_ms())).map_err(|e| e.to_string()),
         Ask::IssueToken { scope } => {
-            let (secret, id) = forward.issue(&scope).await?;
+            let (secret, id) = forward.issue(&scope).await.map_err(text)?;
             Ok(json!({ "token": secret.reveal(), "id": id.to_string() }))
         }
         Ask::RevokeToken { id } => {
-            forward.revoke(&CredentialId(contract::key(&id)?)).await?;
+            let id_bytes = contract::key(&id).map_err(text)?;
+            forward.revoke(&CredentialId(id_bytes)).await?;
             Ok(json!({ "revoked": id }))
         }
         Ask::Disable { deployment } => {

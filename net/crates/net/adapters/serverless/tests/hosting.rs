@@ -263,6 +263,26 @@ async fn the_operator_sets_up_and_runs_it_from_the_command_line() {
     let f = setup.start().await;
     let (_, reply) = f.bearer(&child, "/v1/tokens/delegate", ask).await;
     assert_eq!(reply["code"], "unauthenticated");
+
+    // The log names a deployment's key like a token. It is not revoked like one.
+    let key = f.workloads["orders"].verifying_key().to_bytes();
+    let id = net_serverless::ledger::workload_id(&key).to_string();
+    let why = cli(&setup, &["revoke-token", &id]).unwrap_err();
+    assert!(why.contains("disable orders"), "{why}");
+    assert_eq!(f.put("orders", "fn.a", 0).await.0, 200);
+
+    // What cannot be written down is said to be, and holds until the next start. What
+    // it offers ends all the same.
+    let file = setup
+        .state
+        .identity_dir("orders", false)
+        .join("deployment.json");
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    let why = cli(&setup, &["disable", "orders"]).unwrap_err();
+    assert!(why.contains("not on disk"), "{why}");
+    assert!(f.forward.status(now_ms()).registrations[0].live.is_none());
+    std::fs::write(&file, good).unwrap();
     cli(&setup, &["disable", "orders"]).unwrap();
     assert_eq!(
         f.put("orders", "fn.a", 0).await.1["code"],

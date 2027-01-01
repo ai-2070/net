@@ -751,20 +751,42 @@ impl Forward {
     }
 
     /// Revoke a token, with everything made from it. For the operator.
-    pub async fn revoke(&self, id: &CredentialId) -> Result<(), Code> {
+    pub async fn revoke(&self, id: &CredentialId) -> Result<(), String> {
+        // The log names these next to tokens. Revoked here, one would be good again
+        // after a restart, and what it registered would stand.
+        if let Some(label) = self.0.ledger.deployment(id) {
+            return Err(format!(
+                "that is no token but the key of '{label}': use `disable {label}`"
+            ));
+        }
         if !self.0.ledger.revoke(id) {
-            return Err(Code::NotFound);
+            return Err(text(Code::NotFound));
         }
         tracing::info!(token = %id, "revoked");
-        // It is revoked in memory whatever happens to the file.
-        self.keep_tokens(id).await
+        self.keep_tokens(id).await.map_err(|_| {
+            "revoked, but not on disk: it is good again after a restart unless this is repeated"
+                .to_string()
+        })
     }
 
     /// Disable a deployment's workload key, and end what it offers. For the operator.
-    pub async fn disable(&self, label: &str) -> Result<(), Code> {
+    pub async fn disable(&self, label: &str) -> Result<(), String> {
         let inner = &self.0;
-        let id = inner.workloads.get(label).ok_or(Code::NotFound)?;
+        let id = inner
+            .workloads
+            .get(label)
+            .ok_or_else(|| text(Code::NotFound))?;
         inner.ledger.revoke(id);
+        // Before anything that can fail for another reason, as this is what keeps it
+        // disabled after a restart.
+        let path = inner
+            .state
+            .identity_dir(label, false)
+            .join("deployment.json");
+        let marked = State::read_json(&path).and_then(|mut deployment: Deployment| {
+            deployment.disabled = true;
+            State::write_json(&path, &deployment)
+        });
         let name = label.to_string();
         let ended = self
             .change(move |_, offers| {
@@ -774,18 +796,21 @@ impl Forward {
                 }
                 Ok(ended)
             })
-            .await
-            .map_err(|r| r.code)?;
-        self.after_end(&ended).await;
-        let path = inner
-            .state
-            .identity_dir(label, false)
-            .join("deployment.json");
-        let mut deployment: Deployment = State::read_json(&path).map_err(|_| Code::Busy)?;
-        deployment.disabled = true;
-        State::write_json(&path, &deployment).map_err(|_| Code::Busy)?;
+            .await;
+        if let Ok(ended) = &ended {
+            self.after_end(ended).await;
+        }
         tracing::info!(deployment = %label, "disabled");
-        Ok(())
+        marked.map_err(|e| {
+            format!("disabled, but not on disk: it is good again after a restart unless this is repeated ({e})")
+        })?;
+        match ended {
+            Ok(_) => Ok(()),
+            Err(r) => Err(format!(
+                "disabled, but what it offers was not ended on disk: {}",
+                r.code
+            )),
+        }
     }
 
     /// Everything that runs out soon.
