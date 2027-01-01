@@ -175,6 +175,23 @@ cannot return:
 `NRPC_TYPED_HANDLER_ERROR` instead. A native handler could return them too: they are
 what the provider says, as any application status is.
 
+**What the forward makes of a call's end.** Only what is known to have stopped short of
+the provider's code is `refused` or `denied`:
+
+| The mesh says | Outcome |
+|---|---|
+| Nobody found, or no such service there any more | `refused`, `no_provider` |
+| Found, and no grant to call it; no dispatcher grant for the capability | `refused`, `credentials` |
+| No session with the provider | `refused`, `provider_not_connected` |
+| The provider has no room | `refused`, `busy` |
+| Admission refused | `denied` |
+| An application status (`0x8000` and up, but those above) | `app_error` |
+| A panic, a service that stopped meanwhile, a lost or oversized answer, a lost connection | `unknown` |
+
+If several dispatcher grants cover the capability, the one for exactly it is used
+first. Another is tried only if the SDK refused before it sent anything. A deployment
+does not find its own registrations.
+
 ## 5. Delivery to an endpoint
 
 The forward posts to the registered endpoint:

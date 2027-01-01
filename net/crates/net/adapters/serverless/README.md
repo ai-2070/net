@@ -35,6 +35,11 @@ default.
 The forward listens on loopback without TLS. Put a proxy that ends TLS in front of it,
 and give that proxy the forward's port only.
 
+To **call**, a deployment needs a dispatcher grant, and for a partner's capability the
+partner's grant too (`grant-NAME.json` with `audience-NAME.key`). Membership alone lets it
+offer. Callers with only a token share one identity, which `net-forward add-shared`
+makes: providers see that one, and the log here says which token it was.
+
 ## Run
 
 | | |

@@ -392,6 +392,17 @@ impl Running {
 
     /// Send a request that `label` signs, and check the reply's signature.
     pub async fn signed(&self, label: &str, path: &str, body: Value) -> (u16, Value) {
+        self.signed_times(1, label, path, body).await.remove(0)
+    }
+
+    /// Send the same signed bytes `times` times.
+    pub async fn signed_times(
+        &self,
+        times: usize,
+        label: &str,
+        path: &str,
+        body: Value,
+    ) -> Vec<(u16, Value)> {
         let body = body.to_string().into_bytes();
         let timestamp = now_ms();
         let nonce: [u8; 16] = Identity::generate().entity_id().as_bytes()[..16]
@@ -415,7 +426,11 @@ impl Running {
             (contract::H_TIMESTAMP, timestamp.to_string()),
             (contract::H_SIGNATURE, signature),
         ];
-        self.send(path, &nonce, &headers, &body).await
+        let mut replies = Vec::new();
+        for _ in 0..times {
+            replies.push(self.send(path, &nonce, &headers, &body).await);
+        }
+        replies
     }
 
     pub async fn bearer(&self, token: &str, path: &str, body: Value) -> (u16, Value) {
@@ -456,6 +471,25 @@ impl Running {
         (status, serde_json::from_slice(&body).unwrap())
     }
 
+    /// What an invocation by `label` came to, and its detail.
+    pub async fn invoke(&self, label: &str, org: &Org, capability: &str) -> String {
+        brief(
+            &self
+                .signed(label, "/v1/invoke", invocation(org, capability, 5_000))
+                .await,
+        )
+    }
+
+    pub async fn query(&self, label: &str, org: &Org, capability: &str) -> (u64, u64, u64) {
+        let body = json!({
+            "contract": CONTRACT, "organization": org.hex(), "capability": capability,
+        });
+        let (status, r) = self.signed(label, "/v1/query", body).await;
+        assert_eq!(status, 200, "{r}");
+        let n = |name: &str| r[name].as_u64().unwrap();
+        (n("found"), n("callable"), n("connected"))
+    }
+
     pub async fn put(&self, label: &str, capability: &str, replaces: u64) -> (u16, Value) {
         self.put_with(label, capability, replaces, "same_org", HOST)
             .await
@@ -491,6 +525,27 @@ impl Running {
         });
         self.signed(label, "/v1/registrations/withdraw", body).await
     }
+}
+
+pub fn invocation(org: &Org, capability: &str, deadline_ms: u64) -> Value {
+    json!({
+        "contract": CONTRACT, "call_shape": "unary", "organization": org.hex(),
+        "capability": capability, "deadline_ms": deadline_ms, "payload_b64": "aGk=",
+    })
+}
+
+/// An outcome with its one detail, such as `refused quota`.
+pub fn brief((_, reply): &(u16, Value)) -> String {
+    let payload = reply["payload_b64"].as_str().map(|p| {
+        let bytes = contract::payload(p, usize::MAX / 2).unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let detail = [&reply["code"], &reply["reason"]]
+        .into_iter()
+        .find(|v| !v.is_null())
+        .map(|v| v.to_string().replace('"', ""));
+    let detail = payload.or(detail).unwrap_or_default();
+    format!("{} {detail}", reply["outcome"].as_str().unwrap())
 }
 
 /// One exchange: status, reply signature, body.

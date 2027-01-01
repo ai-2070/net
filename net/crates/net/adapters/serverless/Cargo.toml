@@ -48,6 +48,7 @@ url = "2"
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+futures = "0.3"
 tempfile = "3"
 tokio = { version = "1", features = ["process"] }
 toml = "1"

@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
 use crate::contract::{self, Code, H_SIGNATURE};
 use crate::forward::{now_ms, Forward, Reply};
@@ -140,6 +141,7 @@ async fn serve(Shared(app): Shared<App>, request: Request) -> Response {
     if head.method == "GET" && path == "/v1/health" {
         return json_response(200, app.forward.health(now_ms()).to_string().into_bytes());
     }
+    let received = Instant::now();
     // Before the body is read, so that this also bounds the memory.
     let room = app.room.try_acquire();
     let headers: usize = head
@@ -170,7 +172,7 @@ async fn serve(Shared(app): Shared<App>, request: Request) -> Response {
         signature,
     } = app
         .forward
-        .answer(head.method.as_str(), path, &head.headers, body)
+        .answer(head.method.as_str(), path, &head.headers, body, received)
         .await;
     let mut response = json_response(status, body);
     if let Some(value) = signature.and_then(|s| s.parse().ok()) {

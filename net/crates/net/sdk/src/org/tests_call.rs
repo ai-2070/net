@@ -362,6 +362,63 @@ async fn a_discover_only_grant_resolves_but_cannot_invoke() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A client with a partner's grant reaches both organizations, and `toward` keeps
+/// it to the one that is named, also where that leaves nobody.
+#[tokio::test]
+async fn toward_keeps_a_call_to_the_named_organization() {
+    let (a, b) = (org_a(), org_b());
+    let (mesh, identity, dir) = mesh_with_authority("plan-toward", Some(&a)).await;
+    let (ours, theirs) = (EntityKeypair::generate(), EntityKeypair::generate());
+    let (grant, secret) = OrgCapabilityGrant::try_issue(
+        &b,
+        a.org_id(),
+        cap("nrpc:customer.read"),
+        GrantRights::DISCOVER.union(GrantRights::INVOKE),
+        GrantTargetScope::AnyNodeOwnedBy(b.org_id()),
+        3600,
+    )
+    .expect("grant");
+    let secret = secret.expect("discover mints a secret");
+    let copy = copy_secret(&secret);
+    let client = bind(&mesh, &a, &identity, vec![(grant.clone(), Some(secret))]);
+    let (to_a, to_b) = (client.toward(a.org_id()), client.toward(b.org_id()));
+    let reach = |client: &OrgClient| {
+        let r = client.reach("customer.read").expect("reach");
+        (r.found, r.callable, r.connected)
+    };
+
+    inject_owner_envelope(&mesh, &a, &ours, &["nrpc:customer.read"]);
+    make_direct(&mesh, ours.entity_id());
+    assert_eq!((reach(&to_a), reach(&to_b)), ((1, 1, 1), (0, 0, 0)));
+    // Ours is ready, and still no answer to a call for theirs.
+    let nobody = to_b.plan("customer.read", 0).expect_err("nobody there");
+    assert!(
+        matches!(
+            nobody,
+            OrgSdkError::Discovery(OrgDiscoveryError::NoAuthorizedProvider { considered: 0, .. })
+        ),
+        "got {nobody:?}"
+    );
+
+    inject_granted_envelope(&mesh, &b, &theirs, &grant, &copy, "nrpc:customer.read");
+    assert_eq!(reach(&to_b), (1, 1, 0), "found, and not connected");
+    make_direct(&mesh, theirs.entity_id());
+    assert_eq!(
+        (reach(&client), reach(&to_a), reach(&to_b)),
+        ((2, 2, 2), (1, 1, 1), (1, 1, 1))
+    );
+    for _ in 0..8 {
+        let planned = |client: &OrgClient| client.plan("customer.read", 0).expect("plan");
+        let (own, granted) = (planned(&to_a), planned(&to_b));
+        assert_eq!(&own.provider, ours.entity_id());
+        assert!(own.capability_grant.is_none());
+        assert_eq!(&granted.provider, theirs.entity_id());
+        assert_eq!(granted.provider_owner_org, b.org_id());
+        assert!(granted.capability_grant.is_some());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two grants that both satisfy the relation are an error, never a silent pick.
 #[tokio::test]
 async fn overlapping_grants_are_an_ambiguity_error() {

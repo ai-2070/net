@@ -1097,3 +1097,10 @@ bounded; do not convert every optional follow-on into a prerequisite.
   did not learn the deadline or a cancellation. IAM on the function URL is left out of v1:
   it cannot be shown to work without an account. **Hosted execution is not shown**, so
   this stage's exit stays open on that point, with G5.
+- 2027-01-01 Stage 4, locally: functions call native nodes, other functions and a
+  partner's provider, with a workload key or a bearer token, also through the packed npm
+  package. `OrgClient::toward` keeps a call to the organization it names and
+  `OrgClient::reach` answers a query without contacting anyone. Tested as refused:
+  membership without a dispatcher grant, DISCOVER without INVOKE, no grant, another
+  organization, a repeated request, and children that together ask for more than their
+  parent has.

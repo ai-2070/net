@@ -17,16 +17,17 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
 use crate::contract::{
-    self, Access, Caller, Code, Delegate, Put, Renew, Withdraw, STATUS_ENDED,
-    STATUS_PLATFORM_REJECTED, STATUS_UNKNOWN,
+    self, Access, Caller, Code, Delegate, Invoke, Outcome, Put, Query, Renew, Withdraw,
+    STATUS_ENDED, STATUS_PLATFORM_REJECTED, STATUS_UNKNOWN,
 };
 use crate::deliver::{Courier, Delivered, Parcel};
 use crate::endpoint::Endpoint;
 use crate::gate::{Gate, Headers, Sender};
 use crate::host::{Hosted, Warning};
-use crate::ledger::{CredentialId, Ledger, Need, Permit, Secret, TokenRecord};
+use crate::ledger::{ActsAs, CredentialId, Ledger, Need, Permit, Secret, TokenRecord};
 use crate::registry::{Live, Refused, Registration, Registry};
 use crate::scope::{ScopeDoc, Verb};
 use crate::state::{Config, Deployment, State};
@@ -359,13 +360,15 @@ impl Forward {
         &self.0.state
     }
 
-    /// Answer a request. `body` is an error if it could not be read within its bound.
+    /// Answer a request whose headers were there at `received`. `body` is an error if
+    /// it could not be read within its bound.
     pub async fn answer(
         &self,
         method: &str,
         path: &str,
         headers: &HeaderMap,
         body: Result<Bytes, Code>,
+        received: Instant,
     ) -> Reply {
         let now = now_ms();
         let (nonce, result) = match read_headers(headers) {
@@ -373,13 +376,16 @@ impl Forward {
             Ok(headers) => (
                 Gate::nonce(&headers).ok(),
                 match body {
-                    Ok(body) => self.operate(method, path, &headers, &body, now).await,
+                    Ok(body) => {
+                        self.operate(method, path, &headers, &body, now, received)
+                            .await
+                    }
                     Err(code) => Err(code.into()),
                 },
             ),
         };
         let (status, body) = match result {
-            Ok(value) => (200, value),
+            Ok(answer) => answer,
             Err(Refused { code, current }) => {
                 let mut value = json!({ "outcome": "refused", "code": code });
                 if let Some(current) = current {
@@ -407,26 +413,91 @@ impl Forward {
         headers: &Headers<'_>,
         body: &[u8],
         now: u64,
-    ) -> Result<Value, Refused> {
+        received: Instant,
+    ) -> Result<(u16, Value), Refused> {
         let inner = &self.0;
         let sender = inner
             .gate
             .check(headers, method, path, body, &inner.ledger, now)?;
-        match (method, path) {
-            ("POST", "/v1/registrations/put") => {
-                self.put(&sender, contract::parse(body)?, now).await
+        if method != "POST" {
+            return Err(Code::NotFound.into());
+        }
+        let done = match path {
+            "/v1/invoke" => {
+                let outcome = self
+                    .invoke(&sender, contract::parse(body)?, now, received)
+                    .await?;
+                let value = serde_json::to_value(&outcome).map_err(|_| Code::Busy)?;
+                return Ok((outcome.http_status(), value));
             }
-            ("POST", "/v1/registrations/renew") => {
-                self.renew(&sender, contract::parse(body)?, now).await
-            }
-            ("POST", "/v1/registrations/withdraw") => {
+            "/v1/query" => self.query(&sender, contract::parse(body)?, now),
+            "/v1/registrations/put" => self.put(&sender, contract::parse(body)?, now).await,
+            "/v1/registrations/renew" => self.renew(&sender, contract::parse(body)?, now).await,
+            "/v1/registrations/withdraw" => {
                 self.withdraw(&sender, contract::parse(body)?, now).await
             }
-            ("POST", "/v1/tokens/delegate") => {
-                self.delegate(&sender, contract::parse(body)?, now).await
-            }
+            "/v1/tokens/delegate" => self.delegate(&sender, contract::parse(body)?, now).await,
             _ => Err(Code::NotFound.into()),
-        }
+        };
+        done.map(|value| (200, value))
+    }
+
+    /// The identity that the sender acts as, if it may do `verb`.
+    fn acting(
+        &self,
+        sender: &Sender,
+        verb: Verb,
+        organization: &[u8; 32],
+        capability: &str,
+        now: u64,
+    ) -> Result<(&Hosted, Permit), Refused> {
+        let inner = &self.0;
+        let need = Need::On {
+            verb,
+            organization,
+            capability,
+        };
+        let permit = inner.ledger.admit(&sender.credential, need, now)?;
+        let hosted = match &permit.acts_as {
+            ActsAs::Deployment(label) => inner.hosts.get(label),
+            ActsAs::Shared => inner.shared.as_ref(),
+        };
+        Ok((hosted.ok_or(Code::Credentials)?, permit))
+    }
+
+    async fn invoke(
+        &self,
+        sender: &Sender,
+        ask: Invoke,
+        now: u64,
+        received: Instant,
+    ) -> Result<Outcome, Refused> {
+        let payload_bytes = self.0.config.max_payload_bytes;
+        let ask = ask.check(payload_bytes)?;
+        let (hosted, permit) =
+            self.acting(sender, Verb::Call, &ask.organization, &ask.capability, now)?;
+        let organization = hex::encode(ask.organization);
+        let capability = ask.capability.clone();
+        let (credential, root, identity) = (permit.credential, permit.root, &hosted.label);
+        // Also before it, since a caller that hangs up ends this here.
+        tracing::info!(%credential, %root, %identity, %organization, %capability, "invoking");
+        let deadline = received + Duration::from_millis(ask.deadline_ms);
+        let outcome = hosted.invoke(ask, deadline, payload_bytes).await;
+        let http = outcome.http_status();
+        tracing::info!(%credential, %root, %identity, %organization, %capability, http, "invoked");
+        Ok(outcome)
+    }
+
+    fn query(&self, sender: &Sender, ask: Query, now: u64) -> Result<Value, Refused> {
+        let organization = contract::key(&ask.organization)?;
+        let capability = contract::capability(ask.capability)?;
+        let (hosted, _permit) =
+            self.acting(sender, Verb::Query, &organization, &capability, now)?;
+        let reach = hosted.reach(&organization, &capability)?;
+        Ok(json!({
+            "outcome": "ok", "found": reach.found, "callable": reach.callable,
+            "connected": reach.connected,
+        }))
     }
 
     /// The deployment that may offer `capability`, and its place in the quotas.
@@ -436,20 +507,8 @@ impl Forward {
         capability: &str,
         now: u64,
     ) -> Result<(&Hosted, Permit), Refused> {
-        let inner = &self.0;
-        let need = Need::On {
-            verb: Verb::Offer,
-            organization: &inner.organization,
-            capability,
-        };
-        let permit = inner.ledger.admit(&sender.credential, need, now)?;
         // No token has the verb, so this is a deployment.
-        let hosted = sender
-            .deployment
-            .as_deref()
-            .and_then(|label| inner.hosts.get(label))
-            .ok_or(Code::Credentials)?;
-        Ok((hosted, permit))
+        self.acting(sender, Verb::Offer, &self.0.organization, capability, now)
     }
 
     async fn put(&self, sender: &Sender, ask: Put, now: u64) -> Result<Value, Refused> {

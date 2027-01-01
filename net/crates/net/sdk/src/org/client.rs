@@ -871,6 +871,9 @@ pub struct OrgClient {
     /// See [`OrgClient::charging`].
     #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
     pub(crate) charge: Option<ProviderCharge>,
+    /// See [`OrgClient::toward`].
+    #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
+    pub(crate) toward: Option<OrgId>,
     /// Dropped with the last clone; releases the consumer-audience references.
     pub(crate) _lease: Arc<AudienceLeaseGuard>,
     /// Instrumented builds only: the provider the last planned call selected,
@@ -945,6 +948,20 @@ impl OrgClient {
     pub fn avoiding(&self, node_ids: &[u64]) -> Self {
         Self {
             avoid: node_ids.to_vec(),
+            ..self.clone()
+        }
+    }
+
+    /// This client, calling only providers that `organization` owns.
+    ///
+    /// Without this, a client with a partner's grant considers our own providers
+    /// of that service too, and prefers them. This removes all others before
+    /// grants are matched, so a call for a partner never ends at one of ours, nor
+    /// the other way round. It authorizes nothing: a partner's provider still
+    /// needs that partner's grant.
+    pub fn toward(&self, organization: OrgId) -> Self {
+        Self {
+            toward: Some(organization),
             ..self.clone()
         }
     }
@@ -1440,6 +1457,7 @@ impl OrgClient {
             acting_org,
             prefer: None,
             charge: None,
+            toward: None,
             insist: false,
             avoid: Vec::new(),
             skew_secs: authority.config.verification_skew_secs,

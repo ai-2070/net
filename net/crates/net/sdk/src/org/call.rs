@@ -138,6 +138,17 @@ pub(crate) struct AuthorizedOrgCandidate {
     pub(crate) capability: CapabilityAuthorityId,
 }
 
+/// How many providers of a service there are for a client: [`OrgClient::reach`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrgReach {
+    /// That it can discover.
+    pub found: usize,
+    /// Of those, that its credentials let it call.
+    pub callable: usize,
+    /// Of those, that it has a session with.
+    pub connected: usize,
+}
+
 /// The outcome of one cold-plan derivation over one capture (OLB-2B.3d-pre).
 ///
 /// `Superseded` is not an error: nothing was sent, nothing was signed, and the
@@ -520,6 +531,24 @@ impl OrgClient {
             .map(|provider| node.prepare_replies(provider, service));
         let answers = futures::future::join_all(asked).await;
         Ok(answers.iter().filter(|answer| answer.is_ok()).count())
+    }
+
+    /// What [`Self::call`] has to choose from now, without asking any provider.
+    ///
+    /// As of this node's view: a provider that stopped counts until that is
+    /// noticed, and a connected one may still refuse the call.
+    pub fn reach(&self, service: &str) -> Result<OrgReach, OrgSdkError> {
+        let capability = CapabilityAuthorityId::for_tag(&nrpc_tag(service));
+        let capture = self
+            .capture_private(&capability)
+            .map_err(|refusal| cold_refusal_error(&capability, refusal, 0))?;
+        let (candidates, found) = self.derive_captured(&capability, &capture);
+        let candidates = candidates?;
+        Ok(OrgReach {
+            found,
+            callable: candidates.len(),
+            connected: candidates.iter().filter(|c| c.direct).count(),
+        })
     }
 
     /// Discovers privately, selects one authorized provider, mints a canonical
@@ -1879,7 +1908,7 @@ impl OrgClient {
             );
         }
 
-        let discovered = self.discover_private_captured(capability, capture);
+        let discovered = self.only_toward(self.discover_private_captured(capability, capture));
         let considered = discovered.len();
         (
             self.authorize_discovered(capability, discovered, capture.now_secs()),
@@ -1926,12 +1955,20 @@ impl OrgClient {
             );
         }
 
-        let discovered = self.discover_public_owned(service);
+        let discovered = self.only_toward(self.discover_public_owned(service));
         let considered = discovered.len();
         (
             self.authorize_discovered(capability, discovered, authority.now_secs()),
             considered,
         )
+    }
+
+    /// What [`OrgClient::toward`] leaves of the discovered providers, on either plane.
+    fn only_toward(&self, mut discovered: Vec<Candidate>) -> Vec<Candidate> {
+        if let Some(organization) = self.toward {
+            discovered.retain(|c| c.owner_org == organization);
+        }
+        discovered
     }
 
     /// Phases 1–3 of the authority pipeline, shared verbatim by the

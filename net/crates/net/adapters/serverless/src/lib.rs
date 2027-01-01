@@ -16,6 +16,7 @@
 //! - [`state`]: what is on disk.
 //! - [`host`]: the identities, each with its node.
 //! - [`endpoint`]: where a function may be.
+//! - [`invoke`]: a function's own calls.
 //! - [`deliver`]: bringing a call to it, once.
 //! - [`registry`]: what the deployments offer, and until when.
 //! - [`forward`]: all of it together, one request at a time.
@@ -27,6 +28,7 @@ pub mod endpoint;
 pub mod forward;
 pub mod gate;
 pub mod host;
+pub mod invoke;
 pub mod ledger;
 mod quota_rules;
 pub mod registry;

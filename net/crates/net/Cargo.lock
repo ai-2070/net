@@ -3714,6 +3714,7 @@ dependencies = [
  "bytes",
  "clap",
  "ed25519-dalek 3.0.0",
+ "futures",
  "getrandom 0.4.4",
  "hex",
  "http-body-util",

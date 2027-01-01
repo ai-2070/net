@@ -83,7 +83,8 @@ pub use client::{OrgClient, OrgProvider};
 mod call;
 #[cfg(feature = "cortex")]
 pub use call::{
-    OrgClientStreamCall, OrgDuplexCall, OrgDuplexSink, OrgDuplexStream, OrgStream, OrgStreamRaw,
+    OrgClientStreamCall, OrgDuplexCall, OrgDuplexSink, OrgDuplexStream, OrgReach, OrgStream,
+    OrgStreamRaw,
 };
 #[cfg(feature = "cortex")]
 mod serve;
