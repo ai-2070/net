@@ -19,14 +19,8 @@ use crate::contract::{
 use crate::host::Hosted;
 
 impl Hosted {
-    /// The clients that may call `capability`, the one with the narrowest dispatcher
-    /// grant first, each kept to the providers of `organization`.
-    fn toward<'a>(
-        &'a self,
-        organization: &[u8; 32],
-        capability: &str,
-    ) -> impl Iterator<Item = OrgClient> + 'a {
-        let organization = OrgId::from_bytes(*organization);
+    /// The clients whose dispatcher grant covers `capability`, the narrowest first.
+    fn covering(&self, capability: &str) -> impl Iterator<Item = &OrgClient> {
         let capability = CapabilityAuthorityId::for_tag(&format!("nrpc:{capability}"));
         self.clients
             .iter()
@@ -34,7 +28,23 @@ impl Hosted {
                 DispatcherScope::Exact(exact) => *exact == capability,
                 DispatcherScope::Any => true,
             })
-            .map(move |(_, client)| client.toward(organization))
+            .map(|(_, client)| client)
+    }
+
+    /// Whether the organization signed that this identity may call `capability`.
+    pub fn may_call(&self, capability: &str) -> bool {
+        self.covering(capability).next().is_some()
+    }
+
+    /// [`Self::covering`], each kept to the providers of `organization`.
+    fn toward<'a>(
+        &'a self,
+        organization: &[u8; 32],
+        capability: &str,
+    ) -> impl Iterator<Item = OrgClient> + 'a {
+        let organization = OrgId::from_bytes(*organization);
+        self.covering(capability)
+            .map(move |client| client.toward(organization))
     }
 
     /// Call one provider, once. All of it, with the way back, is over by `deadline`.

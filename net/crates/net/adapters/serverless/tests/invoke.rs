@@ -302,6 +302,7 @@ async fn membership_alone_calls_nobody_and_a_dispatcher_grant_only_what_it_names
             setup.grant_dispatcher(&org, &dir, &entity, "a", DispatcherScope::Exact(only), DAY);
         }
     }
+    setup.add_shared(&org);
     let f = setup.run(&org, 1).await;
     until_connected(&f, "full", &org, "fn.b").await;
     until_connected(&f, "exact", &org, "fn.a").await;
@@ -311,6 +312,34 @@ async fn membership_alone_calls_nobody_and_a_dispatcher_grant_only_what_it_names
     let before = calls.runs();
     for (label, service) in [("exact", "fn.b"), ("member", "fn.a"), ("member", "fn.b")] {
         let got = f.invoke(label, &org, service).await;
+        assert_eq!(got, "refused credentials", "{label} {service}");
+    }
+    assert_eq!(calls.runs(), before);
+
+    // Nor do they get there with a token of their own making. The identity that it
+    // acts as may call everything, and that is not theirs to use.
+    let may = scope_on(&org, &[Verb::Call, Verb::Query]);
+    let mut tokens = std::collections::BTreeMap::new();
+    for label in ["full", "exact", "member"] {
+        let ask = json!({ "contract": 1, "scope": &may });
+        let (_, r) = f.signed(label, "/v1/tokens/delegate", ask).await;
+        tokens.insert(label, r["token"].as_str().expect("a token").to_string());
+    }
+    let call = |label: &str, service: &str| {
+        let (f, token, ask) = (&f, tokens[label].clone(), invocation(&org, service, 5_000));
+        async move { brief(&f.bearer(&token, "/v1/invoke", ask).await) }
+    };
+    for service in ["fn.a", "fn.b"] {
+        let expected = format!("ok {}:hi", &service[3..]);
+        until("the shared identity is connected", || async {
+            (call("full", service).await == expected).then_some(())
+        })
+        .await;
+    }
+    assert_eq!(call("exact", "fn.a").await, "ok a:hi");
+    let before = calls.runs();
+    for (label, service) in [("exact", "fn.b"), ("member", "fn.a"), ("member", "fn.b")] {
+        let got = call(label, service).await;
         assert_eq!(got, "refused credentials", "{label} {service}");
     }
     assert_eq!(calls.runs(), before);

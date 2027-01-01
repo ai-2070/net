@@ -382,18 +382,17 @@ impl Forward {
         received: Instant,
     ) -> Reply {
         let now = now_ms();
-        let (nonce, result) = match read_headers(headers) {
-            Err(code) => (None, Err(code.into())),
-            Ok(headers) => (
-                Gate::nonce(&headers).ok(),
-                match body {
-                    Ok(body) => {
-                        self.operate(method, path, &headers, &body, now, received)
-                            .await
-                    }
-                    Err(code) => Err(code.into()),
-                },
-            ),
+        // By itself, since a refusal for anything else is signed, too.
+        let nonce = one_header(headers, contract::H_NONCE)
+            .ok()
+            .flatten()
+            .and_then(|nonce| contract::hex_bytes(nonce).ok());
+        let result = match (read_headers(headers), body) {
+            (Err(code), _) | (_, Err(code)) => Err(code.into()),
+            (Ok(headers), Ok(body)) => {
+                self.operate(method, path, &headers, &body, now, received)
+                    .await
+            }
         };
         let (status, body) = match result {
             Ok(answer) => answer,
@@ -471,7 +470,17 @@ impl Forward {
         let permit = inner.ledger.admit(&sender.credential, need, now)?;
         let hosted = match &permit.acts_as {
             ActsAs::Deployment(label) => inner.hosts.get(label),
-            ActsAs::Shared => inner.shared.as_ref(),
+            ActsAs::Shared => {
+                // What a deployment passes on is no wider than what the organization
+                // signed for it, although another identity makes the call.
+                if let Some(label) = inner.ledger.deployment(&permit.root) {
+                    let from = inner.hosts.get(&label).ok_or(Code::Credentials)?;
+                    if !from.may_call(capability) {
+                        return Err(Code::Credentials.into());
+                    }
+                }
+                inner.shared.as_ref()
+            }
         };
         Ok((hosted.ok_or(Code::Credentials)?, permit))
     }
@@ -502,9 +511,12 @@ impl Forward {
     fn query(&self, sender: &Sender, ask: Query, now: u64) -> Result<Value, Refused> {
         let organization = contract::key(&ask.organization)?;
         let capability = contract::capability(ask.capability)?;
-        let (hosted, _permit) =
-            self.acting(sender, Verb::Query, &organization, &capability, now)?;
+        let (hosted, permit) = self.acting(sender, Verb::Query, &organization, &capability, now)?;
         let reach = hosted.reach(&organization, &capability)?;
+        tracing::info!(
+            credential = %permit.credential, root = %permit.root, identity = %hosted.label,
+            organization = %ask.organization, %capability, "queried"
+        );
         Ok(json!({
             "outcome": "ok", "found": reach.found, "callable": reach.callable,
             "connected": reach.connected,
@@ -1031,16 +1043,18 @@ fn registered(generation: u64, lease_until: u64, warnings: Vec<Warning>) -> Valu
     })
 }
 
+fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, Code> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (None, _) => Ok(None),
+        (Some(value), None) => value.to_str().map(Some).map_err(|_| Code::Malformed),
+        _ => Err(Code::Malformed),
+    }
+}
+
 /// The headers that say who sent a request, if none is there twice.
 fn read_headers(headers: &HeaderMap) -> Result<Headers<'_>, Code> {
-    let one = |name: &str| {
-        let mut values = headers.get_all(name).iter();
-        match (values.next(), values.next()) {
-            (None, _) => Ok(None),
-            (Some(value), None) => value.to_str().map(Some).map_err(|_| Code::Malformed),
-            _ => Err(Code::Malformed),
-        }
-    };
+    let one = |name: &str| one_header(headers, name);
     Ok(Headers {
         forward: one(contract::H_FORWARD)?,
         nonce: one(contract::H_NONCE)?,

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use common::*;
 use net_sdk::org::DispatcherScope;
-use net_serverless::contract::CONTRACT;
+use net_serverless::contract::{self, CONTRACT};
 use net_serverless::forward::{now_ms, Forward};
 use serde_json::{json, Value};
 
@@ -374,6 +374,15 @@ async fn a_request_is_bounded_and_health_names_nobody() {
             "unauthenticated",
         ),
     ];
+    // A refusal is the forward's, and says so, also if another header is what is wrong.
+    let twice = format!("{nonce}x-net-timestamp: 1\r\nx-net-timestamp: 1\r\n");
+    let (status, signature, reply) = http(addr, &post("/v1/invoke", &twice, 2), b"{{").await;
+    let bound: [u8; 16] = [0xab; 16];
+    let signed = contract::reply_transcript(&f.public, &bound, status, &reply);
+    assert!(contract::verify(&f.public, &signed, &signature));
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(reply["code"], "malformed");
+
     for (head, body, code) in cases {
         let (_, _, reply) = http(addr, &head, &body).await;
         let reply: Value = serde_json::from_slice(&reply).unwrap();

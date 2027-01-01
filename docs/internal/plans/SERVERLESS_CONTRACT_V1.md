@@ -306,6 +306,11 @@ parent. Delegating from either gives a bearer token, and a bearer token always a
 the shared identity, whatever its root. It therefore has to stay within the verbs
 `call`, `query` and `delegate`, and within the forward's own organization.
 
+A token that a deployment made also needs one of *that deployment's* dispatcher grants
+to cover the capability, next to the shared identity's own; otherwise it is refused as
+`credentials`. The organization signed what the deployment may call, and it does not
+get around that by asking in another name.
+
 Each request walks from the presented credential to its root. Every node has to be
 live, not revoked and no wider than the one above it, and the root has to have been
 made by this forward's operator. Then every node on the path is charged, or none is.
