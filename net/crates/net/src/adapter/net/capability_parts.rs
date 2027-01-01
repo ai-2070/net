@@ -3318,7 +3318,6 @@ impl MeshNode {
 
     /// Test seam (slice 11): the sealed owner-scoped set as a new peer would be
     /// sent it now, one envelope per part. Empty when a send would be refused.
-    #[cfg(any(test, feature = "fixtures"))]
     #[doc(hidden)]
     pub fn org_part_envelopes_for_send_for_test(&self) -> Vec<Bytes> {
         const NOBODY: u64 = u64::MAX;
