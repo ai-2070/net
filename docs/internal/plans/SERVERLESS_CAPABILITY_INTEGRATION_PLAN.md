@@ -526,6 +526,14 @@ existing route names. Specify required/optional fields, unknown-field handling,
 identifier encodings, body/schema versions, request correlation, authentication
 binding, and limits before publishing SDK types.
 
+Every invocation and provider-delivery request carries an explicit **call-shape
+field**. In v1 `unary` is the only accepted value. A missing or any other value is a
+typed refusal before dispatch, never treated as unary. A deployment's request
+signature and the adapter's delivery envelope both cover the field; a bearer-token
+request has no signature to cover it. This lets a later streaming slice add a shape
+without breaking the contract; it reserves no streaming shape and authorizes no
+streaming work.
+
 All input/output, registration population, in-flight calls, queued bytes,
 credential caches and telemetry retention have explicit bounds. Enforce limits
 before expensive allocation or execution and reclaim on every terminal path.
@@ -769,6 +777,10 @@ must sit inside the platform's synchronous payload limit.
 **Added 2026-12-30.** Stage 0 also freezes the scope grammar, the bearer token
 type (§8), the lease lengths (§2), and the formats of the roster (with the
 certificate maximum) and of the kill bundle (§7).
+
+**Added 2027-01-01.** Stage 0 also freezes the call-shape field (§6): its name and
+encoding, `unary` as its only value, and the typed refusal. The negative schedules
+cover a missing shape, an unknown shape, and a shape altered after signing.
 
 ### Stage 1 — Portable contract and npm client
 
@@ -1039,3 +1051,8 @@ bounded; do not convert every optional follow-on into a prerequisite.
   warning starts at day 20 of 30 and comes first in status. Proposed here: the
   maximum is stored in the signed roster, the warning scales to two thirds of any
   lifetime, and it covers grants too. Documentation only.
+- 2027-01-01: considered adding WebSockets and decided against it for v1. They stay a
+  non-goal and, for a named streaming consumer, an option to evaluate. Added an
+  explicit call-shape field to the HTTP contract (§6, Stage 0), with `unary` as its
+  only v1 value, so that streaming can be added later without breaking the contract.
+  Documentation only.
