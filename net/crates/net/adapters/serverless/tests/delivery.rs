@@ -28,6 +28,8 @@ enum Does {
     HangsUp,
     /// Read it, and never answer.
     Stalls,
+    /// Answer after a second.
+    Late,
 }
 
 struct Seen {
@@ -45,7 +47,7 @@ struct Function {
 }
 
 impl Function {
-    async fn start(name_in_certificate: &str) -> Self {
+    async fn start(host: &str, name_in_certificate: &str) -> Self {
         let made = rcgen::generate_simple_self_signed([name_in_certificate.to_string()]).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root.pem");
@@ -66,7 +68,7 @@ impl Function {
             seen: Arc::default(),
             hung_up_on: Arc::default(),
             host: PrivateHost {
-                host: HOST.into(),
+                host: host.into(),
                 addr: listener.local_addr().unwrap(),
                 root: Some(root),
             },
@@ -108,6 +110,9 @@ impl Function {
             head,
             body: body.clone(),
         });
+        if matches!(does, Does::Late) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         let (status, extra, body) = match does {
             Does::HangsUp => return,
             Does::Stalls => {
@@ -116,6 +121,10 @@ impl Function {
                 return;
             }
             Does::Platform(status, extra) => (status, extra, "nope".to_string()),
+            Does::Late => {
+                let body = echo(&serde_json::from_slice(&body).unwrap()).to_string();
+                (200, "x-net-serverless: 1\r\n", body)
+            }
             Does::Says(what) => {
                 let body = what(&serde_json::from_slice(&body).unwrap()).to_string();
                 (200, "x-net-serverless: 1\r\n", body)
@@ -159,7 +168,7 @@ async fn world(name_in_certificate: &str) -> World {
     let org = Org::new();
     let native = Native::start(&org, &[]).await;
     let client = native.client(&org);
-    let function = Function::start(name_in_certificate).await;
+    let function = Function::start(HOST, name_in_certificate).await;
     let mut setup = Setup::new(&org);
     setup.config.peers = vec![native.peer()];
     setup.config.hosts.private = vec![function.host.clone()];
@@ -343,4 +352,95 @@ async fn only_the_host_itself_gets_a_delivery_and_only_while_it_may() {
     assert!(w.function.seen.lock().is_empty());
     let (_, reply) = f.put("orders", "fn.a", 1).await;
     assert_eq!(reply["code"], "host_not_allowed");
+}
+
+/// Two functions offer the same capability, and both directions of calls choose
+/// between them. Nothing here measures how fast they are: with nothing else known,
+/// a call goes where this caller has fewer calls open. Where it goes, it stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_functions_share_the_calls_and_neither_gets_the_others_failure() {
+    let org = Org::new();
+    let native = Native::start(&org, &[]).await;
+    let client = native.client(&org);
+    let mut setup = Setup::new(&org);
+    setup.config.peers = vec![native.peer()];
+    setup.config.hosts.private.clear();
+    let mut functions = vec![];
+    for label in ["one", "two"] {
+        let host = format!("{label}.internal");
+        let function = Function::start(&host, &host).await;
+        setup.config.hosts.private.push(function.host.clone());
+        let mut scope = setup.scope(&org);
+        scope.hosts = vec![host];
+        setup.add_with(&org, label, Some(scope), 1, DAY);
+        functions.push(function);
+    }
+    setup.add(&org, "caller");
+    let f = setup.run(&org, 1).await;
+    for label in ["one", "two"] {
+        let host = format!("{label}.internal");
+        let (status, r) = f.put_with(label, "fn.x", 0, "same_org", &host).await;
+        assert_eq!(status, 200, "{r}");
+    }
+    until("both are found", || async {
+        (client.prepare("fn.x").await.ok()? == 2
+            && f.query("caller", &org, "fn.x").await == (2, 2, 2))
+            .then_some(())
+    })
+    .await;
+
+    // With nothing open, the first by identity.
+    let first = usize::from(setup.identities[1].entity < setup.identities[0].entity);
+    let (first, other) = (&functions[first], &functions[1 - first]);
+    let seen = |f: &Function| f.seen.lock().len();
+
+    for native_side in [true, false] {
+        let call = || async {
+            if native_side {
+                outcome(&client, "fn.x").await
+            } else {
+                brief(
+                    &f.signed("caller", "/v1/invoke", invocation(&org, "fn.x", 5_000))
+                        .await,
+                )
+            }
+        };
+        // While the slow one has a call open, the next ones go to the other.
+        first.does(Does::Late);
+        other.does(Does::Says(echo));
+        let (slow, ()) = tokio::join!(call(), async {
+            until("the slow one has it", || async {
+                (seen(first) == 1).then_some(())
+            })
+            .await;
+            for _ in 0..3 {
+                let quick = call().await;
+                assert!(quick.starts_with("ok"), "{quick}");
+            }
+            assert_eq!((seen(first), seen(other)), (1, 3), "native {native_side}");
+        });
+        assert!(slow.starts_with("ok"), "{slow}");
+
+        // A failure is told, and the other one never hears of that call: nobody
+        // knows what the first did, or it said no for itself.
+        for (does, native, caller) in [
+            (Does::HangsUp, "status 0xf502", "unknown connection_lost"),
+            (
+                Does::Platform(502, ""),
+                "status 0xf502",
+                "unknown connection_lost",
+            ),
+            (
+                Does::Platform(429, ""),
+                "status 0xf501",
+                "refused platform_rejected",
+            ),
+        ] {
+            first.does(does);
+            other.does(Does::Says(echo));
+            let told = call().await;
+            assert_eq!(told, if native_side { native } else { caller });
+            assert_eq!((seen(first), seen(other)), (1, 0), "{told}");
+        }
+    }
 }

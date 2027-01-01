@@ -1104,3 +1104,8 @@ bounded; do not convert every optional follow-on into a prerequisite.
   membership without a dispatcher grant, DISCOVER without INVOKE, no grant, another
   organization, a repeated request, and children that together ask for more than their
   parent has.
+- 2027-01-01 Stage 5: latency ranking is **deferred**, as G4 was closed. v1 ships the
+  fallback and says so: a call goes where this caller has the fewest calls open, and
+  otherwise to the lowest identity. Tested in both directions with two functions, one of
+  them slow: calls made meanwhile go to the other, and no failure of the first is
+  followed by a second attempt anywhere.

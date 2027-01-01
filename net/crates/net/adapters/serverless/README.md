@@ -56,6 +56,12 @@ that has applied it. The command lists the nodes that have not confirmed.
 
 ## Bounds
 
+- **No choice by speed.** Of several providers, a call goes to one with which its caller
+  has the fewest calls open; if that is level, always to the same one. How fast each of
+  them is, or whether a function has to start first, is not known and not considered.
+- **One attempt.** Nothing is sent twice, whatever becomes of it. Only the caller knows
+  whether repeating an `unknown` outcome does harm.
+- **256 deliveries** to functions at once, and 64 to one deployment.
 - **32 deployments** in one forward, 16 unless configured. Each has a node with a
   session to every other. On an Apple M-series machine with a debug build, 32 took
   about 180 MiB and most of one core while idle; 16 took about 65 MiB and a third of
