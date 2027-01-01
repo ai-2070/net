@@ -2063,6 +2063,38 @@ async fn sensed_order_fallbacks_are_counted_once_by_reason() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// All clones of a client share what is sensed. One that is kept to a partner has
+/// none of our providers among its candidates, and that is not their departure.
+#[tokio::test]
+async fn a_call_for_a_partner_leaves_what_is_sensed_of_ours_alone() {
+    let (a, b) = (org_a(), org_b());
+    let (mesh, identity, dir) =
+        super::tests::mesh_with_authority_sensing("plan-toward-sensed", Some(&a), true).await;
+    let tag = "nrpc:internal.reindex";
+    for _ in 0..2 {
+        let provider = EntityKeypair::generate();
+        inject_owner_envelope(&mesh, &a, &provider, &[tag]);
+        make_direct(&mesh, provider.entity_id());
+    }
+    let client = bind(&mesh, &a, &identity, vec![]);
+    let (ours, partner) = (client.toward(a.org_id()), client.toward(b.org_id()));
+    let capability = cap(tag);
+    let sensed = super::call::SensedSelection::new(tag, 0);
+    let attempt = |client: &OrgClient| {
+        let capture = client.capture_private(&capability).expect("capture");
+        let _ = client.plan_attempt(&capability, &capture, &sensed);
+    };
+    let demand = || {
+        let acquisition = client._sensing.acquisition().expect("sensing is on");
+        acquisition.family().demand(&capability).is_some()
+    };
+    attempt(&ours);
+    assert!(demand(), "precondition: ours are sensed");
+    attempt(&partner);
+    assert!(demand(), "a call for a partner ended the demand for ours");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The reconciliation trigger, as a decision table over REAL demands.
 ///
 /// Two things are paced independently here and neither may cancel the other:

@@ -1397,6 +1397,10 @@ impl OrgClient {
         if grant.capability != *capability {
             return None;
         }
+        // See `owner_plane_projection`.
+        if self.toward.is_some_and(|only| only != grant.issuer_org) {
+            return None;
+        }
         let surfaced: std::collections::BTreeSet<&EntityId> = capture
             .granted_providers(&grant.grant_id)
             .iter()
@@ -1491,6 +1495,12 @@ impl OrgClient {
         let Some(acquisition) = self._sensing.acquisition() else {
             return None; // Inert: the deterministic unsensed order, no work at all.
         };
+        // All clones share this demand. One that is kept to another organization
+        // (`OrgClient::toward`) has none of these providers among its candidates,
+        // which would look as if they had all left, and end it for the others.
+        if self.toward.is_some_and(|only| only != self.acting_org) {
+            return None;
+        }
         let family = acquisition.family();
 
         // What this capability's demand SHOULD be retained over: the pinned

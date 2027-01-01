@@ -955,7 +955,7 @@ impl OrgClient {
     /// This client, calling only providers that `organization` owns.
     ///
     /// Without this, a client with a partner's grant considers our own providers
-    /// of that service too, and prefers them. This removes all others before
+    /// of that service too, and a call may go to either. This removes all others before
     /// grants are matched, so a call for a partner never ends at one of ours, nor
     /// the other way round. It authorizes nothing: a partner's provider still
     /// needs that partner's grant.
