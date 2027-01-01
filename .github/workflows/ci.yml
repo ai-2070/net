@@ -1572,7 +1572,7 @@ jobs:
       # relabelled or older-era part is refused at the first hop and never
       # forwarded, and a session's parts past the verification budget are
       # dropped before any signature is checked. `--min` counts every case:
-      # the 8 slice-4 receive witnesses plus the 9 slice-5 emission ones
+      # the 9 slice-4 receive witnesses plus the 9 slice-5 emission ones
       # (an over-one-packet set and large sets two hops away, a one-tool
       # change as one diff, compaction without flicker, the keep-alive as
       # one refresh part, a restart's higher era, the origin answering
@@ -1597,7 +1597,7 @@ jobs:
           python3 "$CHECK" \
             --junit target/nextest/default/junit.xml \
             --suite capability_entry_parts \
-            --min 22 \
+            --min 23 \
             a_spliced_or_replayed_part_is_refused \
             the_verification_budget_drops_before_verifying
 

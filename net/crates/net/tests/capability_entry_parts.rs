@@ -593,6 +593,35 @@ async fn the_verification_budget_drops_before_verifying() {
     assert_eq!(s.parts_accepted, 0);
 }
 
+/// A part that a relay brought first is a repeat when its origin sends it. That
+/// one tells who the peer is all the same, as no relayed one can.
+#[tokio::test]
+async fn a_direct_part_after_its_relayed_copy_still_pins_the_peer() {
+    let (a, a_kp) = build_node().await;
+    let (relay, _) = build_node().await;
+    let (b, _) = build_node().await;
+    handshake(&a, &b).await;
+    handshake(&relay, &b).await;
+    start_all(&[&a, &relay, &b]);
+    let (a_id, b_id) = (a.node_id(), b.node_id());
+
+    let part = parts_of(&a_kp, unix_ms(), 0, &[node_entry(), tool_entry("tool")]);
+    let mut relayed = part.clone();
+    for part in &mut relayed {
+        assert!(net_wire::cap_part::set_part_hop_count(part, 1));
+    }
+    send_parts(&relay, b_id, &relayed).await;
+    assert!(wait_for(Duration::from_secs(5), || has_tag(&b, a_id, "ai-tool:tool")).await);
+    assert!(
+        b.peer_entity_id(a_id).is_none(),
+        "a relay cannot vouch for it"
+    );
+
+    send_parts(&a, b_id, &part).await;
+    let pinned = || b.peer_entity_id(a_id).as_ref() == Some(a.entity_id());
+    assert!(wait_for(Duration::from_secs(5), pinned).await);
+}
+
 // =========================================================================
 // The transition (decision 11)
 // =========================================================================
@@ -913,7 +942,6 @@ async fn an_over_one_packet_set_reaches_a_peer_two_hops_away() {
         tool.input_schema.is_some_and(|s| s.len() > 9_000),
         "the schema rode inside its entry, whole"
     );
-    let a_stats = a.capability_part_stats();
     assert_eq!(
         b.capability_part_stats().legacy_ignored,
         0,
@@ -1197,17 +1225,14 @@ async fn no_whole_set_copy_is_sent() {
     start_all(&[&a, &relay, &old]);
     let a_id = a.node_id();
 
-    a.announce_capabilities(CapabilitySet::new().add_tag("small-set"))
+    // Tools out of order: they are numbered by id.
+    let set = CapabilitySet::new().add_tools(tools([2, 0, 1]));
+    a.announce_capabilities(set.add_tag("small-set"))
         .await
         .expect("announce");
-    assert!(
-        wait_for(Duration::from_secs(5), || has_tag(
-            &relay,
-            a_id,
-            "small-set"
-        ))
-        .await
-    );
+    let arrived = || has_tag(&relay, a_id, "small-set") && complete(&relay, a_id);
+    assert!(wait_for(Duration::from_secs(5), arrived).await);
+    assert_eq!(tool_order(&relay, a_id), expected_ids(0..3));
     // Past the replay to a new session, too.
     settle_replays().await;
     assert!(!has_tag(&old, a_id, "small-set"));

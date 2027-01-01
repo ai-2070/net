@@ -1604,14 +1604,22 @@ impl CapabilityParts {
     /// signature is checked (§3, decision 12).
     #[cfg(test)]
     pub(super) fn admit(&self, from: u64, key: &PartKey, now: Now) -> Admit {
-        self.admit_at(self.verify_budget, from, key, now)
+        self.admit_at(self.verify_budget, from, key, false, now)
     }
 
-    /// [`Self::admit`] with the verification budget of `from`.
-    pub(super) fn admit_at(&self, rate: u32, from: u64, key: &PartKey, now: Now) -> Admit {
+    /// The same with the verification budget of `from`. It is verified `again`
+    /// even if a copy was, for what only this one can tell.
+    pub(super) fn admit_at(
+        &self,
+        rate: u32,
+        from: u64,
+        key: &PartKey,
+        again: bool,
+        now: Now,
+    ) -> Admit {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
-        if inner.dedup.contains(key) {
+        if !again && inner.dedup.contains(key) {
             inner.stats.parts_duplicate += 1;
             return Admit::Duplicate;
         }
@@ -2669,7 +2677,10 @@ impl MeshNode {
         } else {
             STRANGER_VERIFY_BUDGET_PER_SEC
         };
-        if parts.admit_at(rate, from_node, &key, now) != Admit::Verify {
+        // Only a direct copy says who the peer is, and a relayed one may have
+        // been faster.
+        let is_unknown = direct && !ctx.peer_entity_ids.contains_key(&from_node);
+        if parts.admit_at(rate, from_node, &key, is_unknown, now) != Admit::Verify {
             return;
         }
         if entity

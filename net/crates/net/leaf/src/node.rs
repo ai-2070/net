@@ -5142,6 +5142,7 @@ mod parts_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::announce::SUBPROTOCOL_CAPABILITY_ANN;
     use crate::control_plane::SignalKind;
     use crate::identity::EntityKeypair;
     use crate::rpc_wire::{EventMeta, RpcStatus, DISPATCH_RPC_RESPONSE};

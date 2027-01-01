@@ -4,6 +4,7 @@
 //! exactly as in production.
 
 use super::*;
+use crate::announce::SUBPROTOCOL_CAPABILITY_ANN;
 use crate::cap_parts::{
     canonical_json, LEAF_MAX_ENTRY_BYTES, PART_VERIFY_BUDGET_PER_SEC, REPAIR_QUIET_MS,
 };
