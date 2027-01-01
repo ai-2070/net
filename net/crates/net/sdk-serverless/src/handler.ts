@@ -69,8 +69,7 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
   let key: ReturnType<typeof verifyingKey> | undefined;
 
   /** Whether this nonce is new here. In insertion order the oldest come first, and they are forgotten first. */
-  function remember(nonce: string, until: number): "new" | "replayed" | "busy" {
-    const at = now();
+  function remember(nonce: string, until: number, at: number): "new" | "replayed" | "busy" {
     for (const [old, end] of seen) {
       if (end >= at) break;
       seen.delete(old);
@@ -93,7 +92,10 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
     key ??= verifyingKey(forward!);
     const signed = await deliveryTranscript(forward!, options.deployment, timestamp, nonce, body);
     if (!(await verify(await key, signed, header(c.H_SIGNATURE)))) return "unauthenticated";
-    if (!c.isFresh(timestamp, now())) return "stale_request";
+    // One reading of the clock for all that follows. With a second one, a delivery could still be fresh by the first
+    // and its nonce forgotten by the other.
+    const at = now();
+    if (!c.isFresh(timestamp, at)) return "stale_request";
 
     let text: string;
     try {
@@ -128,9 +130,9 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
     if (run === undefined) return "not_found";
     const payload = c.fromBase64(delivery.payload_b64, payloadBytes);
     if (typeof payload === "string") return payload;
-    if (delivery.deadline_at <= now()) return "deadline_too_short";
+    if (delivery.deadline_at <= at) return "deadline_too_short";
     // Last, and in one step with the decision to run.
-    const known = remember(c.toHex(nonce), timestamp + c.MAX_AGE_MS);
+    const known = remember(c.toHex(nonce), timestamp + c.MAX_AGE_MS, at);
     if (known !== "new") return known;
     return { ...delivery, payload, run };
   }
@@ -155,7 +157,9 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
     } catch (error) {
       if (error instanceof AppError) {
         const code = isApplicationCode(error.code) ? error.code : c.HANDLER_FAILED;
-        return answer({ outcome: "app_error", call_id, code, message: error.message.slice(0, MESSAGE_LIMIT) });
+        // Half of a character is not JSON to the forward, which then could not tell what happened.
+        const message = error.message.slice(0, MESSAGE_LIMIT).toWellFormed();
+        return answer({ outcome: "app_error", call_id, code, message });
       }
       // What went wrong may be nobody else's business.
       options.onError?.(error, call_id);

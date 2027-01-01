@@ -36,6 +36,28 @@ describe("a delivery", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it("does not run again at the very end of its time", async () => {
+    let times = [delivery.now];
+    const run = vi.fn<Capability>((payload) => payload);
+    const handle = handler(run, { now: () => (times.length > 1 ? times.shift()! : times[0]!) });
+    // Long enough a deadline that only its age can end it.
+    const body = JSON.stringify({ ...(JSON.parse(delivery.body) as object), deadline_at: delivery.now + 60_000 });
+    const nonce = new Uint8Array(16).fill(9);
+    const message = await deliveryTranscript(fromHex(fixture.forward_key, 32)!, fixture.deployment, delivery.now, nonce, bytes(body));
+    const headers = {
+      "x-net-forward": fixture.forward_key,
+      "x-net-nonce": "09".repeat(16),
+      "x-net-timestamp": String(delivery.now),
+      "x-net-signature": await sign(await signingKey(fixture.forward_seed), message),
+    };
+    const send = async () => (await handle(request({ headers, body }))).json();
+    expect(await send()).toMatchObject({ outcome: "ok" });
+    // The clock moves on while it is being checked.
+    times = [delivery.now + 30_000, delivery.now + 30_001];
+    expect(await send()).toMatchObject({ outcome: "refused", code: "replayed" });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it("is refused for its reason before anything runs", async () => {
     expect(fixture.refused_deliveries.length).toBeGreaterThan(15);
     for (const bad of fixture.refused_deliveries) {
@@ -100,6 +122,17 @@ describe("a handler that fails", () => {
     });
     expect(body).toEqual({ contract: 1, outcome: "app_error", call_id, code: 0x8002, message: "no such order" });
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("does not cut a character in half", async () => {
+    for (const text of ["x".repeat(999) + "😀", "\ud83d"]) {
+      const { body } = await answer(() => {
+        throw new AppError(0x8002, text);
+      });
+      const { message } = body as { message: string };
+      expect(message.isWellFormed()).toBe(true);
+      expect(message.length).toBe(Math.min(text.length, 1_000));
+    }
   });
 
   it("keeps every other error to itself", async () => {
