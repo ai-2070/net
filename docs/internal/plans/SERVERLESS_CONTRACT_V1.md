@@ -310,6 +310,10 @@ Each request walks from the presented credential to its root. Every node has to 
 live, not revoked and no wider than the one above it, and the root has to have been
 made by this forward's operator. Then every node on the path is charged, or none is.
 
+What a deployment asks about its registrations (`put`, `renew`, `withdraw`) is checked
+in the same way and charged to a count of its own, 256 in a minute. Callers that use up
+its limits, with tokens made from its credential, therefore cannot let a lease run out.
+
 The ledger is on disk, the counters are not.
 
 ## 7. What the forward keeps, and the breaker

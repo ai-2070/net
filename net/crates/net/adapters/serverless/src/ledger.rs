@@ -24,6 +24,9 @@ use crate::quota_rules::Meters;
 use crate::scope::{Scope, ScopeDoc, Verb, CALL, DELEGATE, MAX_CHAIN, QUERY};
 use crate::scope_rules::{check_chain, narrow, Credential};
 
+/// Changes to its registrations that a deployment may ask for in one minute: enough to
+/// renew each of them more than once.
+pub const UPKEEP_PER_MINUTE: u32 = 256;
 /// The longest a bearer token may live.
 pub const MAX_TOKEN_MS: u64 = 24 * 60 * 60 * 1000;
 /// The most live tokens.
@@ -93,6 +96,10 @@ pub enum Need<'a> {
 struct Entry {
     credential: Credential,
     meter: usize,
+    /// What a deployment's registrations are charged to, next to nobody else. Its
+    /// other meter is for everybody who calls with its credential or with a token made
+    /// from it, and they must not be able to let a lease run out.
+    upkeep: Option<usize>,
     acts_as: ActsAs,
 }
 
@@ -199,9 +206,17 @@ impl Inner {
             .meters
             .add(above, calls, active)
             .ok_or(Code::Unauthenticated)?;
+        let upkeep = match acts_as {
+            ActsAs::Shared => None,
+            ActsAs::Deployment(_) => {
+                let at_once = crate::forward::MAX_ACTIVE_PER_DEPLOYMENT;
+                self.meters.add(None, UPKEEP_PER_MINUTE, at_once)
+            }
+        };
         let entry = Entry {
             credential,
             meter,
+            upkeep,
             acts_as,
         };
         self.entries.insert(entry.credential.id, entry);
@@ -449,7 +464,13 @@ impl Ledger {
         }
         let root = CredentialId(root.id);
         let entry = inner.entries.get(&id.0).ok_or(Code::Unauthenticated)?;
-        let (meter, acts_as) = (entry.meter, entry.acts_as.clone());
+        let acts_as = entry.acts_as.clone();
+        let meter = match need {
+            Need::On {
+                verb: Verb::Offer, ..
+            } => entry.upkeep.unwrap_or(entry.meter),
+            _ => entry.meter,
+        };
         let minute = inner.started.elapsed().as_secs() / 60;
         inner.meters.admit(meter, minute).map_err(|_| Code::Quota)?;
         Ok(Permit {
@@ -716,6 +737,34 @@ mod tests {
                 Code::Quota
             );
         }
+    }
+
+    #[test]
+    fn what_others_call_lets_no_lease_run_out() {
+        let ledger = ledger();
+        let may_offer = scope(|d| d.verbs.push(Verb::Offer));
+        let workload = ledger
+            .add_deployment("orders", &[5; 32], may_offer)
+            .unwrap();
+        let (_, child) = ledger.delegate(&workload, scope(|_| {}), NOW).unwrap();
+        let held = [(); 2].map(|()| ledger.admit(&child, call("orders.a"), NOW).unwrap());
+        for id in [&child, &workload] {
+            let got = ledger.admit(id, call("orders.a"), NOW);
+            assert_eq!(got.unwrap_err(), Code::Quota);
+        }
+        let offer = Need::On {
+            verb: Verb::Offer,
+            organization: &ORG,
+            capability: "orders.a",
+        };
+        // And the other way round it takes nothing from them.
+        for i in 0..UPKEEP_PER_MINUTE {
+            assert!(ledger.admit(&workload, offer, NOW).is_ok(), "{i}");
+        }
+        let got = ledger.admit(&workload, offer, NOW);
+        assert_eq!(got.unwrap_err(), Code::Quota);
+        drop(held);
+        assert!(ledger.admit(&child, call("orders.a"), NOW).is_ok());
     }
 
     #[test]
