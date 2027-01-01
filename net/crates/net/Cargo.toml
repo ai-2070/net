@@ -8,6 +8,7 @@ members = [
     "deck",
     "cli",
     "adapters/mcp",
+    "adapters/serverless",
     "aggregator-daemon",
     "bindings/node",
     "bindings/python",

@@ -654,7 +654,7 @@ child is first used, which is what charging all of them relies on, and revoking 
 token reaches everything derived from it. The price is that nobody can delegate
 while the forward is down.
 
-**Theorems**, in `net/crates/net/proofs/token`, next to `delegation_never_escalates`:
+**Theorems**, in `net/crates/net/proofs/bearer`, a package of its own next to `proofs/token`:
 
 | Theorem (proposed name) | Says |
 |---|---|
@@ -743,7 +743,7 @@ factoring while retaining the dependency boundaries and acceptance outcomes.
 | Rust HTTPS adapter | New `net/crates/net/adapters/serverless/`, depending on public `net-mesh-sdk` only, with a dependency-boundary test modelled on `adapters/mcp/tests/dependency_boundary.rs`. Hosts one mesh node per registered deployment identity (G1 proposal). HTTP crates at the versions already locked (axum 0.8, hyper 1, rustls 0.23), taken directly rather than through the SDK's `rtc-bootstrap` feature |
 | Narrow org SDK seams | None required by the G1 proposal for v1. Phase 2 (non-custodial callers, end-to-end re-verification) would need core admission changes and a raw-proof pass-through; separately gated |
 | Bearer token and quota ledger | New files of their own in `net/crates/net/adapters/serverless/src/`, compiled by the proof package as well |
-| Proofs | Existing `net/crates/net/proofs/token/`, with new theorems and mutants; path filter in `.github/workflows/proofs-core.yml` |
+| Proofs | `net/crates/net/proofs/bearer/`, with its theorems and mutants; path filter in `.github/workflows/proofs-core.yml` |
 | Contract fixtures | New `net/crates/net/adapters/serverless/tests/fixtures/`, consumed by Rust and TS tests |
 | Integration/packaging CI | Existing `.github/workflows/ci.yml` plus a scoped hosted acceptance job if credentialed execution needs separation |
 | Release documentation | Existing `net/crates/net/docs/releases/RELEASE_STEPS.md` and release-note/mirror conventions; new package publication job only after release approval |
@@ -1072,3 +1072,11 @@ bounded; do not convert every optional follow-on into a prerequisite.
   selection spreads by open calls now (§5), and nothing in `OrgClient` can hold a call to
   a named organization, so one narrow addition is needed. One departure from §8: no
   subnet targets in v1, because the facade cannot enforce one. Documentation only.
+- 2027-01-01 Stage 1: the contract's codecs, the request gate, the credential ledger and
+  the quota meters (`adapters/serverless`), the npm client and handler
+  (`sdk-serverless`), and one fixture that both reproduce. The four theorems are proved
+  and 51 broken versions are refused, on a local machine; whether that holds in CI is for
+  the PR to show. They are in `proofs/bearer` and not in `proofs/token`, which is about
+  another token and another crate. The meters follow the order of the calls that the
+  ledger makes under its lock; the ledger itself is tested and not proved. Nothing
+  listens on a port yet.

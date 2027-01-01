@@ -61,6 +61,7 @@ PUBLISHED_NPM = [
     "browser-ts/package.json",
     "cli/npm/package.json",
     "deck/npm/package.json",
+    "sdk-serverless/package.json",
     "sdk-ts/package.json",
 ]
 

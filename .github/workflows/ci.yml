@@ -6918,6 +6918,61 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test -p net-mesh-mcp --features fixture
 
+  serverless-tests:
+    # The serverless forward (`net-mesh-serverless`) and the npm package that
+    # talks to it. `adapters/serverless/tests/fixtures/contract_v1.json` is
+    # written by the crate and read by both, so they run in one job: a change
+    # on either side alone fails here.
+    name: Serverless forward and npm client tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: net/crates/net
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: serverless
+          workspaces: net/crates/net -> target
+
+      # Node 22 is the oldest that the package supports.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Run clippy (production code, strict)
+        run: cargo clippy -p net-mesh-serverless --lib --bins -- -D warnings
+
+      - name: Run clippy (all targets, test surface allowed to panic)
+        if: ${{ !cancelled() }}
+        run: >
+          cargo clippy -p net-mesh-serverless --all-targets --
+          -D warnings
+          -A clippy::unwrap_used
+          -A clippy::expect_used
+          -A clippy::undocumented_unsafe_blocks
+          -A clippy::multiple_unsafe_ops_per_block
+
+      - name: Run net-mesh-serverless tests
+        if: ${{ !cancelled() }}
+        run: cargo test -p net-mesh-serverless
+
+      - name: Type-check, build and test the npm package
+        if: ${{ !cancelled() }}
+        working-directory: net/crates/net/sdk-serverless
+        run: |
+          npm install --no-audit --no-fund
+          npm run check
+          npm run build
+          npm test
+
   windows-security-tests:
     # The ONLY job on a Windows runner.
     #
@@ -7181,6 +7236,11 @@ jobs:
       # them warning-free like the other workspace members.
       - name: Build net-mesh-mcp documentation
         run: cargo doc -p net-mesh-mcp --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Build net-mesh-serverless documentation
+        run: cargo doc -p net-mesh-serverless --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
 

@@ -84,7 +84,9 @@ net-serverless-request-v1
 ```
 
 **Freshness.** A signed request is accepted from 30 s before to 5 s after the
-forward's clock. Its nonce is remembered, per deployment, for 36 s. At 16,384
+forward's clock. Its nonce is remembered, per deployment, for as long as the request
+would be accepted. Nothing stamped at or before a forgotten nonce is accepted either, so
+setting the clock back does not reopen the past. At 16,384
 remembered nonces the next request is refused as `busy`, never accepted unchecked.
 
 **After a restart** the nonces are gone. The newest request the previous process can
@@ -152,6 +154,9 @@ outcome. An `unknown` outcome is never turned into `refused`.
 `credentials` (the deployment's certificate or grant does not allow it or has run
 out), `platform_rejected`, `deadline_too_short`, `stale_generation`,
 `host_not_allowed`, `too_many`, `not_found`.
+
+A nonce or timestamp that is missing or cannot be read is `malformed`. A missing
+`x-net-forward` is `wrong_forward`. A header above that occurs twice is `malformed`.
 
 `unauthenticated` is the same answer for an unknown deployment, a bad signature, and
 an unknown, expired or revoked token.
@@ -329,7 +334,9 @@ calls made together spread. The plan's §5 is corrected.
 
 `net/crates/net/adapters/serverless/tests/fixtures/contract_v1.json` holds keys,
 requests, transcripts, signatures and replies. Rust and TypeScript both reproduce every
-byte and refuse every entry of the negative list:
+byte of the good messages. Each refuses the bad ones of the kinds that it receives: the
+forward requests, scopes and endpoint replies, the npm package deliveries and forward
+replies. The negative list:
 
 - **Shape:** missing, unknown, and changed after signing.
 - **Encoding:** unknown, duplicate and missing fields; wrong contract; upper-case hex;

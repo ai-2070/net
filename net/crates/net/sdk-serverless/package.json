@@ -1,0 +1,39 @@
+{
+  "name": "@net-mesh/serverless",
+  "version": "0.52.0",
+  "description": "Offer and call Net mesh capabilities from serverless functions, over HTTPS",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./lambda": {
+      "types": "./dist/lambda.d.ts",
+      "default": "./dist/lambda.js"
+    }
+  },
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ai-2070/net.git",
+    "directory": "net/crates/net/sdk-serverless"
+  },
+  "keywords": ["net", "mesh", "serverless", "lambda", "rpc"],
+  "files": ["dist", "README.md", "LICENSE-APACHE", "LICENSE-MIT"],
+  "sideEffects": false,
+  "scripts": {
+    "check": "tsc -p tsconfig.test.json",
+    "build": "tsc",
+    "test": "vitest run",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "typescript": "^6.0.0",
+    "vitest": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

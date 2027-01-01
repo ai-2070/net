@@ -1,0 +1,44 @@
+[package]
+name = "net-mesh-serverless"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+description = "Serverless forward for the Net mesh: lets deployed functions offer and call organization capabilities over HTTPS"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ai-2070/net"
+
+[lib]
+name = "net_serverless"
+
+# Like the MCP adapter, this rides on `net-mesh-sdk` only and never on the core
+# crate. `tests/dependency_boundary.rs` holds the line. Versions are the ones the
+# workspace has locked already, so the lockfile gains no second copy of anything.
+[dependencies]
+net-mesh-sdk = { version = "0.52.0", path = "../../sdk", default-features = false, features = [
+    "net",
+    "cortex",
+] }
+base64 = "0.23"
+ed25519-dalek = { version = "3", features = ["zeroize"] }
+getrandom = "0.4"
+hex = "0.4"
+parking_lot = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+
+[dev-dependencies]
+toml = "1"
+
+# Contracts that only Verus sees (`proofs/bearer`).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+missing_docs = "warn"
+
+# The workspace's panic-hygiene lints (there is no [workspace.lints] to inherit).
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"

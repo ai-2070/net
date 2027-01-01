@@ -2,7 +2,7 @@ name: Core proofs
 
 # Verus proves statements about parts of `net-mesh`, one package for each in
 # net/crates/net/proofs. The README of each says which, and proofs.yml has the
-# wire crate's.
+# wire crate's. `bearer` is about the serverless forward.
 on:
   push:
     branches: ["**"]
@@ -26,6 +26,8 @@ on:
       - "net/crates/net/src/adapter/net/behavior/fold/wire.rs"
       - "net/crates/net/src/adapter/net/cortex/workflow/lease.rs"
       - "net/crates/net/src/adapter/net/cortex/workflow/types.rs"
+      - "net/crates/net/adapters/serverless/src/quota_rules.rs"
+      - "net/crates/net/adapters/serverless/src/scope_rules.rs"
       - ".github/workflows/proofs-core.yml"
 
 permissions:
@@ -54,7 +56,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [token, reservation, replay-guard, revocation]
+        package: [token, reservation, replay-guard, revocation, bearer]
         # `mutants` breaks the code in known ways: a proof that still passes
         # then would prove nothing.
         what: [check, mutants]
