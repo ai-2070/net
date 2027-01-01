@@ -359,17 +359,24 @@ Desktop with 32 processors. Compare these numbers with each other only.
 The provider's replay guard was full. It holds 30 s of calls now, where it held 330. Part of
 the memory was a table that only builds for tests have.
 
-**Rough cables, a quarter of a core per node.** Five seeds, median and worst:
+**Rough cables, a quarter of a core per node.** Five seeds, median and worst. "Before" is
+24d99f2ba, and "calls skipped" has the fixes of 31 December, but announces in both formats:
 
-| | Before | Now |
-|---|---|---|
-| Calls cross the gateway again after it starts, G90 | 2.40 s, never | 0.62, 0.71 s |
-| The same, W214 | 2.57, 3.06 s | 0.54, 0.73 s |
-| Calls past a cockpit that restarts, longest gap, G90 | 78, 233 ms | 52, 121 ms |
-| The same, W214 | 351, 542 ms | 309, 410 ms |
+| | Before | Calls skipped | Now | Limit |
+|---|---|---|---|---|
+| Calls cross the gateway again after it starts, G90 | 2.40 s, never | 0.62, 0.71 s | 0.52, 0.53 s | 1 s |
+| The same, W214 | 2.57, 3.06 s | 0.54, 0.73 s | 0.43, 0.52 s | 1 s |
+| Calls past a cockpit that restarts, longest gap, G90 | 78, 233 ms | 52, 121 ms | 60, 60 ms | 120 ms |
+| The same, W214 | 351, 542 ms | 309, 410 ms | 80, 100 ms | 120 ms |
 
-- **The last row is still too long.** 120 ms are allowed. The W214's gateway works at the
-  limit of its quarter of a core all the time, and a node that starts adds about a thousand
-  packets of announcements in 0.2 s, in the old format as well as in parts.
-- **A heartbeat of 100 ms** is still too short for a car that starts on such cables: nodes
-  take each other for failed while all of them are busy. 200 ms works.
+- **The old announcement format was the rest of it.** Beside its parts each node sent its
+  whole set and its sealed services once more, and a node that starts makes all others do so.
+- **With a short heartbeat a car did not start**, as nodes that had taken each other for
+  failed did not find each other again. Of eight starts each, all succeed now with 200, 100
+  and 50 ms, and four with 20 ms. Before, 17 of 18 failed with 50 ms. Three things were lost
+  for good: who a peer is if only one side had failed it, the same if a relayed copy of its
+  announcement came first, and a gateway's route to a neighbour that was quiet for just too
+  long.
+- **A busy node is still taken for failed with a heartbeat of 100 ms or less here**, in five
+  of eight runs. The test keeps it busy for 100 ms of computing at a time. With a quarter of a
+  core that takes 400 ms, and the verdict comes after 300. With 200 ms it does not happen.
