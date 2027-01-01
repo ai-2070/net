@@ -3709,17 +3709,26 @@ dependencies = [
 name = "net-mesh-serverless"
 version = "0.52.0"
 dependencies = [
+ "axum",
  "base64 0.23.1",
+ "bytes",
+ "clap",
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.4",
  "hex",
+ "http-body-util",
  "net-mesh-sdk",
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tempfile",
  "thiserror 2.0.27",
+ "tokio",
  "toml",
+ "tracing",
+ "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

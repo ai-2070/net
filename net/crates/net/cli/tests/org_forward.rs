@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `net-mesh org sign-forward-roster` and what of `org kill-forward` needs no
+//! running node. That a kill ends every identity at the nodes that apply it is
+//! shown in `adapters/serverless/tests/breaker.rs`.
+
+use assert_cmd::prelude::*;
+use net_sdk::org::roster::ForwardRoster;
+use std::path::Path;
+use std::process::Command;
+
+fn net() -> Command {
+    Command::cargo_bin("net-mesh").unwrap()
+}
+
+fn sign(dir: &Path, extra: &[&str]) -> Command {
+    let key = dir.join("org.toml");
+    if !key.exists() {
+        net()
+            .args(["org", "keygen", "--out"])
+            .arg(&key)
+            .assert()
+            .code(0);
+    }
+    let mut command = net();
+    command
+        .args(["org", "sign-forward-roster", "--serial", "1", "--forward"])
+        .arg("11".repeat(32))
+        .arg("--org-key")
+        .arg(&key)
+        .arg("--out")
+        .arg(dir.join("roster.json"))
+        .arg("--kill-out")
+        .arg(dir.join("kill.json"))
+        .args(extra);
+    command
+}
+
+#[test]
+fn a_roster_and_its_kill_bundle_are_written_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (orders, shared) = (
+        format!("orders={}@4", "01".repeat(32)),
+        format!("shared={}@1", "02".repeat(32)),
+    );
+    sign(dir.path(), &["--deployment", &orders, "--shared", &shared])
+        .assert()
+        .code(0);
+    let text = std::fs::read_to_string(dir.path().join("roster.json")).unwrap();
+    let roster: ForwardRoster = serde_json::from_str(&text).unwrap();
+    roster.verify().unwrap();
+    assert_eq!(roster.max_certificate_seconds(), 30 * 86_400);
+
+    let out = net()
+        .args([
+            "--output",
+            "json",
+            "org",
+            "kill-forward",
+            "--dry-run",
+            "--verifier",
+            "self",
+        ])
+        .arg("--bundle")
+        .arg(dir.path().join("kill.json"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let shown: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(shown["floors"][0]["minimum_generation"], 5);
+    assert_eq!(shown["floors"][1]["minimum_generation"], 2);
+
+    // Neither is overwritten.
+    sign(dir.path(), &["--deployment", &orders])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn a_roster_that_could_not_be_enforced_is_not_signed() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = format!("orders={}@1", "01".repeat(32));
+    let bad: [&[&str]; 4] = [
+        &[],
+        &["--deployment", &one, "--deployment", &one],
+        &["--deployment", "orders"],
+        &["--deployment", &one, "--max-certificate", "soon"],
+    ];
+    for extra in bad {
+        sign(dir.path(), extra).assert().failure();
+        assert!(!dir.path().join("roster.json").exists() && !dir.path().join("kill.json").exists());
+    }
+}
+
+#[test]
+fn a_changed_kill_bundle_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = format!("orders={}@1", "01".repeat(32));
+    sign(dir.path(), &["--deployment", &one]).assert().code(0);
+    let path = dir.path().join("kill.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace(&"01".repeat(32), &"03".repeat(32))).unwrap();
+    net()
+        .args([
+            "org",
+            "kill-forward",
+            "--dry-run",
+            "--verifier",
+            "self",
+            "--bundle",
+        ])
+        .arg(&path)
+        .assert()
+        .failure();
+}

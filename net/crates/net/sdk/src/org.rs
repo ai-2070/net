@@ -100,8 +100,10 @@ pub(crate) use serve::{auto_register_org_channels, org_bytes_handler};
 // Removing members at running enforcement points: attested floor application.
 pub mod floors;
 pub mod grant_revocation;
+// Which identities a serverless forward may host, and how all of them end.
 #[cfg(feature = "cortex")]
 mod provision;
+pub mod roster;
 #[cfg(feature = "cortex")]
 pub use provision::{
     install_org_authority_node, install_provider_grant_audience_node, OrgProvisionError,

@@ -13,10 +13,22 @@
 //! - [`gate`]: who sent a request, and whether it was seen before.
 //! - [`scope`]: what a credential allows, as it is written in JSON.
 //! - [`ledger`]: the credentials there are, and how much each has used.
+//! - [`state`]: what is on disk.
+//! - [`host`]: the identities, each with its node.
+//! - [`endpoint`]: where a function may be.
+//! - [`registry`]: what the deployments offer, and until when.
+//! - [`forward`]: all of it together, one request at a time.
+//! - [`server`]: the two HTTP listeners.
 
 pub mod contract;
+pub mod endpoint;
+pub mod forward;
 pub mod gate;
+pub mod host;
 pub mod ledger;
 mod quota_rules;
+pub mod registry;
 pub mod scope;
 mod scope_rules;
+pub mod server;
+pub mod state;

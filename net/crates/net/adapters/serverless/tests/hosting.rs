@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Which identities a forward hosts, what runs out, and the operator's commands.
+
+mod common;
+
+use std::process::Command;
+use std::time::Duration;
+
+use common::*;
+use net_sdk::org::DispatcherScope;
+use net_serverless::contract::CONTRACT;
+use net_serverless::forward::{now_ms, Forward};
+use serde_json::{json, Value};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_the_roster_lists_is_hosted_and_the_rest_says_why() {
+    let org = Org::new();
+    let mut setup = Setup::new(&org);
+    setup.add(&org, "good");
+    setup.add(&org, "unlisted");
+    setup.identities.pop();
+    setup.add(&org, "generation");
+    setup.identities.last_mut().unwrap().generation = 2;
+    let scope = setup.scope(&org);
+    setup.add_with(&org, "long", Some(scope), 1, 31 * DAY);
+    setup.add(&org, "renamed");
+    setup.identities.last_mut().unwrap().label = "other".into();
+    setup.sign(&org, 5);
+
+    let forward = setup.open().await;
+    let status = forward.status(now_ms());
+    let hosted: Vec<_> = status.deployments.iter().map(|d| &d.label[..]).collect();
+    assert_eq!(hosted, ["good"]);
+    for (label, why) in [
+        ("unlisted", "not on the roster"),
+        ("generation", "generation 1"),
+        ("long", "valid for"),
+        ("renamed", "'other'"),
+    ] {
+        assert!(status.refused[label].contains(why), "{:?}", status.refused);
+    }
+    assert_eq!(forward.health(now_ms())["not_hosted"], 4);
+
+    // One forward for one directory.
+    let second = Forward::open(setup.dir.path()).await.err().unwrap();
+    assert!(second.contains("another forward"), "{second}");
+    drop(forward);
+
+    // An older roster, somebody else's, and too many.
+    let refused = |setup: &Setup| {
+        let dir = setup.dir.path().to_path_buf();
+        async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Forward::open(dir).await.err().unwrap()
+        }
+    };
+    setup.sign(&org, 4);
+    let why = refused(&setup).await;
+    assert!(why.contains("has seen 5"), "{why}");
+    setup.sign(&Org::new(), 6);
+    let why = refused(&setup).await;
+    assert!(why.contains("another organization"), "{why}");
+    setup.config.max_deployments = 4;
+    setup.sign(&org, 6);
+    let why = refused(&setup).await;
+    assert!(why.contains("`max_deployments` is 4"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn warnings_come_at_two_thirds_of_whatever_the_lifetime_is() {
+    for (max, secs) in [(30, 30 * DAY), (90, 90 * DAY)] {
+        let org = Org::new();
+        let mut setup = Setup::new(&org);
+        setup.max_cert = max * DAY;
+        let scope = setup.scope(&org);
+        setup.add_with(&org, "orders", Some(scope), 1, secs);
+        std::fs::remove_file(
+            setup
+                .state
+                .identity_dir("orders", false)
+                .join("dispatcher-any.json"),
+        )
+        .unwrap();
+        setup.sign(&org, 1);
+        let forward = setup.open().await;
+        let at = |days: u64| now_ms() + days * DAY * 1000;
+        assert_eq!(forward.warnings(at(max * 2 / 3 - 1)), []);
+        let late = forward.warnings(at(max * 2 / 3) + 60_000);
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert_eq!(late[0].what, "certificate");
+        assert!(late[0].renew_with.contains("net-mesh org issue-cert"));
+        // First in the status, as it is printed.
+        let status = serde_json::to_string(&forward.status(at(max))).unwrap();
+        assert!(
+            status.starts_with(r#"{"warnings":[{"deployment":"orders""#),
+            "{status}"
+        );
+        assert_eq!(forward.health(at(max))["status"], "warning");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployment_hears_of_it_when_it_renews_its_lease() {
+    let org = Org::new();
+    let mut setup = Setup::new(&org);
+    let dir = setup.add(&org, "orders");
+    let entity = setup.identities[0].entity.clone();
+    setup.grant_dispatcher(&org, &dir, &entity, "short", DispatcherScope::Any, 30);
+    let signed = now_ms();
+    let f = setup.run(&org, 1).await;
+    let (_, reply) = f.put("orders", "fn.a", 0).await;
+    assert_eq!(reply["warnings"], json!([]), "{reply}");
+    let wait = (signed + 21_000).saturating_sub(now_ms());
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    let (_, reply) = f.renew("orders", "fn.a", 1).await;
+    let what = reply["warnings"][0]["what"].as_str().unwrap_or("");
+    assert!(what.contains("dispatcher-short.json"), "{reply}");
+}
+
+fn cli(setup: &Setup, args: &[&str]) -> Result<Value, String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_net-forward"))
+        .arg("--state")
+        .arg(setup.dir.path())
+        .args(args)
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(serde_json::from_slice(&out.stdout).unwrap())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_operator_sets_up_and_runs_it_from_the_command_line() {
+    let org = Org::new();
+    // A directory from nothing.
+    let mut setup = Setup::new(&org);
+    let psk = setup.dir.path().join("mesh.psk");
+    let made = tempfile::tempdir().unwrap();
+    let fresh = Setup {
+        dir: made,
+        ..Setup::new(&org)
+    };
+    let init = [
+        "init",
+        "--organization",
+        &org.hex(),
+        "--psk-file",
+        psk.to_str().unwrap(),
+    ];
+    let reply = cli(&fresh, &init).unwrap();
+    assert_eq!(reply["forward"].as_str().unwrap().len(), 64);
+    assert!(cli(&fresh, &init).unwrap_err().contains("already there"));
+    let scope = fresh.dir.path().join("scope.json");
+    std::fs::write(&scope, serde_json::to_vec(&fresh.scope(&org)).unwrap()).unwrap();
+    let add = ["add", "orders", "--scope", scope.to_str().unwrap()];
+    let reply = cli(&fresh, &add).unwrap();
+    assert_eq!(reply["workload_key"].as_str().unwrap().len(), 64);
+    assert!(cli(&fresh, &add).unwrap_err().contains("already there"));
+    assert!(cli(&fresh, &["status"])
+        .unwrap_err()
+        .contains("operator.json"));
+    assert!(cli(&fresh, &["run"]).unwrap_err().contains("roster.json"));
+
+    // One that runs.
+    setup.add(&org, "orders");
+    setup.add_shared(&org);
+    let f = setup.run(&org, 1).await;
+    let status = cli(&setup, &["status"]).unwrap();
+    assert_eq!(
+        status["deployments"].as_array().unwrap().len(),
+        2,
+        "{status}"
+    );
+
+    let mut scope = setup.scope(&org);
+    scope.hosts.clear();
+    scope
+        .verbs
+        .retain(|v| *v != net_serverless::scope::Verb::Offer);
+    let path = setup.dir.path().join("scope.json");
+    std::fs::write(&path, serde_json::to_vec(&scope).unwrap()).unwrap();
+    let issued = cli(&setup, &["issue-token", "--scope", path.to_str().unwrap()]).unwrap();
+    let (token, id) = (
+        issued["token"].as_str().unwrap(),
+        issued["id"].as_str().unwrap(),
+    );
+    let stored = std::fs::read_to_string(setup.state.path("tokens.json")).unwrap();
+    assert!(stored.contains(id) && !stored.contains(token));
+
+    scope.max_active = 1;
+    let ask = json!({ "contract": CONTRACT, "scope": scope });
+    let (_, reply) = f.bearer(token, "/v1/tokens/delegate", ask.clone()).await;
+    let child = reply["token"].as_str().expect("a token").to_string();
+    let put = f.bearer(
+        token,
+        "/v1/registrations/put",
+        json!({
+            "contract": CONTRACT, "capability": "fn.a", "access": "same_org",
+            "endpoint": format!("https://{HOST}/"), "replaces_generation": 0,
+        }),
+    );
+    assert_eq!(put.await.1["code"], "scope");
+
+    // Revoking the parent ends the child, and both stay so.
+    cli(&setup, &["revoke-token", id]).unwrap();
+    for token in [token, &child] {
+        let (_, reply) = f.bearer(token, "/v1/tokens/delegate", ask.clone()).await;
+        assert_eq!(reply["code"], "unauthenticated");
+    }
+    f.stop().await;
+    let f = setup.start().await;
+    let (_, reply) = f.bearer(&child, "/v1/tokens/delegate", ask).await;
+    assert_eq!(reply["code"], "unauthenticated");
+    cli(&setup, &["disable", "orders"]).unwrap();
+    assert_eq!(
+        f.put("orders", "fn.a", 0).await.1["code"],
+        "unauthenticated"
+    );
+
+    // Without the secret nobody is the operator.
+    let file = setup.state.path("operator.json");
+    let mut operator: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    operator["secret"] = "00".repeat(32).into();
+    std::fs::write(&file, operator.to_string()).unwrap();
+    assert!(cli(&setup, &["status"])
+        .unwrap_err()
+        .contains("unauthenticated"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_bounded_and_health_names_nobody() {
+    let org = Org::new();
+    let mut setup = Setup::new(&org);
+    setup.config.max_payload_bytes = 1024;
+    setup.add(&org, "orders");
+    setup.sign(&org, 1);
+    let f = setup.start().await;
+    let addr = f.server.addr;
+
+    let (status, _, body) = http(
+        addr,
+        "GET /v1/health HTTP/1.1\r\nhost: f\r\nconnection: close\r\n",
+        b"",
+    )
+    .await;
+    let text = String::from_utf8(body).unwrap();
+    assert_eq!(status, 200);
+    assert!(
+        text.contains(r#""status":"ok""#) && !text.contains("orders"),
+        "{text}"
+    );
+
+    let post = |path: &str, extra: &str, length: usize| {
+        format!(
+            "POST {path} HTTP/1.1\r\nhost: f\r\nconnection: close\r\ncontent-length: {length}\r\n{extra}"
+        )
+    };
+    let json_type = "content-type: application/json\r\n";
+    let nonce = format!("{json_type}x-net-nonce: {}\r\n", "ab".repeat(16));
+    let forward = format!("x-net-forward: {}\r\n", hex::encode(f.public));
+    let long = "x".repeat(20 * 1024);
+    let cases = [
+        (post("/v1/invoke", "", 2), vec![b'{'; 2], "malformed"),
+        (
+            post("/v1/invoke?a=b", json_type, 2),
+            vec![b'{'; 2],
+            "malformed",
+        ),
+        (
+            post("/v1/invoke", json_type, 60_000),
+            vec![b'{'; 60_000],
+            "too_large",
+        ),
+        (
+            post("/v1/invoke", &format!("{json_type}x-a: {long}\r\n"), 2),
+            vec![b'{'; 2],
+            "too_large",
+        ),
+        (
+            post("/v1/invoke", &nonce, 2),
+            vec![b'{'; 2],
+            "wrong_forward",
+        ),
+        (
+            post("/v1/invoke", &format!("{nonce}{nonce}"), 2),
+            vec![b'{'; 2],
+            "malformed",
+        ),
+        (
+            post("/v1/invoke", &format!("{nonce}{forward}"), 2),
+            vec![b'{'; 2],
+            "unauthenticated",
+        ),
+    ];
+    for (head, body, code) in cases {
+        let (_, _, reply) = http(addr, &head, &body).await;
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["code"], code, "{}", &head[..head.len().min(200)]);
+    }
+}

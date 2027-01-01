@@ -407,13 +407,37 @@ impl Ledger {
         })
     }
 
-    /// Whether the scope of `id` lets an endpoint be on `host`.
-    pub fn allows_host(&self, id: &CredentialId, host: &str) -> bool {
+    /// Whether `id` is good now and its scope lets an endpoint for `capability` be on
+    /// `host`. Asked again for each delivery, so that what was registered under a
+    /// credential does not outlive it.
+    pub fn allows_endpoint(
+        &self,
+        id: &CredentialId,
+        capability: &str,
+        host: &str,
+        now: u64,
+    ) -> bool {
+        let inner = self.0.lock();
+        let Some(chain) = inner.chain(&id.0) else {
+            return false;
+        };
+        check_chain(&chain, &inner.forward, now).is_ok()
+            && chain.last().is_some_and(|c| {
+                c.scope.allows(
+                    Verb::Offer.bit(),
+                    &inner.organization,
+                    capability.as_bytes(),
+                ) && c.scope.allows_host(host.as_bytes())
+            })
+    }
+
+    /// When `id` ends, Unix milliseconds.
+    pub fn expires_at(&self, id: &CredentialId) -> Option<u64> {
         let inner = self.0.lock();
         inner
             .entries
             .get(&id.0)
-            .is_some_and(|e| e.credential.scope.allows_host(host.as_bytes()))
+            .map(|e| e.credential.scope.expires_at)
     }
 
     /// Every token, parents before children, for the disk.

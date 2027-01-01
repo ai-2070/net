@@ -24,7 +24,7 @@ where it did not. Those marked **(chosen)** were not separately reviewed by the 
 | G3 replay across a restart | No persisted nonces. After a start the forward refuses requests signed before it could have forgotten them (§3). |
 | G3 token format | Opaque secret, looked up in a ledger that holds only its hash (§6). |
 | G3 quota counters | Fixed one-minute windows, in memory. **A restart refills them**, and the docs must say so. |
-| G3 deployments per forward | Configured cap, default 16, until Stage 2 measures a ceiling. |
+| G3 deployments per forward | Configured cap, default 16, at most 32: what `examples/capacity.rs` measured in Stage 2. |
 | G4 latency | v1 ships the fallback: whatever `OrgClient` does without readiness evidence (§8). Cold-start estimates are not fed into sensing. |
 | G5 hosted account | **Still open.** Nothing here provisions or calls a cloud account. |
 
@@ -281,14 +281,32 @@ The ledger is on disk, the counters are not.
 
 ```text
 state/
+  forward.json             what the operator decides
   forward.key              delivery key seed
+  mesh.psk                 the mesh key
   registrations.json       every registration and ended generation
   tokens.json              hash, parent, scope, revoked
   roster.json              signed by the organization root
+  seen.json                the highest roster serial so far
+  operator.json            address and secret of the operator's port, new at each start
   deployments/<label>/     identity.key, authority/, dispatcher-*.json,
                            grant-*.json, audience-*.key, deployment.json
   shared/                  the same, if there is a shared identity
 ```
+
+**Two ports.** Clients come to `listen`, which has to be a loopback address because TLS
+ends before it. The operator's commands come to a second loopback port with a random
+secret from `operator.json`. They are not on the first one, so that no mistake in a
+proxy exposes them.
+
+**How soon a registration ends.** The handler is gone before a withdrawal is answered,
+and within about a second of an expiry; a call that was on its way is `0xF503`. Members
+drop the provider with its next announcement: at once, or within the 10 s that
+announcements are coalesced. That needs an announcement that still names something, so
+every deployment's node also serves `net-serverless.deployment`, which does nothing. A
+partner's record has no such replacement and lasts until its 300 s run out.
+
+**Installing a renewal** takes a restart. The warning goes away with it.
 
 Secrets are owner-only. Files are replaced through a temporary one and a rename, and
 are on disk before the operation is answered.

@@ -1080,3 +1080,13 @@ bounded; do not convert every optional follow-on into a prerequisite.
   another token and another crate. The meters follow the order of the calls that the
   ledger makes under its lock; the ledger itself is tested and not proved. Nothing
   listens on a port yet.
+- 2027-01-01 Stage 2: the signed roster (`net_sdk::org::roster`), the commands
+  `org sign-forward-roster` and `org kill-forward`, and the forward itself
+  (`net-forward`): state directory, one node per identity, leased registrations, both
+  listeners. Tested over HTTP against native nodes: restart, late renewal, refused
+  hosts, two providers of one capability, a partner with and without a grant, and the
+  kill, also of a copy of the state. Ceiling: 32 deployments. The measurement first
+  failed from 24 up: nodes that all dialed each other at once lost handshake replies,
+  and a peer with half a session refuses a new one until that times out. The forward now
+  connects them one by one. Two choices made here: the forward takes no TLS itself, and
+  the operator has a port of their own. Handlers answer `0xF501` until Stage 3.

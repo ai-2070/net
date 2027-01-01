@@ -1,0 +1,64 @@
+# net-forward
+
+Lets serverless functions offer and call the capabilities of one organization on a Net
+mesh. A function cannot hold a mesh session, so this process holds one for it: a node
+for each deployment, with the deployment's own identity. Functions talk to it over
+HTTPS with [`@net-mesh/serverless`](../../sdk-serverless).
+
+What goes over HTTPS is fixed in
+[Serverless Contract v1](../../../../../docs/internal/plans/SERVERLESS_CONTRACT_V1.md).
+
+## Set up
+
+```bash
+net-forward --state DIR init --organization ORG_ID --psk-file mesh.psk
+net-forward --state DIR add orders --scope scope.json   # prints its identity and workload key
+```
+
+For every identity the organization signs, on the machine that has its root key:
+
+```bash
+net-mesh org issue-cert …             # at most as long as the roster allows, 30 days by default
+net-mesh node adopt … --audience … --authority-dir DIR/deployments/orders/authority
+net-mesh org grant-dispatcher …       # only to call; save as deployments/orders/dispatcher-NAME.json
+net-mesh org sign-forward-roster --deployment orders=ENTITY@GENERATION \
+    --out roster.json --kill-out kill.json …
+```
+
+`roster.json` goes into the state directory. **`kill.json` does not**: keep it where
+whoever has to stop the forward finds it. Then `net-forward --state DIR run`.
+
+`forward.json` says what the operator decides: `peers` to connect to, `partners` whose
+members may connect, and `hosts` that functions may be on. Nothing is allowed there by
+default.
+
+The forward listens on loopback without TLS. Put a proxy that ends TLS in front of it,
+and give that proxy the forward's port only.
+
+## Run
+
+| | |
+|---|---|
+| What has to be renewed | `net-forward status`, first item; `GET /v1/health` has the number and the first date |
+| Renew a certificate or a grant | Replace the file, then restart the forward |
+| End one token, and all made from it | `net-forward revoke-token ID` |
+| End what one function may do | `net-forward disable LABEL` |
+| End everything | `net-mesh org kill-forward --bundle kill.json --verifier NODE …`, at every node of the organization |
+
+**Stopping the process is not a kill.** It holds the keys of every hosted identity, and
+so does any copy of the state directory. Only the kill bundle ends those, at each node
+that has applied it. The command lists the nodes that have not confirmed.
+
+## Bounds
+
+- **32 deployments** in one forward, 16 unless configured. Each has a node with a
+  session to every other. On an Apple M-series machine with a debug build, 32 took
+  about 180 MiB and most of one core while idle; 16 took about 65 MiB and a third of
+  one. `cargo run --example capacity -- 32` measures it.
+- **A withdrawn or expired registration** is not called any more at once; expiry is
+  noticed within a second. Members of the organization usually stop finding it at once
+  too, and within 10 seconds when the deployment changes often. A **partner** may find
+  a withdrawn capability for up to 5 more minutes. Its calls are refused meanwhile, and
+  nothing runs.
+- **A restart** keeps registrations, tokens and revocations. It refills the quotas, and
+  the forward answers `restarting` for its first 5 seconds.

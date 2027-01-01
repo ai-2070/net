@@ -13,22 +13,35 @@ name = "net_serverless"
 # Like the MCP adapter, this rides on `net-mesh-sdk` only and never on the core
 # crate. `tests/dependency_boundary.rs` holds the line. Versions are the ones the
 # workspace has locked already, so the lockfile gains no second copy of anything.
+[[bin]]
+name = "net-forward"
+path = "src/main.rs"
+
 [dependencies]
 net-mesh-sdk = { version = "0.52.0", path = "../../sdk", default-features = false, features = [
     "net",
     "cortex",
 ] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.23"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "3", features = ["zeroize"] }
 getrandom = "0.4"
+http-body-util = "0.1"
 hex = "0.4"
 parking_lot = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+url = "2"
 
 [dev-dependencies]
+tempfile = "3"
 toml = "1"
 
 # Contracts that only Verus sees (`proofs/bearer`).
