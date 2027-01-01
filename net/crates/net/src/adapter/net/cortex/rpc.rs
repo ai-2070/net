@@ -9919,6 +9919,8 @@ struct CallStreams {
     reply: u64,
     /// `None` when there was no session to send on.
     session: Option<u64>,
+    /// Whether the node was found quiet before, while this call waited.
+    was_quiet: bool,
 }
 
 /// How many entries of ended calls [`RpcClientPending::streams`] may keep
@@ -9958,6 +9960,7 @@ impl RpcClientPending {
                 request,
                 reply,
                 session,
+                was_quiet: false,
             },
         );
     }
@@ -9982,7 +9985,9 @@ impl RpcClientPending {
         self.senders.iter().map(|entry| entry.value().0).collect()
     }
 
-    /// End every call to a node that `is_quiet`.
+    /// End every call to a node that `is_quiet`, and was the time before. A call
+    /// made since then is not to be blamed for a silence that began before it:
+    /// the node may be back, and have had no time to say so.
     pub(crate) fn fail_quiet(&self, is_quiet: impl Fn(u64) -> bool) {
         // Collected first: `is_quiet` reads the peer table, which must not
         // happen under a shard lock of this map.
@@ -9991,7 +9996,12 @@ impl RpcClientPending {
             let Some(node) = self.senders.get(&call_id).map(|entry| entry.value().0) else {
                 continue;
             };
-            if is_quiet(node) {
+            if !is_quiet(node) {
+                continue;
+            }
+            let was_quiet = (self.streams.get_mut(&call_id))
+                .is_none_or(|mut call| std::mem::replace(&mut call.was_quiet, true));
+            if was_quiet {
                 self.lose(call_id, node, "the provider stopped answering");
             }
         }
@@ -14235,6 +14245,28 @@ mod tests {
         assert!(sending.get().is_some_and(is_connection_lost));
         assert!(is_connection_lost(&upload.try_recv().expect("terminal")));
         assert_eq!(pending.retained_for_test(), (0, 0));
+    }
+
+    /// A silence ends the calls that waited through a check of it, and not one
+    /// that was made since.
+    #[test]
+    fn a_call_is_not_ended_for_a_silence_before_it() {
+        const PROVIDER: u64 = 0x42;
+        let pending = RpcClientPending::new();
+        let mut earlier = pending.register_streaming(1, PROVIDER);
+        pending.bind_streams(1, 10, 11, Some(1));
+        pending.fail_quiet(|_| true);
+        assert!(earlier.try_recv().is_err(), "it has only been found quiet");
+
+        let mut later = pending.register_streaming(2, PROVIDER);
+        pending.bind_streams(2, 10, 11, Some(1));
+        pending.fail_quiet(|_| true);
+        assert!(matches!(
+            earlier.try_recv(),
+            Ok(StreamItem::Error(resp)) if is_connection_lost(&resp)
+        ));
+        pending.fail_quiet(|_| false);
+        assert!(later.try_recv().is_err(), "the provider answers again");
     }
 
     /// A public call ends when its caller's session does, or when the caller
