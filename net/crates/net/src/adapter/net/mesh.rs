@@ -19400,6 +19400,7 @@ impl MeshNode {
                     // Either end's verdict dropped the other's attachment.
                     node.tell_if_unattached(node_id).await;
                     node.subnet_stay.ask_again(node_id);
+                    node.ask_for_beacons(node_id).await;
                 });
             }
             // SI-6 review P1: a recovery edge is scheduler-relevant

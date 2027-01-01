@@ -59,7 +59,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use net_wire::cap_part::{
     revision_wants, set_part_hop_count, CapPartReceiver, EntryRecord, NotHeld, Part, PartHeader,
-    PartVerdict, ReceiverEvent, ReceiverProfile, RepairMessage, RevisionId, StreamId,
+    PartRange, PartVerdict, ReceiverEvent, ReceiverProfile, RepairMessage, RevisionId, StreamId,
     Want,
 };
 
@@ -141,6 +141,21 @@ const BEACON_AFTER: [Duration; 4] = [
     Duration::from_secs(2),
 ];
 
+/// The era in a `Want` that is for no parts, but for beacons of the sets of the
+/// node that it goes to: whoever asks does not know what that node has. An era
+/// is the time that it began, so none is this one. A node that does not know
+/// this answers `NotHeld`.
+const ANY_ERA: u64 = 0;
+
+/// When a node asks a peer for beacons once it hears from it again, as long as
+/// they have not come.
+const ASK_AFTER: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_millis(300),
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+];
+
 /// The peers that are owed beacons of one of this node's own streams.
 #[derive(Default)]
 struct OwedBeacons(parking_lot::Mutex<HashMap<u64, (Instant, usize)>>);
@@ -150,6 +165,11 @@ impl OwedBeacons {
     /// that.
     fn owe(&self, peer: u64) {
         self.0.lock().insert(peer, (Instant::now(), 0));
+    }
+
+    /// `peer` asked for them. Asking often does not put them off, nor bring more.
+    fn owe_if_none(&self, peer: u64) {
+        self.0.lock().entry(peer).or_insert((Instant::now(), 0));
     }
 
     /// The peers whose next beacon is due, counted as sent.
@@ -1447,6 +1467,13 @@ impl CapabilityParts {
     pub(super) fn owe_beacons(&self, peer: u64) {
         self.beacons.owe(peer);
         self.org.beacons.owe(peer);
+    }
+
+    /// `peer` lost track of what this node has, and asks for beacons of it.
+    fn beacons_wanted(&self, peer: u64) {
+        self.beacons.owe_if_none(peer);
+        self.org.beacons.owe_if_none(peer);
+        self.wake();
     }
 
     /// Forget the own-era marks of every peer `is_peer` no longer names.
@@ -2778,6 +2805,10 @@ impl MeshNode {
                 if origin != ctx.local_node_id && !ctx.carriage.between(origin, from_node) {
                     return;
                 }
+                if origin == ctx.local_node_id && want.target.era == ANY_ERA {
+                    parts.beacons_wanted(from_node);
+                    return;
+                }
                 #[cfg(feature = "webrtc")]
                 let Some(admission) = ctx.peers.get(&from_node).map(|p| p.admission) else {
                     return;
@@ -2822,6 +2853,38 @@ impl MeshNode {
                     vec![Bytes::from(bytes)],
                 );
             }
+        }
+    }
+
+    /// Ask `peer`, whom this node had taken for failed, for beacons of its sets.
+    /// The verdict dropped who it is and what it serves, and if it was only ours
+    /// the peer does not know. A beacon is signed, so it brings back the former,
+    /// and tells what is missing of the latter.
+    pub(super) async fn ask_for_beacons(&self, peer: u64) {
+        let Some(session) = self.peer_session_id(peer) else {
+            return;
+        };
+        let target = RevisionId {
+            origin: peer,
+            scope: net_wire::cap_part::SCOPE_PUBLIC,
+            era: ANY_ERA,
+            revision: 0,
+        };
+        let Ok(want) = Want::new(target, vec![PartRange { first: 0, last: 0 }]) else {
+            return;
+        };
+        let Ok(want) = RepairMessage::Want(want).encode() else {
+            return;
+        };
+        for wait in ASK_AFTER {
+            tokio::time::sleep(wait).await;
+            let is_known = self.peer_entity_id(peer).is_some();
+            if is_known || self.peer_session_id(peer) != Some(session) {
+                return;
+            }
+            let _ = self
+                .send_subprotocol_to_node(peer, SUBPROTOCOL_CAPABILITY_REPAIR, &want)
+                .await;
         }
     }
 

@@ -80,6 +80,8 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 > slowly (5 s, doubling to 30 s). A node does not send `0x0C00`, the
 > whole set in one packet, any more. It still reads and forwards that of a
 > node older than 0.48, but not from an origin whose parts it has verified.
+> A `Want` of era 0 to the origin itself is for beacons of its sets: a node
+> sends it to a peer that it had taken for failed, when it hears from it again.
 
 > **`0x0C04` carries org-scoped announcements**
 > (`ScopedCapabilityAnnouncement`, `behavior/org_scoped_ann.rs`; slice 11 of

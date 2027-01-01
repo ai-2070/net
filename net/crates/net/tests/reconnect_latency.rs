@@ -1156,6 +1156,49 @@ async fn long_drop() {
     );
 }
 
+/// Only A takes the other for failed, as when B's computer is too busy to say a
+/// word, or its datagrams are lost. B hears A all the time, so it does not know
+/// that A has dropped its identity and what it serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_that_only_one_side_saw_is_recovered_from() {
+    // No keep-alive within the test: it would mend this by itself.
+    let quiet =
+        |cfg: MeshNodeConfig| cfg.with_capability_reannounce_interval(Duration::from_secs(600));
+    let Adjacent { a, b, link, .. } = adjacent(quiet).await;
+    serve(&a, "a-echo").await;
+    let ready = time_to_call_service(&b, "a-echo", Duration::from_secs(3)).await;
+    assert!(ready.is_some());
+    // Past what a new session and a new set are told again.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let pin = a.peer_entity_id(b.node_id());
+    assert!(pin.is_some());
+
+    link.state.lose_next[1].store(u32::MAX, Ordering::Release);
+    let failed = time_until(Duration::from_secs(5), || {
+        a.peer_entity_id(b.node_id()).is_none()
+    });
+    assert!(failed.await.is_some(), "a took b for failed");
+    let to_b = b.failure_detector().status(a.node_id());
+    assert_ne!(to_b, NodeStatus::Failed, "b did not fail a");
+    link.state.lose_next[1].store(0, Ordering::Release);
+
+    let pinned = time_until(Duration::from_secs(3), || {
+        a.peer_entity_id(b.node_id()) == pin
+    })
+    .await;
+    let call = time_to_call_service(&a, "echo", Duration::from_secs(3)).await;
+    let back = time_to_call_service(&b, "a-echo", Duration::from_secs(3)).await;
+    eprintln!(
+        "[reconnect] one_sided pin={} call={} back={}",
+        ms(pinned),
+        ms(call),
+        ms(back)
+    );
+    assert!(pinned.is_some(), "a knows again who b is");
+    assert!(call.is_some(), "and what it serves");
+    assert!(back.is_some(), "and answers it");
+}
+
 /// B's NAT mapping moves: A sees B's traffic from a new source but keeps
 /// sending to the old one, so the link is one-way. Slice 6: A keeps B
 /// attached, so B's next authenticated packet from the new source cues a
