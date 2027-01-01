@@ -99,6 +99,9 @@ struct Inner {
     entries: HashMap<[u8; 32], Entry>,
     meters: Meters,
     started: Instant,
+    /// Tokens whose root is not here, such as that of a deployment that could not be
+    /// hosted at this start. They let nobody in, and are kept for when it is back.
+    waiting: Vec<TokenRecord>,
 }
 
 /// A token as it is kept on disk. Counters are not: a restart refills them.
@@ -204,6 +207,7 @@ impl Inner {
 
     /// Forget tokens that have run out and have nothing below them or running.
     fn prune(&mut self, now: u64) {
+        self.waiting.retain(|t| now < t.scope.expires_at);
         loop {
             let over: Vec<[u8; 32]> = self
                 .entries
@@ -232,6 +236,7 @@ impl Inner {
             .values()
             .filter(|e| e.acts_as == ActsAs::Shared)
             .count()
+            + self.waiting.len()
     }
 
     /// A bearer token acts as the shared identity, so it has to stay within what
@@ -275,6 +280,7 @@ impl Ledger {
             entries: HashMap::new(),
             meters: Meters::new(),
             started: Instant::now(),
+            waiting: Vec::new(),
         })))
     }
 
@@ -360,9 +366,15 @@ impl Ledger {
     /// Revoke a credential, and with it everything that was made from it. Returns
     /// whether there was one.
     pub fn revoke(&self, id: &CredentialId) -> bool {
-        match self.0.lock().entries.get_mut(&id.0) {
-            Some(entry) => {
-                entry.credential.revoked = true;
+        let mut inner = self.0.lock();
+        if let Some(entry) = inner.entries.get_mut(&id.0) {
+            entry.credential.revoked = true;
+            return true;
+        }
+        let id = id.to_string();
+        match inner.waiting.iter_mut().find(|t| t.id == id) {
+            Some(token) => {
+                token.revoked = true;
                 true
             }
             None => false,
@@ -461,18 +473,24 @@ impl Ledger {
                 revoked: c.revoked,
                 scope: ScopeDoc::of(&c.scope),
             })
+            // In the order in which they were read, which has parents first, too.
+            .chain(inner.waiting.iter().cloned())
             .collect()
     }
 
     /// Take back what [`Self::tokens`] gave, after the deployments were added.
-    /// One whose parent is gone, or that has run out, is left out.
+    /// One that has run out is left out. One whose parent is not here is good for
+    /// nothing, and [`Self::tokens`] still gives it.
     pub fn restore(&self, tokens: &[TokenRecord], now: u64) -> Result<(), Code> {
         let mut inner = self.0.lock();
         for token in tokens {
             let scope = token.scope.check()?;
             let parent = token.parent.as_deref().map(contract::key).transpose()?;
-            let orphan = parent.is_some_and(|p| !inner.entries.contains_key(&p));
-            if orphan || now >= scope.expires_at {
+            if now >= scope.expires_at {
+                continue;
+            }
+            if parent.is_some_and(|p| !inner.entries.contains_key(&p)) {
+                inner.waiting.push(token.clone());
                 continue;
             }
             let credential = Credential {
@@ -673,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_keeps_tokens_and_revocations_and_drops_orphans() {
+    fn a_restart_keeps_tokens_and_revocations() {
         let before = ledger();
         let workload = before
             .add_deployment("orders", &[5; 32], scope(|_| {}))
@@ -696,10 +714,42 @@ mod tests {
             let got = after.admit(id, call("orders.a"), NOW);
             assert_eq!(got.unwrap_err(), Code::Unauthenticated);
         }
-        // The deployment is gone, and so is what it delegated.
+    }
+
+    #[test]
+    fn a_token_waits_for_its_deployment_and_is_no_good_meanwhile() {
+        let before = ledger();
+        let add = |ledger: &Ledger| {
+            let scope = scope(|_| {});
+            ledger.add_deployment("orders", &[5; 32], scope).unwrap()
+        };
+        let workload = add(&before);
+        let (_, parent) = before.delegate(&workload, scope(|_| {}), NOW).unwrap();
+        let (_, child) = before.delegate(&parent, scope(|_| {}), NOW).unwrap();
+        let (_, other) = before.delegate(&workload, scope(|_| {}), NOW).unwrap();
+
+        // It is not hosted this time. Meanwhile the tokens are written again.
         let without = ledger();
-        without.restore(&saved, NOW).unwrap();
-        assert!(without.admit(&good, call("orders.a"), NOW).is_err());
+        without.restore(&before.tokens(), NOW).unwrap();
+        for id in [&parent, &child, &other] {
+            assert!(without.admit(id, call("orders.a"), NOW).is_err());
+        }
+        assert!(without.revoke(&other));
+        without.issue(scope(|_| {}), NOW).unwrap();
+        let saved = without.tokens();
+        assert_eq!(saved.len(), 4);
+
+        let after = ledger();
+        add(&after);
+        after.restore(&saved, NOW).unwrap();
+        for id in [&parent, &child] {
+            assert!(after.admit(id, call("orders.a"), NOW).is_ok());
+        }
+        assert!(after.admit(&other, call("orders.a"), NOW).is_err());
+
+        // Not for longer than they live.
+        without.0.lock().prune(doc().expires_at);
+        assert!(without.tokens().is_empty());
     }
 
     #[test]

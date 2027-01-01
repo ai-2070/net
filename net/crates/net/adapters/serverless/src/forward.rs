@@ -319,6 +319,12 @@ impl Forward {
                 let Some(live) = r.live.filter(|l| now < l.lease_until) else {
                     continue;
                 };
+                if inner.refused.contains_key(&r.deployment) {
+                    // Nobody took it back. It stands again when its deployment does, if
+                    // that is before its lease ends.
+                    tracing::warn!(deployment = %r.deployment, capability = %r.capability, "not offered: its deployment is not hosted");
+                    continue;
+                }
                 if inner
                     .endpoint(&r.deployment, &r.capability, &live, now)
                     .is_err()
@@ -696,32 +702,22 @@ impl Forward {
     /// End what has run out. To be called about once a second.
     pub async fn sweep(&self, now: u64) {
         let inner = &self.0;
-        let gone = |label: &str| {
-            inner
-                .workloads
-                .get(label)
-                .is_none_or(|id| inner.ledger.expires_at(id).is_none_or(|end| now >= end))
-        };
         // Look before anything is copied or written: mostly there is nothing.
         if inner
             .offers
             .lock()
             .registry
             .clone()
-            .end(now, gone)
+            .end(now, |label| inner.is_gone(label, now))
             .is_empty()
         {
             return;
         }
         let ended = self
             .change(move |forward, offers| {
-                let inner = &forward.0;
-                let ended = offers.registry.end(now, |label| {
-                    inner
-                        .workloads
-                        .get(label)
-                        .is_none_or(|id| inner.ledger.expires_at(id).is_none_or(|end| now >= end))
-                });
+                let ended = offers
+                    .registry
+                    .end(now, |label| forward.0.is_gone(label, now));
                 for key in &ended {
                     offers.serving.remove(key);
                 }
@@ -855,6 +851,15 @@ impl Forward {
 }
 
 impl Inner {
+    /// Whether what this deployment registered has nobody behind it any more. One that
+    /// could not be hosted this time is not gone.
+    fn is_gone(&self, label: &str, now: u64) -> bool {
+        match self.workloads.get(label) {
+            Some(id) => self.ledger.expires_at(id).is_none_or(|end| now >= end),
+            None => !self.refused.contains_key(label),
+        }
+    }
+
     fn lease_until(&self, credential: &CredentialId, now: u64, seconds: u64) -> u64 {
         // Nothing that was registered with a credential outlives it.
         let end = self.ledger.expires_at(credential).unwrap_or(now);

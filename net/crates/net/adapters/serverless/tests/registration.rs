@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use net_serverless::forward::now_ms;
 use net_serverless::registry::Registration;
+use net_serverless::scope::Verb;
 use net_serverless::state::State;
 use serde_json::json;
 
@@ -100,6 +101,65 @@ async fn a_restart_keeps_what_stands_and_ends_what_ran_out() {
     assert_eq!(reply["code"], "stale_generation");
     assert_eq!(reply["current_generation"], 1);
     assert_eq!(f.renew("orders", "fn.keeps", 1).await.0, 200);
+}
+
+/// A start without it, for a reason that has nothing to do with what it registered,
+/// and with others that change the same files meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployment_that_was_not_hosted_once_has_its_registrations_and_tokens_back() {
+    let org = Org::new();
+    let native = Native::start(&org, &[]).await;
+    let client = native.client(&org);
+    let mut setup = Setup::new(&org);
+    setup.config.peers = vec![native.peer()];
+    setup.add(&org, "orders");
+    setup.add(&org, "other");
+    setup.add_shared(&org);
+    let f = setup.run(&org, 1).await;
+    assert_eq!(f.put("orders", "fn.read", 0).await.0, 200);
+    let mut scope = setup.scope(&org);
+    scope.verbs = vec![Verb::Call, Verb::Query];
+    scope.hosts.clear();
+    scope.expires_at -= 600_000;
+    let ask = json!({ "contract": 1, "scope": scope });
+    let (_, reply) = f.signed("orders", "/v1/tokens/delegate", ask.clone()).await;
+    let token = reply["token"].as_str().expect("a token").to_string();
+    let query = json!({ "contract": 1, "organization": org.hex(), "capability": "fn.read" });
+    assert_eq!(f.bearer(&token, "/v1/query", query.clone()).await.0, 200);
+    f.stop().await;
+
+    let key = setup
+        .state
+        .identity_dir("orders", false)
+        .join("identity.key");
+    let away = key.with_extension("away");
+    std::fs::rename(&key, &away).unwrap();
+    let f = setup.start().await;
+    assert!(f.forward.status(now_ms()).refused.contains_key("orders"));
+    assert_eq!(f.put("other", "fn.other", 0).await.0, 200);
+    let (status, reply) = f.signed("other", "/v1/tokens/delegate", ask).await;
+    assert_eq!(status, 200, "{reply}");
+    f.forward.sweep(now_ms()).await;
+    let (_, reply) = f.bearer(&token, "/v1/query", query.clone()).await;
+    assert_eq!(reply["code"], "unauthenticated");
+    let none = outcome(&client, "fn.read").await;
+    assert!(none.starts_with("error"), "{none}");
+    f.stop().await;
+
+    std::fs::rename(&away, &key).unwrap();
+    let f = setup.start().await;
+    assert_eq!(f.renew("orders", "fn.read", 1).await.0, 200);
+    until_outcome(&client, "fn.read", REACHED).await;
+    assert_eq!(f.bearer(&token, "/v1/query", query).await.0, 200);
+    f.stop().await;
+
+    // Taken away for good.
+    std::fs::remove_dir_all(setup.state.identity_dir("orders", false)).unwrap();
+    let f = setup.start().await;
+    let status = f.forward.status(now_ms());
+    let of = |label: &str| status.registrations.iter().find(|r| r.deployment == label);
+    assert!(of("orders").unwrap().live.is_none());
+    assert!(of("other").unwrap().live.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]
