@@ -1071,6 +1071,17 @@ async fn owner_scoped_residue_is_stripped_from_the_plaintext_announcement() {
     );
 }
 
+/// The services that a part, opened from its envelope, names.
+fn services_in(part: &[u8]) -> Vec<String> {
+    use net_wire::cap_part::{EntryKind, Part, PartPayload};
+    let part = Part::decode(part).expect("a part");
+    let PartPayload::Records(records) = part.payload else {
+        panic!("a part with entries: {part:?}");
+    };
+    let services = (records.iter()).filter(|record| record.kind == EntryKind::SERVICE);
+    services.map(|record| record.id.to_string()).collect()
+}
+
 /// OA3-4b1 Commit B2: an owner-scoped service is delivered ONLY inside the
 /// encrypted owner-audience envelope on `SUBPROTOCOL_SCOPED_CAPABILITY_ANN`. The
 /// plaintext announcement never carries its `nrpc:` tag; the envelope every send
@@ -1109,7 +1120,7 @@ async fn owner_scoped_service_ships_only_inside_the_encrypted_owner_envelope() {
     // owner-scoped one.
     assert!(
         wait_until(Duration::from_secs(5), || {
-            server.announcement_scoped_for_send_for_test().len() == 1
+            server.org_part_envelopes_for_send_for_test().len() == 1
                 && server
                     .local_announcement_for_test()
                     .map(|a| {
@@ -1124,7 +1135,7 @@ async fn owner_scoped_service_ships_only_inside_the_encrypted_owner_envelope() {
 
     // Decrypt the shipped envelope under the node's OWN owner audience and
     // confirm the sealed descriptor names exactly the owner-scoped service.
-    let scoped = server.announcement_scoped_for_send_for_test();
+    let scoped = server.org_part_envelopes_for_send_for_test();
     let envelope =
         ScopedCapabilityAnnouncement::from_bytes(&scoped[0]).expect("decode scoped envelope");
     let authority = server.node_authority().expect("authority installed");
@@ -1142,14 +1153,10 @@ async fn owner_scoped_service_ships_only_inside_the_encrypted_owner_envelope() {
         local_member: None,
     };
     let verified = verify_scoped_ingest(&envelope, &audience, &ctx).expect("owner ingest opens");
-    let descriptor = CapabilitySet::from_bytes(verified.descriptor()).expect("descriptor caps");
-    assert!(
-        descriptor.has_tag("nrpc:secret"),
-        "the encrypted descriptor names the owner-scoped service",
-    );
-    assert!(
-        !descriptor.has_tag("nrpc:open"),
-        "the encrypted descriptor carries only owner-scoped services, never public ones",
+    assert_eq!(
+        services_in(verified.descriptor()),
+        ["secret"],
+        "the sealed part names the owner-scoped service, and no public one",
     );
 }
 
@@ -1966,12 +1973,12 @@ async fn a_same_org_audience_rotation_refuses_the_stale_scoped_envelope() {
     // E1 published under authority A.
     assert!(
         wait_until(Duration::from_secs(5), || {
-            server.announcement_scoped_for_send_for_test().len() == 1
+            server.org_part_envelopes_for_send_for_test().len() == 1
         })
         .await,
         "E1 published under authority A",
     );
-    let e1 = server.announcement_scoped_for_send_for_test();
+    let e1 = server.org_part_envelopes_for_send_for_test();
     let env1 = ScopedCapabilityAnnouncement::from_bytes(&e1[0]).expect("decode E1");
 
     // Rotate: replace with same-org authority B (same cert C, new audience K2).
@@ -1983,7 +1990,7 @@ async fn a_same_org_audience_rotation_refuses_the_stale_scoped_envelope() {
     server
         .install_node_authority(authority_b)
         .expect("install B (same-org rotation)");
-    let after_rotation = server.announcement_scoped_for_send_for_test();
+    let after_rotation = server.org_part_envelopes_for_send_for_test();
     assert!(
         after_rotation.is_empty(),
         "a rotation must refuse the stale scoped envelope until the emission is rebuilt",
@@ -1996,12 +2003,12 @@ async fn a_same_org_audience_rotation_refuses_the_stale_scoped_envelope() {
         .expect("announce under B");
     assert!(
         wait_until(Duration::from_secs(5), || {
-            server.announcement_scoped_for_send_for_test().len() == 1
+            server.org_part_envelopes_for_send_for_test().len() == 1
         })
         .await,
         "E2 published under authority B",
     );
-    let e2 = server.announcement_scoped_for_send_for_test();
+    let e2 = server.org_part_envelopes_for_send_for_test();
     let env2 = ScopedCapabilityAnnouncement::from_bytes(&e2[0]).expect("decode E2");
 
     let floors = OrgRevocationState::empty();
@@ -2027,9 +2034,7 @@ async fn a_same_org_audience_rotation_refuses_the_stale_scoped_envelope() {
         },
     )
     .expect("E1 opens under K1");
-    assert!(CapabilitySet::from_bytes(v1.descriptor())
-        .expect("E1 descriptor")
-        .has_tag("nrpc:secret"));
+    assert_eq!(services_in(v1.descriptor()), ["secret"]);
     let v2 = verify_scoped_ingest(
         &env2,
         &AudienceAuthority::Owner {
@@ -2046,9 +2051,7 @@ async fn a_same_org_audience_rotation_refuses_the_stale_scoped_envelope() {
         },
     )
     .expect("E2 opens under K2");
-    assert!(CapabilitySet::from_bytes(v2.descriptor())
-        .expect("E2 descriptor")
-        .has_tag("nrpc:secret"));
+    assert_eq!(services_in(v2.descriptor()), ["secret"]);
 
     // E2 (sealed under K2) must NOT open under the rotated-out K1.
     assert!(
@@ -2366,7 +2369,7 @@ async fn an_owner_scoped_announcement_floods_opaquely_through_a_relay_to_the_aud
     // the flood shipping it.
     assert!(
         wait_until(Duration::from_secs(5), || {
-            p.announcement_scoped_for_send_for_test().len() == 1
+            p.org_part_envelopes_for_send_for_test().len() == 1
         })
         .await,
         "P emits exactly one owner-scoped envelope",

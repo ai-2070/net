@@ -30,11 +30,9 @@ var ErrCapability = errors.New("capability: dispatch failed")
 
 // ErrCapabilityRefused is returned when AnnounceCapabilities refused the
 // capability set it was given (NET_ERR_CAPABILITY_REFUSED, -138): over
-// the tag caps, over one packet with MeshConfig.CapabilityParts off, or —
-// parts on, the default — an entry or the per-origin budget a receiver
-// holds. Nothing was changed and retrying the same set cannot succeed:
-// shrink it, or leave capability parts on for a set over one packet. It is the Go form of the
-// core's typed AdapterError::AnnounceRefused (capability parts, slice 6);
+// the tag caps, or over what a receiver holds of one entry or one origin.
+// Nothing was changed and retrying the same set cannot succeed: shrink it.
+// It is the Go form of the core's typed AdapterError::AnnounceRefused (capability parts, slice 6);
 // the classification by kind is
 // net/crates/net/tests/cross_lang_capability/announce_refusal_vectors.json.
 var ErrCapabilityRefused = errors.New("capability: announce refused, nothing was changed")

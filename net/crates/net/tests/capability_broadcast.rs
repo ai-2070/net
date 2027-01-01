@@ -47,15 +47,15 @@ async fn build_node() -> Arc<MeshNode> {
     build_node_with(|cfg| cfg).await
 }
 
-/// A sender of UNSIGNED announcements. Capability parts are always signed
-/// (each part carries its origin's signature, whatever the announce's
-/// `sign` argument), so an unsigned announcement exists only as the
-/// whole-set `0x0C00` form, which a node sends alone only with capability
-/// parts off (on by default since the transition release). The witnesses
-/// below test a receiver's policy on that form, so their sender turns
-/// parts off.
-async fn build_unsigned_sender() -> Arc<MeshNode> {
-    build_node_with(|cfg| cfg.with_capability_parts(false)).await
+/// Send `to` an UNSIGNED announcement of `from`, as a node older than 0.48 could.
+/// Parts are always signed, so only the whole set on `0x0C00` can lack that.
+async fn send_unsigned(from: &Arc<MeshNode>, to: &Arc<MeshNode>, caps: CapabilitySet) {
+    use net::adapter::net::behavior::capability::CapabilityAnnouncement;
+    use net::adapter::net::behavior::SUBPROTOCOL_CAPABILITY_ANN;
+    let ann = CapabilityAnnouncement::new(from.node_id(), from.entity_id().clone(), 1, caps);
+    from.send_subprotocol(to.local_addr(), SUBPROTOCOL_CAPABILITY_ANN, &ann.to_bytes())
+        .await
+        .expect("send");
 }
 
 /// Build a MeshNode with a caller-supplied tweak to the test config.
@@ -332,32 +332,14 @@ async fn late_joiner_receives_session_open_push() {
 
 #[tokio::test]
 async fn require_signed_capabilities_drops_unsigned_announcements() {
-    // Post-E-1, `announce_capabilities` signs by default. Test the
-    // policy knob by explicitly calling `announce_capabilities_with`
-    // with `sign = false` — receiver B's flag must drop those.
     // Receiver B has the flag on; sender A announces unsigned.
-    // A self-indexes its own announcement (local path bypasses
-    // receive), so a self-query on A still matches — only B's view
-    // should be blank.
-    let a = build_unsigned_sender().await;
+    let a = build_node().await;
     let b = build_node_with(|cfg| cfg.with_require_signed_capabilities(true)).await;
     handshake(&a, &b).await;
 
-    a.announce_capabilities_with(
-        CapabilitySet::new().add_tag("classified"),
-        Duration::from_secs(60),
-        false, // unsigned
-    )
-    .await
-    .expect("announce failed");
+    send_unsigned(&a, &b, CapabilitySet::new().add_tag("classified")).await;
 
-    // A sees itself (local self-index isn't subject to the flag).
     let filter = CapabilityFilter::new().require_tag("classified");
-    assert!(
-        a.find_nodes_by_filter(&filter).contains(&a.node_id()),
-        "sender lost its own self-index"
-    );
-
     // Give the receive path a few ms to process (or drop).
     tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -550,19 +532,13 @@ async fn forwarded_announcement_does_not_tofu_pin_forwarder_to_victim_entity() {
 /// state guards still hold under it.
 #[tokio::test]
 async fn unsigned_announcement_does_not_tofu_pin_entity() {
-    let a = build_unsigned_sender().await;
+    let a = build_node().await;
     let b = build_node_with(|cfg| cfg.with_require_signed_capabilities(false)).await;
     handshake(&a, &b).await;
 
     // A announces UNSIGNED caps. B accepts (explicit opt-out
     // below) but must NOT trust `ann.entity_id` enough to pin it.
-    a.announce_capabilities_with(
-        CapabilitySet::new().add_tag("unsigned-tofu-probe"),
-        Duration::from_secs(60),
-        false, // unsigned
-    )
-    .await
-    .expect("announce");
+    send_unsigned(&a, &b, CapabilitySet::new().add_tag("unsigned-tofu-probe")).await;
 
     // Index still admits the announcement under the opt-out.
     let filter = CapabilityFilter::new().require_tag("unsigned-tofu-probe");
@@ -660,7 +636,7 @@ async fn forwarded_announcement_does_not_write_relay_peer_subnet() {
 async fn unsigned_announcement_does_not_write_peer_subnet() {
     use net::adapter::net::{SubnetPolicy, SubnetRule};
 
-    let a = build_unsigned_sender().await;
+    let a = build_node().await;
 
     // Receiver opts out of require_signed AND installs a subnet
     // policy whose rule maps `region:privileged` to a non-zero
@@ -677,13 +653,7 @@ async fn unsigned_announcement_does_not_write_peer_subnet() {
     .await;
     handshake(&a, &b).await;
 
-    a.announce_capabilities_with(
-        CapabilitySet::new().add_tag("region:privileged"),
-        Duration::from_secs(60),
-        false, // unsigned — attacker lying about caps
-    )
-    .await
-    .expect("announce");
+    send_unsigned(&a, &b, CapabilitySet::new().add_tag("region:privileged")).await;
 
     // Capability index is allowed to pick it up (opt-out lets
     // discovery still work).

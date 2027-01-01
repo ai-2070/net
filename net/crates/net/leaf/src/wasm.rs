@@ -2745,9 +2745,7 @@ impl LeafNode {
     ///
     /// `capabilities` become tags alongside the mandatory `leaf` and
     /// `transport:rtc`; `reflex_addr` and `rtc_addr` stay absent. The
-    /// announcement goes out as signed capability parts, plus the
-    /// whole-set `0x0C00` copy while it fits one packet (the transition
-    /// release); a later call sends only what changed
+    /// announcement goes out as signed capability parts; a later call sends only what changed
     /// ([`crate::node::LeafNode::announce_capabilities`]).
     pub async fn announce(&self, capabilities: Vec<String>) -> Result<(), JsError> {
         with_node(&self.inner, |guard| {

@@ -350,14 +350,13 @@ pub struct Pingwave {
 
 `CapabilityAd` announces what a node can do (GPU, tools, memory, model slots, tags). `LocalGraph` maintains a k-hop radius view of the mesh topology.
 
-**Capability announcements on the wire.** Since the transition release a node announces its capability set as **signed entry parts** (`0x0C05`), repaired by `Want`/`NotHeld` on `0x0C06`; `BEHAVIOR.md` describes the entries and `SUBPROTOCOLS.md` the format. What matters to the transport:
+**Capability announcements on the wire.** A node announces its capability set as **signed entry parts** (`0x0C05`), repaired by `Want`/`NotHeld` on `0x0C06`; `BEHAVIOR.md` describes the entries and `SUBPROTOCOLS.md` the format. What matters to the transport:
 
-- **A part is one datagram of at most 1,232 bytes** (the IPv6 minimum MTU less the IP and UDP headers): at most 1,144 bytes of event after the 68-byte header, the AEAD tag and the event length. Parts therefore never rely on IP fragmentation, unlike the 8 KB packets of the whole-set announcement (`0x0C00`), which still goes out beside the parts while the set fits one packet and is removed by the next breaking release.
+- **A part is one datagram of at most 1,232 bytes** (the IPv6 minimum MTU less the IP and UDP headers): at most 1,144 bytes of event after the 68-byte header, the AEAD tag and the event length. Parts therefore never rely on IP fragmentation, unlike the 8 KB packets of the whole-set announcement (`0x0C00`) of nodes older than 0.48.
 - **Every part is signed and verified on its own**, so a relay forwards it cut-through the moment it verifies (split horizon, 16 hops, the partition and tenant filters of `0x0C00`), and any holder can answer a re-request for it.
 - **Per-session budgets bound what a peer can cost**: 2,000 part verifications a second (parts over it are dropped before their signature is checked, and repaired later), 256 parts a second served in answer to `Want`s, and a 64 MiB cache of others' parts. A node paces its own parts and its replay to a newly attached peer (16 parts per 2 ms, at most 1,500 a second past the first 1,000) below the receiver's verification budget, and sends a large emission to up to 16 peers at once.
 - **A lost first delivery is repaired within seconds.** 50, 250 and 750 ms and 2 s after a session is set up or its set has changed, each side sends one part (a beacon) of its public set and one of its organization-only set. A peer that missed the set asks for it from there, not at the next keep-alive up to 150 s later.
 - **A keep-alive is one 121-byte refresh part**, and a change one diff of a part or two, instead of the whole set every 150 s. Measured costs are in `docs/internal/performance/CAPABILITY_ENTRY_PARTS_SOAK.md`.
-- `MeshNodeConfig::capability_parts` (on by default) turns emission back to the one-packet `0x0C00` form; receiving parts does not depend on it.
 
 **Announcements take the direct path where there is one.** Every node relays what is new to it, always: that is what carries an announcement to a node that cannot hear its origin. Where a peer has a direct link to the origin, though, a relayed copy is a repeat, and in a full mesh all of them are. So each node tells its peers which nodes it has a direct session with (`0x0C07`), the proximity graph keeps that, and a relay leaves out a peer that has a link to the origin.
 

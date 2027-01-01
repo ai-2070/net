@@ -604,7 +604,8 @@ async fn a_late_attacher_discovers_and_reaches_a_provider_through_its_hub() {
             .contains(&quiet_id))
         .await
     );
-    assert!(h.relay_announcements_len() >= 2, "H holds both for replay");
+    let held = h.capability_part_stats().cache_streams;
+    assert!(held >= 2, "H holds both for replay");
 
     // A attaches only now, long after the flood went by.
     // As a device attaches to its hub: a routed handshake to a running
@@ -872,7 +873,7 @@ async fn a_peer_behind_a_mesh_relay_gets_no_replay_on_its_session() {
         .await
         .unwrap();
     assert!(
-        wait_until(&b, |n| n.relay_announcements_len() >= 1).await,
+        wait_until(&b, |n| n.capability_part_stats().cache_streams >= 1).await,
         "precondition: B holds an announcement it would replay"
     );
     // The flood has settled (A heard X through R) before A attaches, so a
@@ -888,7 +889,7 @@ async fn a_peer_behind_a_mesh_relay_gets_no_replay_on_its_session() {
     // Past both replay settles.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let session = b.peer_session_for_test(a_id).expect("B holds A's session");
-    let cap_stream = net::adapter::net::behavior::SUBPROTOCOL_CAPABILITY_ANN as u64;
+    let cap_stream = u64::from(net_wire::cap_part::SUBPROTOCOL_CAPABILITY_PART);
     assert!(
         !session.stream_ids().contains(&cap_stream),
         "no replay stream on a session that crossed a mesh hop: {:?}",

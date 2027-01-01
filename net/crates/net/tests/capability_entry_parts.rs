@@ -23,11 +23,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use net::adapter::net::behavior::capability::{CapabilityFilter, CapabilitySet, ToolCapability};
+use net::adapter::net::behavior::capability::{
+    CapabilityAnnouncement, CapabilityFilter, CapabilitySet, ToolCapability,
+};
 use net::adapter::net::behavior::capability_entry::{CapabilityEntry, NodeBody, ToolBody};
 use net::adapter::net::behavior::fold::capability_bridge::{
     capability_set_completeness, synthesize_capability_set_if_known,
 };
+use net::adapter::net::behavior::SUBPROTOCOL_CAPABILITY_ANN;
 use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig, SocketBufferConfig};
 use net::adapter::Adapter;
 use net_wire::cap_part::{
@@ -45,10 +48,7 @@ fn test_config() -> MeshNodeConfig {
         .with_heartbeat_interval(Duration::from_millis(200))
         .with_session_timeout(Duration::from_secs(10))
         .with_handshake(3, Duration::from_secs(2))
-        .with_capability_gc_interval(Duration::from_millis(250))
-        // Explicit, so `NET_TEST_CAPABILITY_PARTS` cannot turn the
-        // hand-driven origins and plain receivers into emitters.
-        .with_capability_parts(false);
+        .with_capability_gc_interval(Duration::from_millis(250));
     cfg.socket_buffers = SocketBufferConfig {
         send_buffer_size: TEST_BUFFER_SIZE,
         recv_buffer_size: TEST_BUFFER_SIZE,
@@ -597,19 +597,27 @@ async fn the_verification_budget_drops_before_verifying() {
 // The transition (decision 11)
 // =========================================================================
 
+/// Announce `caps` to `to` as a node older than 0.48 did: whole, on `0x0C00`.
+async fn announce_whole(from: &Arc<MeshNode>, key: &EntityKeypair, to: u64, caps: CapabilitySet) {
+    let mut ann = CapabilityAnnouncement::new(from.node_id(), key.entity_id().clone(), 1, caps);
+    ann.sign(key);
+    from.send_subprotocol_to_node(to, SUBPROTOCOL_CAPABILITY_ANN, &ann.to_bytes())
+        .await
+        .expect("send");
+}
+
 /// A whole-set `0x0C00` announcement keeps its own path: it is one
 /// complete era, whole-set replaced, as before this slice.
 #[tokio::test]
 async fn a_legacy_announcement_materializes_as_one_complete_era() {
-    let (a, _) = build_node().await;
+    let (a, a_kp) = build_node().await;
     let (b, _) = build_node().await;
     handshake(&a, &b).await;
     start_all(&[&a, &b]);
     let a_id = a.node_id();
 
-    a.announce_capabilities(CapabilitySet::new().add_tag("legacy-gpu"))
-        .await
-        .expect("announce");
+    let caps = CapabilitySet::new().add_tag("legacy-gpu");
+    announce_whole(&a, &a_kp, b.node_id(), caps).await;
     let filter = CapabilityFilter::new().require_tag("legacy-gpu");
     assert!(
         wait_for(Duration::from_secs(5), || b
@@ -649,9 +657,8 @@ async fn legacy_is_ignored_after_parts() {
         .await
     );
 
-    a.announce_capabilities(CapabilitySet::new().add_tag("legacy-only"))
-        .await
-        .expect("announce");
+    let caps = CapabilitySet::new().add_tag("legacy-only");
+    announce_whole(&a, &a_kp, b.node_id(), caps).await;
     // It arrives and is either ignored (counted) or applied (visible).
     let filter = CapabilityFilter::new().require_tag("legacy-only");
     wait_for(Duration::from_secs(5), || {
@@ -678,9 +685,7 @@ async fn legacy_is_ignored_after_parts() {
 /// A node that announces as parts, with no announce coalescing in the
 /// way of the per-change witnesses.
 fn parts_config() -> MeshNodeConfig {
-    test_config()
-        .with_capability_parts(true)
-        .with_min_announce_interval(Duration::ZERO)
+    test_config().with_min_announce_interval(Duration::ZERO)
 }
 
 async fn build_parts_node_with(keypair: EntityKeypair, cfg: MeshNodeConfig) -> Arc<MeshNode> {
@@ -909,7 +914,6 @@ async fn an_over_one_packet_set_reaches_a_peer_two_hops_away() {
         "the schema rode inside its entry, whole"
     );
     let a_stats = a.capability_part_stats();
-    assert!(a_stats.legacy_suppressed >= 1, "{a_stats:?}");
     assert_eq!(
         b.capability_part_stats().legacy_ignored,
         0,
@@ -1098,7 +1102,6 @@ async fn a_keep_alive_is_one_refresh_part() {
     // Past the session's replay passes (each sends one beacon of A's era).
     settle_replays().await;
     let a0 = a.capability_part_stats();
-    assert!(a0.legacy_suppressed >= 1, "{a0:?}");
     assert!(
         wait_for(Duration::from_secs(5), || a
             .capability_part_stats()
@@ -1180,98 +1183,35 @@ async fn a_restart_starts_a_higher_era() {
     assert_eq!(a2.capability_part_stats().eras_started, 1);
 }
 
-/// The transition's dual emission (decision 11): a node that predates
-/// parts (it drops `0x0C05`) still discovers a small-set node from the
-/// whole-set copy sent beside the parts; a set over one packet reaches it
-/// no longer (no regression: it never could), while a node that speaks
-/// parts gets it.
+/// A set goes out as parts only, however small: a node that reads just the
+/// whole-set form hears nothing of it, from its origin or through a relay.
 #[tokio::test]
-async fn dual_emission_reaches_an_old_format_only_receiver() {
+async fn no_whole_set_copy_is_sent() {
     let a = build_parts_node().await;
+    let (relay, _) = build_node().await;
     let (old, _) = build_node().await;
     old.ignore_capability_parts_for_test();
-    let (new, _) = build_node().await;
+    handshake(&a, &relay).await;
     handshake(&a, &old).await;
-    handshake(&a, &new).await;
-    start_all(&[&a, &old, &new]);
+    handshake(&relay, &old).await;
+    start_all(&[&a, &relay, &old]);
     let a_id = a.node_id();
 
-    // Tools added out of id order: the published set is numbered by id
-    // (decision 6), so the old node reading the whole-set copy and the
-    // new node reading parts number them alike.
-    a.announce_capabilities(
-        CapabilitySet::new()
-            .add_tools(tools([2, 0, 1]))
-            .add_tag("small-set"),
-    )
-    .await
-    .expect("announce");
-    for node in [&old, &new] {
-        assert!(
-            wait_for(Duration::from_secs(5), || has_tag(node, a_id, "small-set")
-                && tool_ids(node, a_id) == expected_ids(0..3))
-            .await,
-            "the small set was not discovered"
-        );
-    }
-    assert_eq!(
-        tool_order(&old, a_id),
-        tool_order(&new, a_id),
-        "one numbering for both formats"
-    );
-    assert_eq!(tool_order(&new, a_id), expected_ids(0..3));
-    assert_eq!(
-        old.capability_entry_count(a_id),
-        0,
-        "the old node read 0x0C00"
-    );
-    assert!(
-        new.capability_entry_count(a_id) > 0,
-        "the new node read parts"
-    );
-
-    a.announce_capabilities(tool_set(0..200).add_tag("large-set"))
+    a.announce_capabilities(CapabilitySet::new().add_tag("small-set"))
         .await
         .expect("announce");
     assert!(
-        wait_for(Duration::from_secs(5), || has_tag(&new, a_id, "large-set")
-            && tool_ids(&new, a_id).len() == 200)
+        wait_for(Duration::from_secs(5), || has_tag(
+            &relay,
+            a_id,
+            "small-set"
+        ))
         .await
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !has_tag(&old, a_id, "large-set"),
-        "no whole-set copy over one packet was sent"
-    );
-    assert!(a.capability_part_stats().legacy_suppressed >= 1);
-}
-
-/// Parts off (the default in this release): emission is what it was — no
-/// part is signed or sent, and the peer folds the whole-set announcement.
-#[tokio::test]
-async fn with_parts_off_nothing_but_the_whole_set_goes_out() {
-    let (a, _) = build_node().await;
-    let (b, _) = build_node().await;
-    handshake(&a, &b).await;
-    start_all(&[&a, &b]);
-    let a_id = a.node_id();
-    a.announce_capabilities(tool_set(0..3).add_tag("off"))
-        .await
-        .expect("announce");
-    assert!(wait_for(Duration::from_secs(5), || has_tag(&b, a_id, "off")).await);
+    // Past the replay to a new session, too.
     settle_replays().await;
-    let a_stats = a.capability_part_stats();
-    assert_eq!(
-        (
-            a_stats.parts_signed,
-            a_stats.parts_sent,
-            a_stats.legacy_suppressed
-        ),
-        (0, 0, 0),
-        "{a_stats:?}"
-    );
-    assert_eq!(b.capability_part_stats().parts_received, 0);
-    assert_eq!(b.capability_entry_count(a_id), 0);
+    assert!(!has_tag(&old, a_id, "small-set"));
+    assert_eq!(relay.relay_announcements_len(), 0);
 }
 
 // =========================================================================

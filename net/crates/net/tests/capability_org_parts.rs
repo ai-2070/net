@@ -12,8 +12,8 @@
 //! - a spliced, relabelled or replayed org part is refused;
 //! - an owner set larger than one 6,144-byte envelope lands complete;
 //! - one lost part costs one sealed `Want`;
-//! - the legacy and parts forms of one set never count twice, and a node that
-//!   predates parts still discovers a small set;
+//! - a set goes out as parts only, and with the older form of an older node it
+//!   never counts twice;
 //! - a revocation floor retracts the provider at once;
 //! - past the part TTL (decision 1A), a member attaching to the provider, or
 //!   to a member relay, still gets the whole set: the provider re-seals the
@@ -220,8 +220,7 @@ fn resolves(c: &MeshNode, p: &MeshNode, service: &str) -> bool {
 
 /// An owner set about twice what one 6,144-byte envelope carries reaches a
 /// member two hops away, through a relay with no authority, and every
-/// service is discoverable. The legacy envelope cannot carry it: the
-/// provider sends none and counts it suppressed (gap 3 was a silent drop).
+/// service is discoverable (gap 3 was a silent drop).
 #[tokio::test]
 async fn an_org_set_over_one_envelope_lands_complete_at_a_member() {
     const N: usize = 300;
@@ -252,15 +251,7 @@ async fn an_org_set_over_one_envelope_lands_complete_at_a_member() {
     for i in 0..N {
         assert!(resolves(&c, &p, &service(i)), "service {i} is discoverable");
     }
-    assert!(
-        p.announcement_scoped_for_send_for_test().is_empty(),
-        "the legacy owner envelope cannot carry {N} services"
-    );
     let ps = p.capability_part_stats();
-    assert!(
-        ps.org_legacy_suppressed > 0,
-        "P counts the legacy copy suppressed"
-    );
     assert!(ps.org_parts_signed > 1 && ps.org_envelopes_sent > 1);
     let cs = c.capability_part_stats();
     assert!(cs.org_records_published > 0);
@@ -780,10 +771,10 @@ async fn a_member_that_restarts_behind_a_relay_finds_the_others_again() {
     }
 }
 
-/// A small owner set goes out in both forms. An upgraded member keeps ONE
-/// record for P — the parts one — and counts the legacy copies it ignores; a
-/// member that predates parts (it drops parts envelopes) still discovers P
-/// from the legacy envelope.
+/// An owner set goes out as parts only: a member that reads just the older
+/// envelope hears nothing of it. That envelope, of a node older than 0.49, is
+/// still read, but not for a provider whose parts are here: there is ONE record
+/// of it, the parts one.
 #[tokio::test]
 async fn legacy_and_parts_forms_of_one_set_do_not_double_count() {
     const N: usize = 5;
@@ -798,38 +789,46 @@ async fn legacy_and_parts_forms_of_one_set_do_not_double_count() {
     let _serves = serve_owner_set(&p, N);
     connect_no_start(&p, &c).await;
     connect_no_start(&p, &old).await;
+    connect_no_start(&old, &c).await;
     p.start();
     c.start();
     old.start();
 
-    assert!(
-        announce_until(&p, Duration::from_secs(20), || {
-            resolves(&c, &p, &service(0))
-                && resolves(&old, &p, &service(0))
-                && c.capability_part_stats().org_legacy_ignored >= 2
-        })
-        .await,
-        "both members discover P, and C ignores legacy copies"
-    );
-    assert!(
-        !p.announcement_scoped_for_send_for_test().is_empty(),
-        "a small set still goes out as the legacy envelope too"
-    );
+    let found = || resolves(&c, &p, &service(0));
+    assert!(announce_until(&p, Duration::from_secs(20), found).await);
+    assert!(p.announcement_scoped_for_send_for_test().is_empty());
+    assert_eq!(p.org_part_envelopes_for_send_for_test().len(), 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!resolves(&old, &p, &service(0)));
+
+    let credential = org.credential();
+    let descriptor = CapabilitySet::new().add_tag(format!("nrpc:{}", service(0)));
+    for (from, seed) in [(&p, 0x91), (&old, 0x93)] {
+        let envelope = ScopedCapabilityAnnouncement::build_owner(
+            &EntityKeypair::from_bytes([seed; 32]),
+            org.keys.org_id(),
+            org.cert(from, 1),
+            credential.audience_handle,
+            credential.discovery_key(),
+            1,
+            now_secs() + 300,
+            &descriptor.to_bytes_compact(),
+        )
+        .expect("seal");
+        let frame = ScopedCapabilityRelayFrame::encode(0, &envelope.to_bytes());
+        from.send_subprotocol_to_node(c.node_id(), SUBPROTOCOL_SCOPED_CAPABILITY_ANN, &frame)
+            .await
+            .expect("send");
+    }
+    let read =
+        || resolves(&c, &old, &service(0)) && c.capability_part_stats().org_legacy_ignored == 1;
+    assert!(wait_until(Duration::from_secs(5), read).await);
     let rows = c.owner_private_capability_providers(&cap(&service(0)));
-    assert_eq!(rows.len(), 1, "one record for P");
-    assert_ne!(
-        rows[0].generation & (1 << 63),
-        0,
-        "and it is the parts record"
-    );
-    let old_rows = old.owner_private_capability_providers(&cap(&service(0)));
-    assert_eq!(old_rows.len(), 1);
-    assert_eq!(
-        old_rows[0].generation & (1 << 63),
-        0,
-        "the old member holds the legacy record"
-    );
-    assert_eq!(old.org_capability_entry_count(p.node_id()), 0);
+    let of_p: Vec<_> = (rows.iter())
+        .filter(|row| &row.provider == p.entity_id())
+        .collect();
+    assert_eq!(of_p.len(), 1);
+    assert_ne!(of_p[0].generation & (1 << 63), 0, "it is the parts record");
 }
 
 /// A floor raised above P's certificate at C retracts P at once — no

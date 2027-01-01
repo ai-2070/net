@@ -1120,10 +1120,14 @@ The mutations:
 
 ### Later, not in this release
 
-- **Slice 10 (next breaking release):**
-  - remove `0x0C00` emission and ingest;
+- **Slice 10, sending: done 2027-01-01**, as the owner decided. Nodes and leaves send parts only, an
+  owner-scoped set only as org parts, and `capability_parts` is gone everywhere. A set that cannot be
+  entries is refused. Granted envelopes stay (S11-4). `0x0C00` is still received and forwarded, so a
+  node older than 0.48 is discovered but does not discover others. What is left is its ingest, below.
+- **Slice 10, the rest (a later breaking release):**
+  - remove `0x0C00` ingest;
   - remove the three legacy golden vectors;
-  - remove `check_announcement_fits`, the `MAX_BLOB_HEAT_TAG_BYTES` trim, `relay_announcements` and `capability_parts`, which then has no "off".
+  - remove the `MAX_BLOB_HEAT_TAG_BYTES` trim and `relay_announcements`.
 - **Slice 11 (decision 10):** org-scoped entries as scope ≠ 0 parts inside `0x0C04` envelopes, removing the 6,144-byte `DescriptorTooLarge` drop (gap 3). Designed 2026-12-16: see "Slice 11: org-scoped announcements on parts" below.
 - **Unscheduled:** per-entry body compression, if slice 8 shows prose-heavy sets dominating.
 

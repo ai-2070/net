@@ -81,8 +81,7 @@ pub enum AdapterError {
     /// the next announce publishes, refused the capability set it was
     /// given. Nothing was changed: no version was drawn, nothing was
     /// sent and nothing was self-indexed. Not retryable as is; the set
-    /// has to shrink (or, for [`AnnounceRefusal::OverOnePacket`], go out
-    /// as capability parts). [`AnnounceRefusal::kind`] is the stable
+    /// has to shrink. [`AnnounceRefusal::kind`] is the stable
     /// classification the language bindings surface.
     #[error("announce: capability set refused, nothing was changed: {0}")]
     AnnounceRefused(AnnounceRefusal),
@@ -137,8 +136,9 @@ pub enum AnnounceRefusal {
         /// The most blob-heat tags one announcement may carry.
         max: usize,
     },
-    /// With capability parts off, the signed announcement does not fit
-    /// one packet (DISC-01): announcements are not fragmented.
+    /// The signed announcement does not fit one packet. Not returned any
+    /// more: every set goes out as parts since the one-packet form was
+    /// retired. The kind stays, as kinds are stable.
     #[error(
         "the signed announcement is {bytes} bytes and one packet carries at most {limit} \
          (with capability parts off, capability announcements are not fragmented; shrink \
@@ -150,14 +150,14 @@ pub enum AnnounceRefusal {
         /// The most one packet carries.
         limit: usize,
     },
-    /// With capability parts on, the set cannot be expressed as entries
+    /// The set cannot be expressed as entries
     /// (for example a metadata key over 255 bytes).
     #[error("it cannot be announced as entries: {reason}")]
     NotEntries {
         /// Why the split into entries failed.
         reason: String,
     },
-    /// With capability parts on, one entry's record is larger than a
+    /// One entry's record is larger than a
     /// native receiver buffers, so every native peer would skip it.
     #[error(
         "its {entry_kind} entry {id:?} is {bytes} bytes and a receiver buffers at most {limit}"
@@ -172,7 +172,7 @@ pub enum AnnounceRefusal {
         /// The largest entry a native receiver buffers, in bytes.
         limit: usize,
     },
-    /// With capability parts on, the entries together carry more than a
+    /// The entries together carry more than a
     /// receiver holds for one origin.
     #[error("its entries carry {bytes} bytes and a receiver holds at most {limit} per origin")]
     OverOriginBudget {

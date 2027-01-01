@@ -67,7 +67,7 @@ use super::behavior::broadcast::{
 };
 use super::behavior::capability::{
     AnnouncementId, CapabilityAnnouncement, CapabilityFilter, CapabilitySet, ScopeFilter,
-    MAX_ANNOUNCEMENT_WIRE_BYTES, MAX_CAPABILITY_HOPS,
+    MAX_CAPABILITY_HOPS,
 };
 use super::behavior::loadbalance::HealthStatus;
 use super::behavior::proximity::{
@@ -5069,24 +5069,6 @@ pub struct MeshNodeConfig {
     /// the announcement, so the default stays wire-invisible (Stage 4a);
     /// managed nodes opt in. An `rtc` node announces it regardless.
     pub announce_noise_key: bool,
-    /// Announce this node's capabilities as signed entry parts on
-    /// `0x0C05` (capability announcement parts, slice 5 of
-    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). **On by
-    /// default** since the transition release (slice 9).
-    ///
-    /// On, a set that does not fit one packet is not refused: it goes out
-    /// as parts (an era per start or compaction, a revision per change, a
-    /// refresh part per keep-alive), and the whole-set `0x0C00` copy still
-    /// goes out beside them while it fits one packet, for nodes that
-    /// predate parts. Off, emission is the pre-parts one: one `0x0C00`
-    /// packet, refused when it does not fit. Receiving parts does not
-    /// depend on it. The next breaking release removes `0x0C00`, and this
-    /// setting with it.
-    ///
-    /// Under the `fixtures` feature the environment variable
-    /// `NET_TEST_CAPABILITY_PARTS=0` turns the default off, so a test
-    /// binary can run as a second CI arm with parts off.
-    pub capability_parts: bool,
     /// Emit positive SACK-range ACKs (`StreamAckRanges`) to peers that
     /// advertise [`ACK_RANGES_CAPABILITY_TAG`], and merge that tag
     /// into this node's own capability announcements
@@ -5607,7 +5589,6 @@ impl MeshNodeConfig {
             proximity_max_edges: ProximityConfig::default().max_edges,
             island_voters: Vec::new(),
             announce_noise_key: false,
-            capability_parts: capability_parts_default(),
             enable_stream_ack_ranges: true,
             enable_shared_datagrams: true,
             max_datagram_bytes: DEFAULT_MAX_DATAGRAM_BYTES,
@@ -5798,13 +5779,6 @@ impl MeshNodeConfig {
     /// [`Self::announce_noise_key`]).
     pub fn with_announce_noise_key(mut self, announce: bool) -> Self {
         self.announce_noise_key = announce;
-        self
-    }
-
-    /// Announce capabilities as signed entry parts (see
-    /// [`Self::capability_parts`]).
-    pub fn with_capability_parts(mut self, enable: bool) -> Self {
-        self.capability_parts = enable;
         self
     }
 
@@ -6837,21 +6811,6 @@ fn number_tools_and_models_by_id(mut caps: CapabilitySet) -> CapabilitySet {
         caps.set_models(models);
     }
     caps
-}
-
-/// The default of [`MeshNodeConfig::capability_parts`]: on (the transition
-/// release, slice 9), except that under `fixtures`
-/// `NET_TEST_CAPABILITY_PARTS=0` turns it off (a CI arm runs existing
-/// suites with parts off).
-fn capability_parts_default() -> bool {
-    #[cfg(feature = "fixtures")]
-    {
-        !std::env::var("NET_TEST_CAPABILITY_PARTS").is_ok_and(|v| v == "0")
-    }
-    #[cfg(not(feature = "fixtures"))]
-    {
-        true
-    }
 }
 
 /// TTL the capability re-announce loop stamps on its broadcasts.
@@ -8457,19 +8416,16 @@ struct LocalCapabilityEmission {
     exposure_revocation_generation: u64,
 }
 
-/// One coherent send-time serialization of the published
-/// [`LocalCapabilityEmission`]: the plaintext public CAP-ANN `public` bytes and
-/// the encrypted owner-scoped envelopes `scoped`, BOTH taken from the same
+/// One coherent send-time view of the published [`LocalCapabilityEmission`]:
+/// the public set, whose parts the emitter was just brought up to, and the
+/// encrypted granted envelopes `scoped`, BOTH taken from the same
 /// validated `local_emission` load (see
 /// [`MeshNode::announcement_bytes_for_send_probed`]) so a send can never pair a
 /// public generation with a stale scoped one (Kyra OA3 torn-snapshot invariant).
 /// An empty `scoped` ships nothing on `SUBPROTOCOL_SCOPED_CAPABILITY_ANN`.
 struct SendEmission {
-    public: Vec<u8>,
-    /// Whether `public` goes on the wire. Always with `capability_parts`
-    /// off; on, only while it fits one packet (the transition's dual
-    /// emission: a larger set reaches peers as parts only).
-    send_public: bool,
+    /// What the parts were made from. It does not go on the wire itself.
+    emission: Arc<LocalCapabilityEmission>,
     scoped: Vec<Vec<u8>>,
     /// The exposure-revocation epoch of the emission these bytes came from.
     /// Recorded on the gate once they actually ship, so the "a revocation is
@@ -30043,68 +29999,6 @@ impl MeshNode {
         Ok(())
     }
 
-    /// Seal this node's owner-scoped services into encrypted owner-audience
-    /// announcement envelope(s) for `SUBPROTOCOL_SCOPED_CAPABILITY_ANN` (OA3-4b1
-    /// Commit B2). The descriptor is a [`CapabilitySet`] of the owner-scoped
-    /// `nrpc:<svc>` tags — the private services this envelope confidentially
-    /// advertises to the node's OWN owner audience; a single envelope carries all
-    /// of them (granted-audience fanout is a later slice).
-    ///
-    /// `authority` and `owner_cert` are PINNED by the caller — the same
-    /// `Arc<NodeAuthority>` that supplied the public announcement's cert also
-    /// supplies the audience key here, so a concurrent same-org rotation cannot
-    /// pair one authority's cert with another's key (Kyra OA3-4b1 B2). The caller
-    /// records that Arc in the emission so the send path refuses if it is later
-    /// replaced. A seal/sign failure logs and drops the envelope (fail-safe)
-    /// without blocking the plaintext announcement.
-    #[cfg(feature = "cortex")]
-    fn owner_scoped_envelopes(
-        &self,
-        authority: &super::behavior::org_authority::NodeAuthority,
-        owner_cert: super::behavior::org::OrgMembershipCert,
-        owner_scoped: &[String],
-        generation: u64,
-        now_secs: u64,
-        ttl: Duration,
-    ) -> Vec<Vec<u8>> {
-        use super::behavior::org_scoped_ann::ScopedCapabilityAnnouncement;
-        let mut descriptor_caps = CapabilitySet::new();
-        for svc in owner_scoped {
-            descriptor_caps = descriptor_caps.add_tag(format!("nrpc:{}", svc.as_str()));
-        }
-        let descriptor = descriptor_caps.to_bytes_compact();
-        let expires_at = now_secs.saturating_add(ttl.as_secs());
-        match ScopedCapabilityAnnouncement::build_owner(
-            &self.identity,
-            authority.owner_org(),
-            owner_cert,
-            authority.audience.audience_handle,
-            authority.audience.discovery_key(),
-            generation,
-            expires_at,
-            &descriptor,
-        ) {
-            Ok(envelope) => vec![envelope.to_bytes()],
-            // With capability parts on, an owner set over the envelope cap
-            // goes out as org parts (slice 11): only the legacy copy is
-            // missing, and the caller counts it.
-            Err(e) if self.config.capability_parts => {
-                tracing::debug!(
-                    error = %e,
-                    "owner-scoped legacy envelope not built; the set goes out as org parts"
-                );
-                Vec::new()
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "owner-scoped announcement seal failed; envelope dropped this round"
-                );
-                Vec::new()
-            }
-        }
-    }
-
     /// OA3-4b2: the bounded GRANTED-audience envelopes for one emission. For each
     /// ACTIVE provider grant record, select the locally-registered
     /// `GrantedAudience` service tags whose capability id equals the grant's
@@ -30460,7 +30354,6 @@ impl MeshNode {
             // reuse boundary).
             let desired = self.owner_cert_for_emission_at(now_secs);
             if desired == cached.public.owner_cert {
-                let bytes = cached.public.to_bytes();
                 // ORG-02: drop the envelope of every grant revoked since this
                 // emission was built. Read BEFORE the stability recheck below, so
                 // a revocation publishing after this read moves the stamp and the
@@ -30530,20 +30423,14 @@ impl MeshNode {
                     // set a refresh — so the parts carry exactly what the
                     // whole-set form does, under the same security
                     // re-validation.
-                    let send_public = if self.config.capability_parts {
-                        self.sync_own_parts(&cached.public);
-                        // Slice 11: the owner set's org parts, sealed under
-                        // the authority this seqlock just validated.
-                        self.sync_org_parts(&cached);
-                        bytes.len() <= MAX_ANNOUNCEMENT_WIRE_BYTES
-                    } else {
-                        true
-                    };
+                    self.sync_own_parts(&cached.public);
+                    // Slice 11: the owner set's org parts, sealed under
+                    // the authority this seqlock just validated.
+                    self.sync_org_parts(&cached);
                     return Some(SendEmission {
-                        public: bytes,
-                        send_public,
                         scoped,
                         exposure_generation: cached.exposure_revocation_generation,
+                        emission: cached,
                     });
                 }
                 // A visibility change, an authority rotation, or a grant mutation is
@@ -30724,7 +30611,8 @@ impl MeshNode {
     /// use.
     #[doc(hidden)]
     pub fn announcement_bytes_for_send_for_test(&self) -> Option<Vec<u8>> {
-        self.announcement_bytes_for_send().map(|e| e.public)
+        let sent = self.announcement_bytes_for_send()?;
+        Some(sent.emission.public.to_bytes())
     }
 
     /// Deterministic-witness seam: the owner-scoped encrypted envelopes a send
@@ -31456,7 +31344,7 @@ impl MeshNode {
     #[doc(hidden)]
     pub fn announcement_bytes_for_send_at_for_test(&self, now_secs: u64) -> Option<Vec<u8>> {
         self.announcement_bytes_for_send_probed(None, now_secs)
-            .map(|e| e.public)
+            .map(|e| e.emission.public.to_bytes())
     }
 
     /// Deterministic-witness seam: run the send seqlock with a probe
@@ -31471,7 +31359,7 @@ impl MeshNode {
             Some(probe),
             super::behavior::org::current_timestamp(),
         )
-        .map(|e| e.public)
+        .map(|e| e.emission.public.to_bytes())
     }
 
     /// Rebuild the cached announcement so its owner certificate
@@ -57902,16 +57790,10 @@ impl MeshNode {
         #[cfg(not(feature = "nat-traversal"))]
         let reflex_snapshot: Option<SocketAddr> = None;
         // Capability parts (slice 5): a receiver of parts numbers tools and
-        // models by id (decision 6), so the set this node publishes — its
-        // whole-set copy and its own fold included — is numbered the same
-        // way, and every reader sees one numbering. Off, the registry's
-        // order stands, as before.
-        let caps = if self.config.capability_parts {
-            number_tools_and_models_by_id(caps)
-        } else {
-            caps
-        };
-        (caps, reflex_snapshot)
+        // models by id (decision 6), so the set this node publishes and
+        // folds itself is numbered the same way, and every reader sees one
+        // numbering.
+        (number_tools_and_models_by_id(caps), reflex_snapshot)
     }
 
     /// The self-fold set for an augmented public set: `public` plus the
@@ -57939,8 +57821,8 @@ impl MeshNode {
 
     /// Whether announcing `base` fits the per-advertisement tag caps,
     /// both as published (the augmented public set) and as self-indexed
-    /// (with private services), and whether the signed announcement as
-    /// published fits one packet (DISC-01). Checked before anything is
+    /// (with private services), and whether a peer would hold it
+    /// ([`Self::check_parts_announceable`]). Checked before anything is
     /// committed, so a service registration that would make the next
     /// announce unacceptable is refused at registration.
     fn check_announceable(&self, base: &CapabilitySet) -> Result<(), AdapterError> {
@@ -57949,7 +57831,7 @@ impl MeshNode {
         #[cfg(not(feature = "nat-traversal"))]
         let _ = reflex_snapshot;
         // The announcement the next announce would publish, as closely as
-        // it can be rebuilt here: same fields, signed, at the next version.
+        // it can be rebuilt here: same fields, at the next version.
         let mut probe = CapabilityAnnouncement::new(
             self.node_id,
             self.identity.entity_id().clone(),
@@ -57969,46 +57851,7 @@ impl MeshNode {
         {
             probe = self.with_rtc_announcement_fields(probe);
         }
-        probe.sign(&self.identity);
-        self.check_emission_fits(&probe)
-    }
-
-    /// The announce-time size check for the emission `ann` would become:
-    /// with `capability_parts` off, one packet (DISC-01,
-    /// [`Self::check_announcement_fits`]); on, what a receiver of parts
-    /// holds ([`Self::check_parts_announceable`]) — a set over one packet
-    /// goes out as parts, and its whole-set copy only while it fits.
-    ///
-    /// During the transition a set that cannot be split into entries (a
-    /// metadata key over 255 bytes, a tag too long to carry a position)
-    /// but fits one packet is announced as it was before parts: the
-    /// whole-set copy alone, no parts (review of #1615 — refusing it
-    /// broke sets that announced fine on 0.47).
-    fn check_emission_fits(&self, ann: &CapabilityAnnouncement) -> Result<(), AdapterError> {
-        if self.config.capability_parts {
-            match Self::check_parts_announceable(ann, self.capability_parts.profile()) {
-                Err(AdapterError::AnnounceRefused(crate::error::AnnounceRefusal::NotEntries {
-                    ..
-                })) if Self::check_announcement_fits(ann).is_ok() => Ok(()),
-                checked => checked,
-            }
-        } else {
-            Self::check_announcement_fits(ann)
-        }
-    }
-
-    /// Refuse an announcement whose signed wire form a peer could not
-    /// receive in one packet, or could not forward once a hop count is
-    /// added (DISC-01). Capability announcements are not fragmented.
-    fn check_announcement_fits(ann: &CapabilityAnnouncement) -> Result<(), AdapterError> {
-        let wire = ann.to_bytes().len();
-        let limit = MAX_ANNOUNCEMENT_WIRE_BYTES;
-        if wire > limit {
-            return Err(AdapterError::AnnounceRefused(
-                crate::error::AnnounceRefusal::OverOnePacket { bytes: wire, limit },
-            ));
-        }
-        Ok(())
+        Self::check_parts_announceable(&probe, self.capability_parts.profile())
     }
 
     /// [`Self::check_announceable`] for an already augmented public set.
@@ -58226,17 +58069,10 @@ impl MeshNode {
             if sign {
                 broadcast_ann.sign(&self.identity);
             }
-            // DISC-01: the whole announcement rides one unfragmented
-            // packet, and every receiver refuses an event above
-            // `MAX_EVENT_SIZE`. The tag and heat caps above bound the
-            // tags, not the bytes: a large metadata value or enough short
-            // tags made a signed announcement this node accepted, folded
-            // and reported `Ok` for, that no peer could ever receive.
-            // Measure the signed wire form (with room for the `hop_count`
-            // a forwarder adds) before anything is committed. With
-            // capability parts on, the bound is what a receiver of parts
-            // holds instead: a set over one packet goes out as parts.
-            self.check_emission_fits(&broadcast_ann)?;
+            // DISC-01: the tag and heat caps above bound the tags, not the
+            // bytes. A set that no peer would hold whole is refused before
+            // anything is committed.
+            Self::check_parts_announceable(&broadcast_ann, self.capability_parts.profile())?;
 
             // The SELF-FOLD announcement — the PUBLIC set plus owner-scoped AND
             // granted `nrpc:` tags. LOCAL ONLY: it feeds the self-fold so
@@ -58309,34 +58145,12 @@ impl MeshNode {
                     if let (Some(authority), Some(cert)) =
                         (emission_authority.as_ref(), owner_cert.as_ref())
                     {
-                        // OA3-4b1: ONE owner-audience envelope for all owner-scoped
-                        // services (only when one is registered — a granted-only
-                        // node emits no owner envelope).
+                        // OA3-4b1, slice 11: the owner-scoped services go out as
+                        // org parts, sealed at the send boundary under this same
+                        // pinned authority.
                         if !owner_scoped.is_empty() {
-                            let owner_env = self.owner_scoped_envelopes(
-                                authority,
-                                cert.clone(),
-                                &owner_scoped,
-                                version,
-                                now_secs,
-                                ttl,
-                            );
-                            // Slice 11: the owner set also goes out as org
-                            // parts, sealed at the send boundary under this
-                            // same pinned authority, whether or not the legacy
-                            // envelope still fits.
                             scoped_authority = Some(Arc::clone(authority));
                             owner_scoped_names = owner_scoped.clone();
-                            if owner_env.is_empty() {
-                                if self.config.capability_parts {
-                                    self.capability_parts
-                                        .org()
-                                        .count(|c| c.legacy_suppressed += 1);
-                                }
-                            } else {
-                                scoped_grants.extend(owner_env.iter().map(|_| None));
-                                scoped_envelopes.extend(owner_env);
-                            }
                         }
                         // OA3-4b2: one granted-audience envelope per active provider
                         // grant matching a locally-registered granted service.
@@ -58582,8 +58396,8 @@ impl MeshNode {
         Ok(AnnounceOutcome::Sent)
     }
 
-    /// Send one coherent local emission to `addr`: the plaintext public CAP-ANN
-    /// on [`SUBPROTOCOL_CAPABILITY_ANN`], then each encrypted owner-scoped
+    /// Send one coherent local emission to `node_id`: the public set's `parts`,
+    /// the owner-scoped services' `org_parts`, then each granted-audience
     /// envelope on [`SUBPROTOCOL_SCOPED_CAPABILITY_ANN`], one packet apiece. THE
     /// single per-peer emit chokepoint — the broadcast fan-out and the late-join
     /// unicast both route through it so the public and scoped forms can never
@@ -58606,23 +58420,8 @@ impl MeshNode {
             .get(&node_id)
             .map(|p| p.value().addr())
             .unwrap_or_else(|| PeerAddr::Udp(SocketAddr::from(([0, 0, 0, 0], 0))));
-        // Capability parts first (slice 5): a receiver that speaks parts
-        // then ignores the whole-set copy behind them (decision 11)
-        // instead of folding it and replacing it a moment later.
         self.send_own_parts(node_id, parts).await;
-        // Org parts envelopes (slice 11) before the legacy owner envelope, so
-        // an upgraded member ignores the legacy copy behind them.
         self.send_own_org_parts(node_id, org_parts).await;
-        if emission.send_public {
-            if let Err(e) = self
-                .send_subprotocol_to_node(node_id, SUBPROTOCOL_CAPABILITY_ANN, &emission.public)
-                .await
-            {
-                tracing::trace!(peer = %addr, error = %e, "capability: announce send failed");
-            }
-        } else {
-            self.capability_parts.note_legacy_suppressed();
-        }
         for envelope in &emission.scoped {
             // OA3-5 §3.2: wrap the canonical envelope in the outer relay frame at
             // hop 0 (the origin). Relays rewrite only the hop prefix; the signed
@@ -58661,33 +58460,25 @@ impl MeshNode {
         // current session, else the revisions and refresh since what it
         // was last given ([`capability_parts::CapabilityParts::own_parts_for`]).
         let sign = |message: &[u8]| self.identity.sign(message).to_bytes();
+        let live: std::collections::HashSet<u64> =
+            peers.iter().map(|(node_id, _)| *node_id).collect();
+        self.capability_parts
+            .retain_own_marks(|node_id| live.contains(&node_id));
+        self.capability_parts
+            .org()
+            .retain_own_marks(|node_id| live.contains(&node_id));
         #[allow(clippy::type_complexity)]
-        let sends: Vec<(u64, Vec<Bytes>, Vec<_>)> = if self.config.capability_parts {
-            let live: std::collections::HashSet<u64> =
-                peers.iter().map(|(node_id, _)| *node_id).collect();
-            self.capability_parts
-                .retain_own_marks(|node_id| live.contains(&node_id));
-            self.capability_parts
-                .org()
-                .retain_own_marks(|node_id| live.contains(&node_id));
-            peers
-                .iter()
-                .filter(|(node_id, _)| !has_failed(&self.failure_detector, *node_id))
-                .map(|&(node_id, session)| {
-                    (
-                        node_id,
-                        self.capability_parts.own_parts_for(node_id, session, &sign),
-                        self.capability_parts.org().own_for(node_id, session),
-                    )
-                })
-                .collect()
-        } else {
-            peers
-                .iter()
-                .filter(|(node_id, _)| !has_failed(&self.failure_detector, *node_id))
-                .map(|&(node_id, _)| (node_id, Vec::new(), Vec::new()))
-                .collect()
-        };
+        let sends: Vec<(u64, Vec<Bytes>, Vec<_>)> = peers
+            .iter()
+            .filter(|(node_id, _)| !has_failed(&self.failure_detector, *node_id))
+            .map(|&(node_id, session)| {
+                (
+                    node_id,
+                    self.capability_parts.own_parts_for(node_id, session, &sign),
+                    self.capability_parts.org().own_for(node_id, session),
+                )
+            })
+            .collect();
         if sends
             .iter()
             .all(|(_, parts, org)| parts.len() + org.len() <= capability_parts::EMIT_CHUNK)
@@ -61997,12 +61788,12 @@ impl MeshNode {
             .map(|p| p.value().session.session_id());
         let sign = |message: &[u8]| self.identity.sign(message).to_bytes();
         let (parts, org) = match session {
-            Some(session) if self.config.capability_parts => (
+            Some(session) => (
                 self.capability_parts
                     .own_parts_for(peer_node_id, session, &sign),
                 self.capability_parts.org().own_for(peer_node_id, session),
             ),
-            _ => (Vec::new(), Vec::new()),
+            None => (Vec::new(), Vec::new()),
         };
         self.send_emission_to(peer_node_id, &emission, &parts, &org)
             .await;
@@ -67248,25 +67039,18 @@ mod fold_publisher_helpers_tests {
     #[tokio::test]
     async fn serve_rpc_rolls_back_a_service_whose_tag_cannot_be_announced() {
         use super::super::mesh_rpc::ServeError;
-        // Capability parts pinned OFF: the boundary this witness walks is
-        // the one-packet bound, which only a node with parts off has (they
-        // are on by default since the transition release, and with them on
-        // an `nrpc:` tag is one more small entry, never over a budget).
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let cfg = MeshNodeConfig::new(addr, [0x17u8; 32]).with_capability_parts(false);
+        let cfg = MeshNodeConfig::new(addr, [0x17u8; 32]);
         let node = Arc::new(
             MeshNode::new(EntityKeypair::generate(), cfg)
                 .await
                 .expect("MeshNode::new"),
         );
-        // A baseline padded to within a byte of the single-packet limit
-        // (DISC-01): it announces, and any `nrpc:` tag on top does not. The
-        // tag caps are no longer the binding bound — a full 8,192-tag set is
-        // far past one packet — so the boundary is found by size.
-        let padded = |len: usize| tag_set("t-", 4).with_metadata("pad", "p".repeat(len));
-        let mut pad = MAX_ANNOUNCEMENT_WIRE_BYTES;
-        while node.announce_capabilities(padded(pad)).await.is_err() {
-            pad -= 1;
+        // A baseline with as many tags as a set may carry, beside those the
+        // node adds itself: it announces, and an `nrpc:` tag on top does not.
+        let mut tags = crate::adapter::net::behavior::fold::MAX_CAPABILITY_TAGS;
+        while (node.announce_capabilities(tag_set("t-", tags)).await).is_err() {
+            tags -= 1;
         }
 
         match node.serve_rpc("over", Arc::new(NoopRpc)) {
@@ -67290,7 +67074,7 @@ mod fold_publisher_helpers_tests {
         ));
 
         // With room made, the same service registers.
-        node.announce_capabilities(padded(pad - 64))
+        node.announce_capabilities(tag_set("t-", tags - 8))
             .await
             .expect("smaller baseline");
         let _handle = node.serve_rpc("over", Arc::new(NoopRpc)).expect("fits now");
@@ -67481,80 +67265,12 @@ mod fold_publisher_helpers_tests {
         assert_eq!(report.delivered, 0);
     }
 
-    /// DISC-01, with capability parts OFF (on by default since the
-    /// transition release, so this node turns them off): an announcement
-    /// whose signed wire form exceeds the single-packet event limit is
-    /// refused before anything is committed; one that fits is published.
-    /// (Split at capability parts slice 5: with parts on the same set is
-    /// announced — the next witness, and over the wire
-    /// `capability_entry_parts::an_over_one_packet_set_reaches_a_peer_two_hops_away`.)
+    /// DISC-01, slice 5: a set over one packet is announced. The announce-time
+    /// bound is what a receiver of parts holds, not one packet.
     #[tokio::test]
-    async fn an_announcement_over_the_packet_limit_is_refused_with_parts_off() {
+    async fn an_announcement_over_one_packet_is_announced_as_parts() {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let cfg = MeshNodeConfig::new(addr, [0x17u8; 32]).with_capability_parts(false);
-        let node = Arc::new(
-            MeshNode::new(EntityKeypair::generate(), cfg)
-                .await
-                .expect("MeshNode::new"),
-        );
-        assert!(!node.config.capability_parts);
-        let big = CapabilitySet::new()
-            .add_tag("fits")
-            .with_metadata("blob", "x".repeat(9_000));
-        let err = node
-            .announce_capabilities(big)
-            .await
-            .expect_err("a 9 KB metadata value cannot ride one packet");
-        assert!(err.to_string().contains("one packet carries"), "{err}");
-        assert!(
-            matches!(
-                err.announce_refusal(),
-                Some(crate::error::AnnounceRefusal::OverOnePacket { limit, .. })
-                    if *limit == MAX_ANNOUNCEMENT_WIRE_BYTES
-            ),
-            "the refusal is typed: {err:?}"
-        );
-        assert!(
-            node.user_caps_snapshot().tags.is_empty(),
-            "the refused set did not become the baseline"
-        );
-        assert!(
-            node.capability_fold
-                .with_state(|s| s.keys_for(node.node_id()).is_none()),
-            "nothing was self-folded"
-        );
-
-        let small = CapabilitySet::new()
-            .add_tag("fits")
-            .with_metadata("blob", "x".repeat(1_000));
-        node.announce_capabilities(small)
-            .await
-            .expect("an announcement that fits is published");
-        let bytes = node
-            .announcement_bytes_for_send_for_test()
-            .expect("published");
-        assert!(bytes.len() <= MAX_ANNOUNCEMENT_WIRE_BYTES);
-        let stats = node.capability_part_stats();
-        assert_eq!(
-            (stats.parts_signed, stats.eras_started),
-            (0, 0),
-            "parts off: nothing is emitted as parts"
-        );
-    }
-
-    /// DISC-01, with capability parts ON (slice 5): the set the witness
-    /// above refuses is announced — the announce-time bound is what a
-    /// receiver of parts holds, not one packet. The send boundary starts
-    /// an era of parts for it and does NOT send the whole-set copy, which
-    /// no peer could receive.
-    ///
-    /// Inverse: with `check_emission_fits` back to the packet check, the
-    /// announce is refused; with `send_public` always true, the copy over
-    /// one packet would be sent.
-    #[tokio::test]
-    async fn an_announcement_over_the_packet_limit_is_announced_as_parts_with_parts_on() {
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let cfg = MeshNodeConfig::new(addr, [0x42u8; 32]).with_capability_parts(true);
+        let cfg = MeshNodeConfig::new(addr, [0x42u8; 32]);
         let node = Arc::new(
             MeshNode::new(EntityKeypair::generate(), cfg)
                 .await
@@ -67565,15 +67281,13 @@ mod fold_publisher_helpers_tests {
             .with_metadata("blob", "x".repeat(9_000));
         node.announce_capabilities(big)
             .await
-            .expect("with parts on a 9 KB metadata value is announced");
+            .expect("a 9 KB metadata value is announced");
         assert!(
             node.capability_fold
                 .with_state(|s| s.keys_for(node.node_id()).is_some()),
             "self-folded"
         );
-        let emission = node.announcement_bytes_for_send().expect("published");
-        assert!(emission.public.len() > MAX_ANNOUNCEMENT_WIRE_BYTES);
-        assert!(!emission.send_public, "the whole-set copy does not go out");
+        node.announcement_bytes_for_send().expect("published");
         let stats = node.capability_part_stats();
         assert_eq!(stats.eras_started, 1, "{stats:?}");
         assert!(
@@ -67581,9 +67295,7 @@ mod fold_publisher_helpers_tests {
             "a 9 KB entry spans its own run of slices: {stats:?}"
         );
 
-        // A metadata key no entry id can carry, in a set over one packet,
-        // has no form to go out in: refused. (One that fits one packet
-        // goes out whole: the next witness.)
+        // A metadata key no entry id can carry has no form to go out in.
         let unaddressable = CapabilitySet::new()
             .with_metadata("k".repeat(300), "v".to_string())
             .with_metadata("blob", "x".repeat(9_000));
@@ -67600,19 +67312,13 @@ mod fold_publisher_helpers_tests {
         );
     }
 
-    /// Review of #1615: with parts on (the default), a set that cannot be
-    /// split into entries — here a 300-byte metadata key, which no entry
-    /// id can carry — but fits one packet is announced as it was on 0.47:
-    /// the whole-set copy alone. It is not refused. An era of parts from
-    /// an earlier set is withdrawn, so nothing stale is pushed or served;
-    /// a later set that can be entries starts a new, higher era.
-    ///
-    /// Inverse: with `check_emission_fits` refusing every `NotEntries`,
-    /// the announce fails with `not_entries`.
+    /// A set that cannot be split into entries (here for a metadata key too
+    /// long for an entry id) is refused, though it would fit one packet, and
+    /// what was announced before it stays.
     #[tokio::test]
-    async fn a_set_that_cannot_be_entries_but_fits_one_packet_goes_out_whole() {
+    async fn a_set_that_cannot_be_entries_is_refused_whatever_its_size() {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let cfg = MeshNodeConfig::new(addr, [0x43u8; 32]).with_capability_parts(true);
+        let cfg = MeshNodeConfig::new(addr, [0x43u8; 32]);
         let node = Arc::new(
             MeshNode::new(EntityKeypair::generate(), cfg)
                 .await
@@ -67622,39 +67328,23 @@ mod fold_publisher_helpers_tests {
             .await
             .expect("an ordinary set");
         node.announcement_bytes_for_send().expect("published");
-        let (first_era, _) = node.capability_parts.own().current().expect("an era");
+        let era = node.capability_parts.own().current().expect("an era");
 
-        let long_key = "k".repeat(300);
-        let unaddressable = CapabilitySet::new()
-            .add_tag("second")
-            .with_metadata(long_key.clone(), "v".to_string());
-        node.announce_capabilities(unaddressable)
+        let err = node
+            .announce_capabilities(
+                CapabilitySet::new()
+                    .add_tag("second")
+                    .with_metadata("k".repeat(300), "v"),
+            )
             .await
-            .expect("a set that fits one packet is announced, as on 0.47");
-        let emission = node.announcement_bytes_for_send().expect("published");
-        assert!(emission.public.len() <= MAX_ANNOUNCEMENT_WIRE_BYTES);
-        assert!(emission.send_public, "the whole-set copy goes out");
-        assert!(
-            node.capability_parts.own().current().is_none(),
-            "the earlier era is withdrawn: no parts for this set"
-        );
-        assert!(node.capability_parts.own().full_era().is_empty());
-        let folded = crate::adapter::net::behavior::fold::capability_bridge::synthesize_capability_set_if_known(
-            &node.capability_fold,
-            node.node_id(),
-        )
-        .expect("self-folded");
-        assert_eq!(
-            folded.metadata.get(&long_key).map(String::as_str),
-            Some("v")
-        );
-
-        node.announce_capabilities(CapabilitySet::new().add_tag("third"))
-            .await
-            .expect("an ordinary set again");
+            .expect_err("no peer could be told of it");
+        let kind = err
+            .announce_refusal()
+            .map(crate::error::AnnounceRefusal::kind);
+        assert_eq!(kind, Some("not_entries"), "{err:?}");
         node.announcement_bytes_for_send().expect("published");
-        let (third_era, _) = node.capability_parts.own().current().expect("a new era");
-        assert!(third_era > first_era);
+        assert_eq!(node.capability_parts.own().current(), Some(era));
+        assert!(node.user_caps_snapshot().has_tag("first"));
     }
 
     /// On an open mesh others keep little of one publisher and drop the rest
@@ -67694,15 +67384,14 @@ mod fold_publisher_helpers_tests {
 
     /// Capability parts slice 6: every announce-time refusal is the typed
     /// `AdapterError::AnnounceRefused`, not a `Connection` string, so the
-    /// SDK and each binding classify it by kind. With parts on, an entry
-    /// larger than a receiver buffers and a set over the per-origin budget
-    /// are refused; with either flag, a set over the tag cap is. Nothing
-    /// becomes the baseline.
+    /// SDK and each binding classify it by kind: an entry larger than a
+    /// receiver buffers, a set over the per-origin budget, and one over the
+    /// tag cap. Nothing becomes the baseline.
     #[tokio::test]
     async fn announce_refusals_are_typed() {
         use crate::error::AnnounceRefusal;
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let cfg = MeshNodeConfig::new(addr, [0x42u8; 32]).with_capability_parts(true);
+        let cfg = MeshNodeConfig::new(addr, [0x42u8; 32]);
         let node = Arc::new(
             MeshNode::new(EntityKeypair::generate(), cfg)
                 .await

@@ -1118,8 +1118,9 @@ async fn short_drop() {
 /// Before slice 1 the capability never came back (B's keep-alive sends no
 /// part while its set is unchanged) and the dead-peer sweep later dropped
 /// the session.
-async fn long_drop_with(tweak: fn(MeshNodeConfig) -> MeshNodeConfig, label: &str) {
-    let Adjacent { a, b, link, .. } = adjacent(tweak).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_drop() {
+    let Adjacent { a, b, link, .. } = adjacent(same).await;
     let pinned_before = a.peer_entity_id(b.node_id());
     link.cut();
     // Past 3 × session_timeout plus a heartbeat tick for the sweep.
@@ -1135,7 +1136,7 @@ async fn long_drop_with(tweak: fn(MeshNodeConfig) -> MeshNodeConfig, label: &str
     .await
     .map(|_| t0.elapsed());
     eprintln!(
-        "[reconnect] {label} evicted={evicted} unpinned={unpinned} call={} pin={}",
+        "[reconnect] long_drop evicted={evicted} unpinned={unpinned} call={} pin={}",
         ms(call),
         ms(pin)
     );
@@ -1153,16 +1154,6 @@ async fn long_drop_with(tweak: fn(MeshNodeConfig) -> MeshNodeConfig, label: &str
         call < scaled(Duration::from_secs(5)) * 4,
         "long drop regressed: {call:?}"
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn long_drop() {
-    long_drop_with(same, "long_drop").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn legacy_long_drop() {
-    long_drop_with(legacy, "legacy_long_drop").await;
 }
 
 /// B's NAT mapping moves: A sees B's traffic from a new source but keeps
@@ -1232,53 +1223,6 @@ async fn late_registration() {
     assert!(
         view < scaled(Duration::from_secs(10)) / 2,
         "a late registration waited for the announce window again: {view:?}"
-    );
-}
-
-/// The legacy whole-set announcement path (capability parts off, as on
-/// older nodes). B restarts with a different capability; its version
-/// counter restarts at 0, so A may refuse the new announcement as stale.
-fn legacy(cfg: MeshNodeConfig) -> MeshNodeConfig {
-    let mut cfg = cfg;
-    cfg.capability_parts = false;
-    cfg
-}
-
-fn legacy_first_boot(cfg: MeshNodeConfig) -> MeshNodeConfig {
-    legacy(first_boot(cfg))
-}
-
-fn legacy_second_boot(cfg: MeshNodeConfig) -> MeshNodeConfig {
-    legacy(second_boot(cfg))
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn legacy_restart_with_a_new_capability() {
-    let Adjacent {
-        a,
-        b,
-        b_ident,
-        link,
-    } = adjacent(legacy_first_boot).await;
-    let (b2, _) = restart(&b, &b_ident, &link, &["echo-v2"], legacy_second_boot).await;
-    let t0 = Instant::now();
-    b2.connect_via(link.a_as_seen_by_b(), a.public_key(), a.node_id())
-        .await
-        .expect("redial");
-    let view = time_until(Duration::from_secs(5), || {
-        a.find_service_nodes("echo-v2").contains(&b2.node_id())
-    })
-    .await;
-    eprintln!(
-        "[reconnect] legacy_restart_with_a_new_capability view={} ({}ms)",
-        ms(view),
-        t0.elapsed().as_millis()
-    );
-    // As on the parts path: the session push plus the restart proof.
-    let view = view.expect("the legacy path learns the new capability");
-    assert!(
-        view < Duration::from_millis(600),
-        "legacy restart regressed: {view:?}"
     );
 }
 

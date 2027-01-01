@@ -36,7 +36,7 @@ Wire format emits tags in sorted `Tag::to_string()` order — the `HashSet` keep
 
 ### On the wire: signed entry parts
 
-A node's announcement is no longer one signed document in one packet. Since the transition release (`MeshNodeConfig::capability_parts`, **on by default**) the published set is split into **entries**, each one self-contained fact identified by `(kind, id)`:
+A node's announcement is not one signed document in one packet. The published set is split into **entries**, each one self-contained fact identified by `(kind, id)`:
 
 | Kind | Id | Carries |
 |---|---|---|
@@ -55,9 +55,9 @@ A receiver keeps the entries per origin (`behavior::capability_entry::EntryStore
 
 **Completeness.** Entries land as their parts arrive, so a receiver can know part of an origin. `capability_bridge::capability_set_completeness` (and the `complete` flag of the capability snapshots every SDK exposes: `capabilities_of` / `find_capabilities`) is `false` while an origin's era is not whole, or while this node has refused one of its entries (over a local budget, a body it cannot read, a reserved key): what the origin asserts for that entry is not known here. Such a refusal also drops the version the refused one supersedes; it stands until the entry is accepted, removed (tombstone, era sweep, expiry) or superseded. Predicates evaluate three-valued on such an origin (`Predicate::evaluate_partial` → `Truth`): a leaf that fails is `Unknown`, `Not(Unknown)` is `Unknown`, and only `True` matches, so `Not(MetadataEquals("decommissioning", "true"))` cannot match a peer whose `decommissioning` entry has not arrived. MeshDB capability scans and placement apply it.
 
-**The transition.** A node still accepts the whole-set `0x0C00` announcement, and still sends it beside the parts while the set fits one packet, so nodes that predate parts keep discovering — and pinning — it. Once a node has verified a part from an origin it ignores that origin's `0x0C00`. With `capability_parts` off, a node announces only `0x0C00`, refused when it does not fit one packet (`AnnounceRefusal::OverOnePacket`). The next breaking release removes `0x0C00`.
+**Older nodes.** Before 0.48 a node announced its whole set as one document on `0x0C00`, and up to 0.52 a node sent that beside the parts. It is no longer sent, so a node older than 0.48 does not discover this one. It is still accepted and forwarded, so that node is itself discovered; once a node has verified a part from an origin it ignores that origin's `0x0C00`. An owner-scoped set likewise goes out only as parts, in version-2 `0x0C04` envelopes. Only a granted service, which is one tag, still has an envelope of the first version, as it has no other form.
 
-**Refusals.** An announce is refused, with nothing changed, as `AdapterError::AnnounceRefused(AnnounceRefusal)`: over the tag caps (`too_many_tags`, `tag_too_long`), the blob-heat cap, and with parts on, a set that cannot be split into entries and does not fit one packet either (`not_entries`, a metadata key over 255 bytes; a set that fits one packet goes out as the whole-set copy alone, during the transition), one entry larger than a native receiver buffers (`entry_too_large`, 1 MiB), or entries over a receiver's per-origin budget (`over_origin_budget`, 8 MiB).
+**Refusals.** An announce is refused, with nothing changed, as `AdapterError::AnnounceRefused(AnnounceRefusal)`: over the tag caps (`too_many_tags`, `tag_too_long`), the blob-heat cap, a set that cannot be split into entries (`not_entries`, a metadata key over 255 bytes), one entry larger than a native receiver buffers (`entry_too_large`, 1 MiB), or entries over a receiver's per-origin budget (`over_origin_budget`, 8 MiB).
 
 ### Predicate AST + evaluator
 

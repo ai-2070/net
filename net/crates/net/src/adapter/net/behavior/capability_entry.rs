@@ -1006,8 +1006,7 @@ pub enum EraPartsError {
 /// of `era`, each part valid until `expiry` (unix seconds) and signed by
 /// `sign` (the Ed25519 signature of a part's signing message, by the key
 /// whose `entity_id` the announcement carries). This is the emission a
-/// node with `MeshNodeConfig::capability_parts` on makes when it starts an
-/// era, and what `net-mesh cap announce --parts-dir` writes.
+/// node makes when it starts an era, and what `net-mesh cap announce --parts-dir` writes.
 pub fn era_parts(
     ann: &CapabilityAnnouncement,
     era: u64,

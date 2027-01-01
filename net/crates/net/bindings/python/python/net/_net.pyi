@@ -1101,7 +1101,6 @@ class NetMesh:
         noise_static_key: Optional[bytes] = None,
         enable_sensing: Optional[bool] = None,
         sensing_incarnation_path: Optional[str] = None,
-        capability_parts: Optional[bool] = None,
         peer_store: Optional[str] = None,
         inbound_queue_bytes: Optional[int] = None,
         island_voters: Optional[List[int]] = None,

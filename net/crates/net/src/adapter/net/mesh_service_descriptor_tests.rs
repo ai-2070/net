@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A service's descriptor from the node that declares it to a peer that
 //! discovers it (`docs/internal/plans/NRPC_SERVICE_RETURN_TYPES_PLAN.md`).
-//! Real nodes over UDP, in both announcement formats.
+//! Real nodes over UDP.
 use super::*;
 use crate::adapter::net::behavior::fold::capability_bridge::synthesize_capability_set_if_known;
 use crate::adapter::net::behavior::service_descriptor::{
@@ -17,7 +17,12 @@ use crate::adapter::net::org_admission_gate::CapabilityVisibility;
 
 const REPLY: &str = r#"{"properties":{"summary":{"type":"string"}},"type":"object"}"#;
 
-async fn node(parts: bool) -> Arc<MeshNode> {
+async fn node() -> Arc<MeshNode> {
+    node_on(false).await
+}
+
+/// A node on a mesh that is `open` to strangers, who keep little of one node.
+async fn node_on(open: bool) -> Arc<MeshNode> {
     Arc::new(
         MeshNode::new(
             EntityKeypair::generate(),
@@ -25,16 +30,16 @@ async fn node(parts: bool) -> Arc<MeshNode> {
                 .with_heartbeat_interval(Duration::from_millis(200))
                 .with_session_timeout(Duration::from_secs(10))
                 .with_min_announce_interval(Duration::ZERO)
-                .with_capability_parts(parts),
+                .with_public_psk(open),
         )
         .await
         .unwrap(),
     )
 }
 
-/// A started provider and a peer of it, both announcing in one format.
-async fn pair(parts: bool) -> (Arc<MeshNode>, Arc<MeshNode>) {
-    let (provider, peer) = (node(parts).await, node(parts).await);
+/// A started provider and a peer of it.
+async fn pair() -> (Arc<MeshNode>, Arc<MeshNode>) {
+    let (provider, peer) = (node().await, node().await);
     let accept = {
         let (provider, peer_id) = (provider.clone(), peer.node_id());
         tokio::spawn(async move { provider.accept(peer_id).await.unwrap() })
@@ -105,8 +110,9 @@ async fn announce_until(
     );
 }
 
-async fn a_described_service_reaches_a_peer(parts: bool) {
-    let (provider, peer) = pair(parts).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_described_service_reaches_a_peer() {
+    let (provider, peer) = pair().await;
     let _description = provider
         .describe_service("summarize", described())
         .expect("describe");
@@ -141,17 +147,8 @@ async fn a_described_service_reaches_a_peer(parts: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_described_service_reaches_a_peer_as_parts() {
-    a_described_service_reaches_a_peer(true).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_described_service_reaches_a_peer_as_a_whole_set() {
-    a_described_service_reaches_a_peer(false).await;
-}
-
-async fn a_withdrawn_description_leaves_the_service_announced_by_name(parts: bool) {
-    let (provider, peer) = pair(parts).await;
+async fn a_withdrawn_description_leaves_the_service_announced_by_name() {
+    let (provider, peer) = pair().await;
     let description = provider
         .describe_service("summarize", described())
         .expect("describe");
@@ -169,21 +166,11 @@ async fn a_withdrawn_description_leaves_the_service_announced_by_name(parts: boo
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_withdrawn_description_is_withdrawn_from_peers_as_parts() {
-    a_withdrawn_description_leaves_the_service_announced_by_name(true).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_withdrawn_description_is_withdrawn_from_peers_as_a_whole_set() {
-    a_withdrawn_description_leaves_the_service_announced_by_name(false).await;
-}
-
 /// Opt-in: a node whose services declare nothing announces what it did
 /// before descriptors existed.
 #[tokio::test]
 async fn undescribed_services_add_nothing_to_the_announcement() {
-    let provider = node(true).await;
+    let provider = node().await;
     let _serving = serve(&provider, "plain").expect("serve");
     let (public, _) = provider.augment_public_caps(CapabilitySet::new());
     assert!(public.has_tag("nrpc:plain"));
@@ -199,7 +186,7 @@ async fn undescribed_services_add_nothing_to_the_announcement() {
 /// whether it was declared or left in a caller's baseline.
 #[tokio::test]
 async fn a_private_services_descriptor_never_reaches_the_plaintext_set() {
-    let provider = node(true).await;
+    let provider = node().await;
     for (service, visibility) in [
         ("owned", CapabilityVisibility::OwnerScoped),
         ("granted", CapabilityVisibility::GrantedAudience),
@@ -230,7 +217,7 @@ async fn a_private_services_descriptor_never_reaches_the_plaintext_set() {
 /// An unserved service's descriptor is kept, and sent only once it serves.
 #[tokio::test]
 async fn a_descriptor_is_announced_only_while_its_service_is_served() {
-    let provider = node(true).await;
+    let provider = node().await;
     let _description = provider
         .describe_service("later", described())
         .expect("describe");
@@ -249,7 +236,7 @@ async fn a_descriptor_is_announced_only_while_its_service_is_served() {
 
 #[tokio::test]
 async fn a_service_is_described_once() {
-    let provider = node(true).await;
+    let provider = node().await;
     let first = provider
         .describe_service("svc", described())
         .expect("describe");
@@ -269,7 +256,7 @@ async fn a_service_is_described_once() {
 /// and nothing is kept.
 #[tokio::test]
 async fn an_oversized_schema_is_refused_when_declared() {
-    let provider = node(true).await;
+    let provider = node().await;
     let big = format!(
         r#"{{"description":"{}"}}"#,
         "x".repeat(MAX_SERVICE_SCHEMA_BYTES)
@@ -286,16 +273,23 @@ async fn an_oversized_schema_is_refused_when_declared() {
     assert_eq!(provider.local_service_descriptor("svc"), None);
 }
 
-/// A node announcing whole sets must fit one packet. A schema that would
-/// not is refused at the step that would have made the announcement
+/// A schema of just the size that a description may have.
+fn largest_schema() -> String {
+    let around = r#"{"description":""}"#.len();
+    let text = "x".repeat(MAX_SERVICE_SCHEMA_BYTES - around);
+    format!(r#"{{"description":"{text}"}}"#)
+}
+
+/// On an open mesh others keep less of one entry than the largest schema
+/// takes. Such a schema is refused at the step that would have made the announcement
 /// unsendable, in either order, and never dropped silently.
 #[tokio::test]
-async fn a_schema_too_large_for_a_whole_set_announcement_is_refused() {
-    let schema = format!(r#"{{"description":"{}"}}"#, "x".repeat(20_000));
+async fn a_schema_too_large_to_be_announced_is_refused() {
+    let schema = largest_schema();
     let descriptor = || ServiceDescriptor::new().with_output_schema(schema.clone());
 
     // Served first: describing is what would break the announcement.
-    let provider = node(false).await;
+    let provider = node_on(true).await;
     let _serving = serve(&provider, "svc").expect("serve");
     assert!(matches!(
         provider.describe_service("svc", descriptor()),
@@ -304,7 +298,7 @@ async fn a_schema_too_large_for_a_whole_set_announcement_is_refused() {
     assert_eq!(provider.local_service_descriptor("svc"), None);
 
     // Described first: serving is.
-    let provider = node(false).await;
+    let provider = node_on(true).await;
     let description = provider
         .describe_service("svc", descriptor())
         .expect("nothing to announce yet");
@@ -315,12 +309,12 @@ async fn a_schema_too_large_for_a_whole_set_announcement_is_refused() {
     drop(description);
     let _serving = serve(&provider, "svc").expect("serves undescribed");
 
-    // The same schema is fine for a node announcing parts.
-    let provider = node(true).await;
+    // The same schema is fine elsewhere.
+    let provider = node().await;
     let _serving = serve(&provider, "svc").expect("serve");
     let _description = provider
         .describe_service("svc", descriptor())
-        .expect("fits as parts");
+        .expect("fits");
 }
 
 /// A description that is going to be refused is never part of what the
@@ -334,8 +328,8 @@ async fn a_schema_too_large_for_a_whole_set_announcement_is_refused() {
 /// description and is refused with `CapabilityRefused`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_description_never_refuses_another_registration() {
-    let schema = format!(r#"{{"description":"{}"}}"#, "x".repeat(20_000));
-    let provider = node(false).await;
+    let schema = largest_schema();
+    let provider = node_on(true).await;
     let _serving = serve(&provider, "svc").expect("serve");
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -410,16 +404,14 @@ async fn join(provider: &Arc<MeshNode>, peer: &Arc<MeshNode>) {
 /// A caller and two providers of `summarize`, one on contract `2` and one
 /// on contract `3` with a different schema, in one announcement format.
 /// Returns `(caller, on_two, on_three, handles)`.
-async fn two_contracts(
-    parts: bool,
-) -> (
+async fn two_contracts() -> (
     Arc<MeshNode>,
     Arc<MeshNode>,
     Arc<MeshNode>,
     Vec<Box<dyn std::any::Any>>,
 ) {
-    let (on_two, caller) = pair(parts).await;
-    let on_three = node(parts).await;
+    let (on_two, caller) = pair().await;
+    let on_three = node().await;
     join(&on_three, &caller).await;
     on_three.start();
 
@@ -464,8 +456,9 @@ async fn routed(caller: &Arc<MeshNode>, selectors: &[ServiceSelector]) -> Result
 /// Inverse: drop the selector block from `routable_service_candidates` —
 /// the calls naming contract `3` are spread over both providers and the
 /// first loop sees a `2`.
-async fn a_call_is_routed_by_contract(parts: bool) {
-    let (caller, on_two, on_three, _handles) = two_contracts(parts).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_is_routed_by_contract() {
+    let (caller, on_two, on_three, _handles) = two_contracts().await;
     let two = ServiceSelector::contract("2").unwrap();
     let three = ServiceSelector::contract("3").unwrap();
 
@@ -564,22 +557,12 @@ async fn a_call_is_routed_by_contract(parts: bool) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_call_is_routed_by_contract_as_parts() {
-    a_call_is_routed_by_contract(true).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_call_is_routed_by_contract_as_a_whole_set() {
-    a_call_is_routed_by_contract(false).await;
-}
-
 /// A provider that serves the service without describing it is on no
 /// contract: a caller that names one is not routed to it, and a caller
 /// that names none still is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_undescribed_provider_matches_no_selector() {
-    let (provider, caller) = pair(true).await;
+    let (provider, caller) = pair().await;
     let _serving = provider
         .serve_rpc("summarize", Arc::new(Named("plain")))
         .unwrap();

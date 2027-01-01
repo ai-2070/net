@@ -1500,11 +1500,6 @@ mod mesh_bindings {
         /// true. One whose signature does not verify is always dropped,
         /// whatever this is set to.
         pub require_signed_capabilities: Option<bool>,
-        /// Announce this node's capabilities as signed entry parts
-        /// (capability parts), so a set larger than one packet can be
-        /// published. Unset = the core default (on since the transition
-        /// release; `false` restores the one-packet announcement).
-        pub capability_parts: Option<bool>,
         /// The most event bytes held for the receive calls. Past it, a
         /// reliable event waits with its sender, which sends it again, and
         /// a fire-and-forget one is dropped. Default 64 MiB; must be
@@ -2012,9 +2007,6 @@ mod mesh_bindings {
             }
             if let Some(b) = options.require_signed_capabilities {
                 config = config.with_require_signed_capabilities(b);
-            }
-            if let Some(b) = options.capability_parts {
-                config = config.with_capability_parts(b);
             }
             if let Some(bytes) = options.inbound_queue_bytes {
                 // With 0 the node would drop everything sent to it.

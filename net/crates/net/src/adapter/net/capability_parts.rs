@@ -45,7 +45,7 @@
 //!   own path and stays one complete era there; once any part of an
 //!   origin has verified, its `0x0C00` is no longer applied
 //!   ([`CapabilityParts::speaks_parts`]).
-//! - **Emission** (slice 5, behind `MeshNodeConfig::capability_parts`):
+//! - **Emission** (slice 5):
 //!   this node's own parts come from the [`emit::PartEmitter`] it holds
 //!   here, which keeps the current era's parts so the node answers `Want`s
 //!   for them and replays a beacon of them to late attachers (the relay
@@ -59,7 +59,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use net_wire::cap_part::{
     revision_wants, set_part_hop_count, CapPartReceiver, EntryRecord, NotHeld, Part, PartHeader,
-    PartVerdict, ReceiverEvent, ReceiverProfile, RepairMessage, RevisionId, StreamId, Want,
+    PartVerdict, ReceiverEvent, ReceiverProfile, RepairMessage, RevisionId, StreamId,
+    Want,
 };
 
 use super::{
@@ -381,7 +382,7 @@ pub struct CapabilityPartStats {
     /// Per-origin union rebuilds the store has run (decision 7's cost).
     pub union_rebuilds: u64,
     /// This node's own parts signed: eras, revisions and refreshes
-    /// (slice 5; zero with `capability_parts` off).
+    /// (slice 5).
     pub parts_signed: u64,
     /// Eras this node started for its own stream.
     pub eras_started: u64,
@@ -401,9 +402,6 @@ pub struct CapabilityPartStats {
     /// This node's own parts resent in answer to `Want`s (also counted
     /// in `parts_served`).
     pub own_parts_served: u64,
-    /// Whole-set `0x0C00` copies not sent because they do not fit one
-    /// packet (the transition's dual emission sends only those that do).
-    pub legacy_suppressed: u64,
     /// Org-scoped capability parts (slice 11): this node's own owner-stream
     /// parts signed (eras, revisions and refreshes).
     pub org_parts_signed: u64,
@@ -427,9 +425,6 @@ pub struct CapabilityPartStats {
     pub org_open_refused: u64,
     /// Parts envelopes dropped unopened over their session's budget.
     pub org_over_verify_budget: u64,
-    /// Legacy owner envelopes not built because the owner set no longer fits
-    /// one 6,144-byte envelope (the parts carry it).
-    pub org_legacy_suppressed: u64,
     /// Legacy owner envelopes not applied because their provider speaks org
     /// parts (decision 11).
     pub org_legacy_ignored: u64,
@@ -1504,11 +1499,6 @@ impl CapabilityParts {
             s.parts_sent += parts;
             s.part_bytes_sent += bytes;
         });
-    }
-
-    /// Count a whole-set copy not sent because it is over one packet.
-    pub(super) fn note_legacy_suppressed(&self) {
-        self.count(|s| s.legacy_suppressed += 1);
     }
 
     fn count(&self, bump: impl FnOnce(&mut CapabilityPartStats)) {
@@ -3053,7 +3043,7 @@ impl MeshNode {
         })
     }
 
-    /// The announce-time check with `capability_parts` on (slice 5): the
+    /// The announce-time check (slice 5): the
     /// set must be expressible as entries, no entry may be larger than a
     /// native receiver buffers ([`ReceiverProfile::NATIVE`]), and the
     /// bodies together must fit a receiver's per-origin store budget
@@ -3114,21 +3104,16 @@ impl MeshNode {
     /// Bring this node's own emitter up to `ann`, the announcement a send
     /// path just validated (slice 5). A new set starts an era, a change
     /// is a revision, an unchanged set a refresh; an older announcement
-    /// than the last synced changes nothing. Called only with
-    /// `capability_parts` on.
+    /// than the last synced changes nothing.
     pub(super) fn sync_own_parts(&self, ann: &CapabilityAnnouncement) {
         let entries = match entries_from_announcement(ann) {
             Ok(entries) => entries,
             Err(e) => {
-                // A set that cannot be entries but fits one packet goes
-                // out as the whole-set copy alone (`check_emission_fits`).
-                // The era of an earlier set is withdrawn: new sessions
-                // and `Want`s get nothing of it, so peers that have not
-                // heard it apply the copy at once; peers that have
-                // ignore the copy until its parts expire (decision 11).
-                tracing::debug!(
+                // An announce refuses such a set (`check_parts_announceable`).
+                // Peers must not go on hearing of an earlier one.
+                tracing::warn!(
                     error = %e,
-                    "capability parts: set not expressible as entries; whole-set copy only"
+                    "capability parts: set not expressible as entries; nothing is announced"
                 );
                 self.capability_parts.own().withdraw();
                 return;
@@ -3255,6 +3240,26 @@ impl MeshNode {
     #[doc(hidden)]
     pub fn drop_org_part_send_for_test(&self, index: usize) {
         self.capability_parts.org().drop_next_send_at(index);
+    }
+
+    /// Test seam (slice 11): the sealed owner-scoped set as a new peer would be
+    /// sent it now, one envelope per part. Empty when a send would be refused.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn org_part_envelopes_for_send_for_test(&self) -> Vec<Bytes> {
+        const NOBODY: u64 = u64::MAX;
+        if self.announcement_bytes_for_send().is_none() {
+            return Vec::new();
+        }
+        let org = self.capability_parts.org();
+        let sends = org.own_for(NOBODY, 0);
+        org.forget_own_marks(NOBODY);
+        sends
+            .into_iter()
+            .map(|send| match send {
+                org::OrgSend::Flood(envelope) | org::OrgSend::Unicast(envelope) => envelope,
+            })
+            .collect()
     }
 
     /// Test seam (slice 11): drop every inbound parts envelope from now on, as

@@ -295,13 +295,6 @@ export interface MeshNodeConfig {
    */
   requireSignedCapabilities?: boolean;
   /**
-   * Announce this node's capabilities as signed entry parts (capability
-   * parts), so a set larger than one packet can be published. Omitted =
-   * the core default (on since the transition release; `false` restores
-   * the one-packet announcement).
-   */
-  capabilityParts?: boolean;
-  /**
    * Pin this node to a specific subnet. Omitted = no restriction
    * (`SubnetId::GLOBAL`). Visibility checks on the publish +
    * subscribe paths compare against this value.
@@ -677,7 +670,6 @@ export class MeshNode {
       numShards: config.numShards,
       capabilityGcIntervalMs: config.capabilityGcIntervalMs,
       requireSignedCapabilities: config.requireSignedCapabilities,
-      capabilityParts: config.capabilityParts,
       subnet: config.subnet,
       subnetPolicy: config.subnetPolicy,
       identitySeed: config.identitySeed,

@@ -491,9 +491,8 @@ time source before it turns the node on.
 
 **Open: a start sends about 9,000 packets, and about half carry announcements**, in the
 old whole-set format as well as in parts. On Linux 3 to 16 % of a start's packets are
-lost, and are repaired. Removing the old format is planned already, as slice 10 of
-[`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`](CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md),
-for the next breaking release. The testbed is a reason not to put it off.
+lost, and are repaired. Since 2027-01-01 the old format is not sent any more (slice 10 of
+[`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`](CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md)).
 
 A lost handshake packet delayed a restart by about 180 ms. Slice 5 brought that down to
 about 50 ms.

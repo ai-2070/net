@@ -1572,12 +1572,12 @@ jobs:
       # relabelled or older-era part is refused at the first hop and never
       # forwarded, and a session's parts past the verification budget are
       # dropped before any signature is checked. `--min` counts every case:
-      # the 8 slice-4 receive witnesses plus the 10 slice-5 emission ones
+      # the 8 slice-4 receive witnesses plus the 9 slice-5 emission ones
       # (an over-one-packet set and large sets two hops away, a one-tool
       # change as one diff, compaction without flicker, the keep-alive as
       # one refresh part, a restart's higher era, the origin answering
-      # `Want`s for its own parts, a direct late attacher's whole era, the
-      # dual emission to a node that predates parts, and parts off), plus
+      # `Want`s for its own parts, a direct late attacher's whole era, and
+      # no whole-set copy beside the parts), plus
       # the 4 witnesses of the review after v0.48 (parts past their TTL: a
       # peer attaching to the origin, a part repaired from the origin, a
       # late attacher behind a relay, a `Want` answered by a relay).
@@ -1597,7 +1597,7 @@ jobs:
           python3 "$CHECK" \
             --junit target/nextest/default/junit.xml \
             --suite capability_entry_parts \
-            --min 23 \
+            --min 22 \
             a_spliced_or_replayed_part_is_refused \
             the_verification_budget_drops_before_verifying
 
@@ -1791,26 +1791,6 @@ jobs:
           cargo nextest run --no-tests=fail --features "cortex tool fixtures"
           --test integration_nrpc_protected
           -E 'test(=a_caller_that_was_admitted_is_refused_once_it_is_revoked)'
-
-      # Capability announcement parts: the second matrix arm of the two
-      # announce-contract binaries. Slice 5 added it with parts ON, when they
-      # were off by default; slice 9 (the transition release) turned them on
-      # by default, so the step above now runs the parts path and this arm
-      # runs the other one — every node announcing the whole-set `0x0C00`
-      # form only (`NET_TEST_CAPABILITY_PARTS=0` turns
-      # `MeshNodeConfig::capability_parts` off by default, read only under
-      # `fixtures`). Parts off stays a supported configuration until the
-      # next breaking release removes `0x0C00`, so the serve_tool /
-      # re-announce contracts are held on both paths. Same feature graph as
-      # the step above: no extra compile.
-      - name: CortEX tool announce + re-announce baseline (capability parts off)
-        if: ${{ !cancelled() }}
-        env:
-          NET_TEST_CAPABILITY_PARTS: "0"
-        run: >
-          cargo nextest run --no-fail-fast --no-tests=fail --features "cortex tool fixtures"
-          --test integration_tool_announce
-          --test serve_rpc_reannounce_baseline
 
       # === Org-scoped capability parts (slice 11) =========================
       # `tests/capability_org_parts.rs`: the owner audience's capability set

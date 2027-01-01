@@ -43,20 +43,19 @@
 //! that field is what makes first contact possible for a browser
 //! (§5 Layer 1: key discovery precedes signalling).
 //!
-//! Reachability needs nothing new: the leaf sends its signed
-//! announcement to each anchor it holds a session with, anchors
+//! Reachability needs nothing new: the leaf announces to each anchor it holds a session with, anchors
 //! flood it, and receivers install `route(leaf) = via sender`. A
 //! leaf never re-floods what it receives.
 //!
 //! # Capability parts (slice 7 of the parts design)
 //!
-//! The whole-set document above is now the transition release's
-//! *legacy copy*. The leaf announces as signed capability parts
+//! The whole-set document above is for the control plane. To its
+//! peers the leaf announces as signed capability parts
 //! ([`crate::cap_parts`], `LeafNode::announce_capabilities`), built,
 //! signed per part and verified with `net-mesh-wire`'s shared codec,
-//! receiver and emitter — not by a second writer here — and sends this
-//! document beside them only while it fits one packet. The
-//! [`AnnouncementStore`] answers for both forms, one view per origin.
+//! receiver and emitter — not by a second writer here. Peers older than
+//! 0.48 still send the document, and the [`AnnouncementStore`] answers
+//! for both forms, one view per origin.
 
 use std::collections::BTreeMap;
 
@@ -105,16 +104,13 @@ pub const DEFAULT_TTL_SECS: u32 = 300;
 /// `behavior::capability::ANNOUNCEMENT_FORWARD_HEADROOM`.
 pub const ANNOUNCEMENT_FORWARD_HEADROOM: usize = 16;
 
-/// The largest signed announcement this leaf builds or sends: one
+/// The largest whole-set document this leaf builds: one
 /// unfragmented event, less [`ANNOUNCEMENT_FORWARD_HEADROOM`]. The
 /// core's `behavior::capability::MAX_ANNOUNCEMENT_WIRE_BYTES`, the
 /// bound every native producer announces under.
 ///
-/// The leaf's own `0x0C00` send is reliable and would fragment past
-/// this transparently, and the anchor would reassemble and fold it,
-/// but no native peer beyond the anchor could ever receive it
-/// (gap 1 of `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). So
-/// it is refused here, typed, before anything is sent.
+/// A longer one could reach an anchor in fragments, but no native peer
+/// beyond it (gap 1 of `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`).
 pub const MAX_ANNOUNCEMENT_WIRE_BYTES: usize =
     net_wire::protocol::MAX_EVENT_SIZE - ANNOUNCEMENT_FORWARD_HEADROOM;
 

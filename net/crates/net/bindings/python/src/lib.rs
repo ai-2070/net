@@ -1694,7 +1694,6 @@ mod mesh_bindings {
             noise_static_key=None,
             enable_sensing=None,
             sensing_incarnation_path=None,
-            capability_parts=None,
             peer_store=None,
             inbound_queue_bytes=None,
             island_voters=None,
@@ -1772,12 +1771,6 @@ mod mesh_bindings {
             // the node exists. Required (with identity_seed) for
             // sensing_provide. Keep it beside the identity material.
             sensing_incarnation_path: Option<&str>,
-            // capability_parts: announce this node's capabilities as
-            // signed entry parts, so a set larger than one packet can
-            // be published. None = the core default (on since the
-            // transition release; False restores the one-packet
-            // announcement).
-            capability_parts: Option<bool>,
             peer_store: Option<String>,
             // inbound_queue_bytes: the most event bytes held for the
             // receive calls; None = 64 MiB.
@@ -1821,9 +1814,6 @@ mod mesh_bindings {
             }
             if let Some(b) = require_signed_capabilities {
                 config = config.with_require_signed_capabilities(b);
-            }
-            if let Some(b) = capability_parts {
-                config = config.with_capability_parts(b);
             }
             if let Some(bytes) = inbound_queue_bytes {
                 // The node would drop everything sent to it.

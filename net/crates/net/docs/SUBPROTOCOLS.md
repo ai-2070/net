@@ -31,7 +31,7 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 | `0x0B03` | Stream acknowledgement ranges (SACK) |
 | `0x0B04` | Stream reset acknowledgement, the reset's own 16 bytes |
 | `0x0B05` | Stream skip, in the form of a reset: what is missing below the sequence will not come, and nothing has failed |
-| `0x0C00` | Capability announcement |
+| `0x0C00` | Capability announcement of a node older than 0.48, the whole set in one packet: received and forwarded, no longer sent |
 | `0x0C04` | Scoped (org-private) capability announcement (`SUBPROTOCOL_SCOPED_CAPABILITY_ANN`): an encrypted, provider-signed envelope for one audience, flooded opaque — a descriptor envelope (version 1), or since slice 11 one sealed capability part of the owner stream (version 2); see the note below |
 | `0x0C05` | Capability announcement part (`SUBPROTOCOL_CAPABILITY_PART`): one signed datagram of whole entry records, one slice of a multi-part entry, or a refresh — sent and handled by default since v0.48 (see the note below; codec in `net_wire::cap_part`) |
 | `0x0C06` | Capability part repair (`SUBPROTOCOL_CAPABILITY_REPAIR`): `Want` / `NotHeld` — sent and handled since v0.48 (see the note below) |
@@ -77,13 +77,9 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 > are signed. A receiver asks 500 ms after a revision's last part arrived,
 > from the peers that delivered it first, then the origin, asking each for
 > no more than that 256/s answers, and after its rounds give up it retries
-> slowly (5 s, doubling to 30 s). During the
-> transition release a node still reads `0x0C00`, but not from an origin
-> whose parts it has verified. A node sends parts unless
-> `MeshNodeConfig::capability_parts` is off (it is on by default since the
-> transition release), and still sends the whole-set `0x0C00` copy beside
-> them while the set fits one packet. The next breaking release removes
-> `0x0C00`.
+> slowly (5 s, doubling to 30 s). A node does not send `0x0C00`, the
+> whole set in one packet, any more. It still reads and forwards that of a
+> node older than 0.48, but not from an origin whose parts it has verified.
 
 > **`0x0C04` carries org-scoped announcements**
 > (`ScopedCapabilityAnnouncement`, `behavior/org_scoped_ann.rs`; slice 11 of
