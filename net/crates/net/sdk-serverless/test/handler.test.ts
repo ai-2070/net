@@ -58,6 +58,20 @@ describe("a delivery", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it("has a generation that there can be", async () => {
+    const run = vi.fn<Capability>((payload) => payload);
+    const body = JSON.stringify({ ...(JSON.parse(delivery.body) as object), generation: -1 });
+    const nonce = fromHex(delivery.headers["x-net-nonce"]!, 16)!;
+    const message = await deliveryTranscript(fromHex(fixture.forward_key, 32)!, fixture.deployment, delivery.now, nonce, bytes(body));
+    const headers = {
+      ...delivery.headers,
+      "x-net-timestamp": String(delivery.now),
+      "x-net-signature": await sign(await signingKey(fixture.forward_seed), message),
+    };
+    expect(await (await handler(run)(request({ headers, body }))).json()).toMatchObject({ outcome: "refused", code: "malformed" });
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("is refused for its reason before anything runs", async () => {
     expect(fixture.refused_deliveries.length).toBeGreaterThan(15);
     for (const bad of fixture.refused_deliveries) {
@@ -87,21 +101,24 @@ describe("a delivery", () => {
     let now = delivery.now;
     const handle = handler((p) => p, { now: () => now });
     const key = await signingKey(fixture.forward_seed);
-    const send = async (i: number) => {
+    const send = async (i: number, ahead = 0) => {
+      const stamp = now + ahead;
       const nonce = new Uint8Array(16);
       new DataView(nonce.buffer).setUint32(0, i);
       const body = JSON.stringify({ ...(JSON.parse(delivery.body) as object), deadline_at: now + 5_000 });
-      const message = await deliveryTranscript(fromHex(fixture.forward_key, 32)!, fixture.deployment, now, nonce, bytes(body));
+      const message = await deliveryTranscript(fromHex(fixture.forward_key, 32)!, fixture.deployment, stamp, nonce, bytes(body));
       const headers = {
         "x-net-forward": fixture.forward_key,
         "x-net-nonce": Buffer.from(nonce).toString("hex"),
-        "x-net-timestamp": String(now),
+        "x-net-timestamp": String(stamp),
         "x-net-signature": await sign(key, message),
       };
       return ((await (await handle(request({ headers, body }))).json()) as { outcome: string; code?: string });
     };
-    for (let i = 0; i < 16_384; i += 256) {
-      const answers = await Promise.all(Array.from({ length: 256 }, (_, j) => send(i + j)));
+    // The first is from a clock that is ahead, so it is the last to be forgotten.
+    expect(await send(0, 5_000)).toMatchObject({ outcome: "ok" });
+    for (let i = 1; i < 16_384; i += 256) {
+      const answers = await Promise.all(Array.from({ length: Math.min(256, 16_384 - i) }, (_, j) => send(i + j)));
       expect(answers.every((a) => a.outcome === "ok")).toBe(true);
     }
     expect(await send(20_000)).toMatchObject({ outcome: "refused", code: "busy" });
@@ -146,6 +163,15 @@ describe("a handler that fails", () => {
       expect(body).toEqual({ contract: 1, outcome: "app_error", call_id, code: 0x8001, message: "the handler failed" });
       expect(onError).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it("is told of even if the report fails, too", async () => {
+    const report = vi.fn(() => {
+      throw new Error("no connection to the log");
+    });
+    const { body } = await answer(() => Promise.reject(new Error("x")), report);
+    expect(body).toMatchObject({ outcome: "app_error", code: 0x8001 });
+    expect(report).toHaveBeenCalledTimes(1);
   });
 
   it("cannot speak for the forward", async () => {

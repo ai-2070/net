@@ -9,18 +9,18 @@ const forward = { url: "https://forward.example", key: fixture.forward_key };
 const workload = { deployment: fixture.deployment, workloadKey: fixture.workload_seed };
 const call = { organization: ORG, capability: "orders.read", payload: bytes("hi") };
 
-type Answer = { status?: number; body?: unknown; text?: string; seed?: string; nonce?: string; signature?: string | null };
+type Answer = { status?: number; body?: unknown; text?: string; raw?: Uint8Array<ArrayBuffer>; seed?: string; nonce?: string; signature?: string | null };
 
 /** A forward that answers once, signed as a real one would unless told otherwise. */
 function client(answer: Answer | (() => Promise<Response>), options: Partial<ClientOptions> = {}) {
   const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
     if (typeof answer === "function") return answer();
     const status = answer.status ?? 200;
-    const text = answer.text ?? JSON.stringify(answer.body);
+    const sent = answer.raw ?? bytes(answer.text ?? JSON.stringify(answer.body));
     const nonce = answer.nonce ?? new Headers(init?.headers).get("x-net-nonce")!;
-    const signed = await replyTranscript(fromHex(forward.key, 32)!, fromHex(nonce, 16)!, status, bytes(text));
+    const signed = await replyTranscript(fromHex(forward.key, 32)!, fromHex(nonce, 16)!, status, sent);
     const signature = answer.signature === undefined ? await sign(await signingKey(answer.seed ?? fixture.forward_seed), signed) : answer.signature;
-    return new Response(text, { status, headers: signature === null ? {} : { "x-net-signature": signature } });
+    return new Response(sent, { status, headers: signature === null ? {} : { "x-net-signature": signature } });
   });
   return { fetch, client: new ServerlessClient({ forward, credential: workload, fetch: fetch as typeof globalThis.fetch, ...options }) };
 }
@@ -99,6 +99,8 @@ describe("what comes back", () => {
       { body: { outcome: "ok" } },
       { text: "not json" },
       { text: "null" },
+      // Signed, and no text at all.
+      { raw: new Uint8Array([0x22, 0xff, 0x22]) },
     ];
     for (const lie of lies) {
       const { client: it, fetch } = client(lie);

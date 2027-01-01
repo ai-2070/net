@@ -244,14 +244,23 @@ export class ServerlessClient {
       if (bytes === undefined) return { lost: "bad_reply" };
       const signed = await replyTranscript(this.#forward, nonce, response.status, bytes);
       if (!(await verify(forwardKey, signed, response.headers.get(c.H_SIGNATURE)))) return { lost: "bad_reply" };
-      const value: unknown = JSON.parse(fromUtf8.decode(bytes));
+      const value = readJson(bytes);
       if (typeof value !== "object" || value === null) return { lost: "bad_reply" };
       return { status: response.status, body: value as Record<string, unknown> };
-    } catch (error) {
+    } catch {
       if (signal?.aborted === true) return { lost: "aborted" };
       if (timeout.aborted) return { lost: "timeout" };
-      return { lost: error instanceof SyntaxError ? "bad_reply" : "connection_lost" };
+      return { lost: "connection_lost" };
     }
+  }
+}
+
+/** What is in `bytes`, or nothing if that is no text or no JSON. */
+function readJson(bytes: Uint8Array): unknown {
+  try {
+    return JSON.parse(fromUtf8.decode(bytes));
+  } catch {
+    return undefined;
   }
 }
 

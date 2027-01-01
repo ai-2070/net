@@ -18,8 +18,14 @@ export interface FunctionUrlResult {
   body: string;
 }
 
-/** Turn a web handler into one for a Lambda function URL. Response streaming has to be off. */
-export function toLambda(handler: (request: Request) => Promise<Response>): (event: FunctionUrlEvent) => Promise<FunctionUrlResult> {
+/**
+ * `createHandler` for a Lambda function URL. Response streaming has to be off.
+ *
+ * It is for deliveries only and no adapter for any web handler: their answers are text and set no cookies, and a
+ * delivery has no query.
+ */
+export function createLambdaHandler(options: HandlerOptions): (event: FunctionUrlEvent) => Promise<FunctionUrlResult> {
+  const handler = createHandler(options);
   return async (event) => {
     const headers = new Headers();
     for (const [name, value] of Object.entries(event.headers ?? {})) {
@@ -34,9 +40,4 @@ export function toLambda(handler: (request: Request) => Promise<Response>): (eve
     );
     return { statusCode: response.status, headers: Object.fromEntries(response.headers), body: await response.text() };
   };
-}
-
-/** `createHandler` for a Lambda function URL. */
-export function createLambdaHandler(options: HandlerOptions): (event: FunctionUrlEvent) => Promise<FunctionUrlResult> {
-  return toLambda(createHandler(options));
 }

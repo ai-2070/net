@@ -6,8 +6,10 @@ export interface Message {
   now: number;
   headers: Record<string, string>;
   body: string;
-  transcript: string;
-  code: string;
+  /** Of a good message. */
+  transcript?: string;
+  /** What a bad one is refused for. */
+  code?: string;
 }
 
 export interface Fixture {

@@ -44,7 +44,10 @@ export const handler = createLambdaHandler({
 });
 ```
 
-Put it behind a function URL with response streaming off. `createHandler` gives the same as a web handler, from
+Put it behind a function URL with response streaming off and `AuthType` `NONE`. The forward does not sign requests with
+AWS credentials, so a URL with IAM in front refuses every delivery. What protects the function is the forward's own
+signature, which the handler checks before it runs anything: anybody can reach the URL, and nobody else can use it.
+`createHandler` gives the same as a web handler, from
 `Request` to `Response`. [`examples`](examples) has a whole provider, a caller, and the registration.
 
 ## What you have to know

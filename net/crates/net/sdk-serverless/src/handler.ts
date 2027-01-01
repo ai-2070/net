@@ -78,7 +78,11 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
       seen.delete(old);
     }
     if (seen.has(nonce)) return "replayed";
-    if (seen.size >= c.MAX_REMEMBERED_NONCES) return "busy";
+    if (seen.size >= c.MAX_REMEMBERED_NONCES) {
+      // They come almost in the order in which they were signed. One that did not can hide others behind it.
+      for (const [old, end] of seen) if (end < at) seen.delete(old);
+      if (seen.size >= c.MAX_REMEMBERED_NONCES) return "busy";
+    }
     seen.set(nonce, until);
     return "new";
   }
@@ -116,6 +120,7 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
       value["deployment"] !== options.deployment ||
       typeof value["capability"] !== "string" ||
       !Number.isSafeInteger(value["generation"]) ||
+      (value["generation"] as number) < 0 ||
       typeof value["call_id"] !== "string" ||
       !/^[0-9a-f]{32}$/.test(value["call_id"]) ||
       !Number.isSafeInteger(value["deadline_at"]) ||
@@ -165,7 +170,11 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
         return answer({ outcome: "app_error", call_id, code, message });
       }
       // What went wrong may be nobody else's business.
-      options.onError?.(error, call_id);
+      try {
+        options.onError?.(error, call_id);
+      } catch {
+        // It is there to report. What the caller is told does not depend on whether it could.
+      }
       return answer({ outcome: "app_error", call_id, code: c.HANDLER_FAILED, message: "the handler failed" });
     } finally {
       clearTimeout(timer);
