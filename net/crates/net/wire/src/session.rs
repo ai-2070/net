@@ -244,6 +244,26 @@ struct UnackedReset {
     gap: Duration,
 }
 
+/// What the peer is to skip on one stream ([`NetSession::withdraw`]).
+struct UnackedSkip {
+    /// `0`: nothing yet, as something is wanted that was sent before.
+    resume_at: u64,
+    due: Instant,
+    gap: Duration,
+    /// The sequences that were withdrawn, and what to send once the peer has got
+    /// or skipped each.
+    then: std::collections::VecDeque<(u64, Bytes)>,
+}
+
+/// The wait before a skip is sent a second time; it doubles up to
+/// [`SKIP_REPEAT_MAX`]. A peer that a later packet reaches asks for what is
+/// missing, and is told at once.
+const SKIP_REPEAT: Duration = Duration::from_millis(50);
+const SKIP_REPEAT_MAX: Duration = Duration::from_millis(400);
+
+/// The most kept of [`UnackedSkip::then`]; the oldest goes first.
+const MOST_AFTER_SKIP: usize = 1_024;
+
 /// The wait before a reset is sent a second time; it doubles up to
 /// [`RESET_REPEAT_MAX`]. A link that comes back is found within the latter.
 const RESET_REPEAT: Duration = Duration::from_millis(100);
@@ -434,6 +454,9 @@ pub struct NetSession {
     reset_acks: parking_lot::Mutex<Vec<StreamResetAck>>,
     /// Resets the peer has not acknowledged yet, by stream.
     unacked_resets: parking_lot::Mutex<std::collections::HashMap<u64, UnackedReset>>,
+    unacked_skips: parking_lot::Mutex<std::collections::HashMap<u64, UnackedSkip>>,
+    /// How many those are, to be read for every acknowledgement.
+    skipping: AtomicUsize,
     /// Entries across both latches, so the per-packet checks cost one
     /// relaxed load while nothing is latched.
     latched: AtomicUsize,
@@ -590,6 +613,8 @@ impl NetSession {
             }),
             reset_acks: parking_lot::Mutex::new(Vec::new()),
             unacked_resets: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            unacked_skips: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            skipping: AtomicUsize::new(0),
             closed_tx: parking_lot::Mutex::new(ClosedTxTails::default()),
             control_tx_seq: AtomicU64::new(0),
             cached_node_id: AtomicU64::new(0),
@@ -1042,6 +1067,128 @@ impl NetSession {
                 }
             })
             .collect()
+    }
+
+    /// Nobody waits any more for the packet that was sent on `stream_id` with
+    /// just `event`, this very buffer. It is not sent again, and if it seems to
+    /// be lost, what was sent after it does not wait for it: from then on
+    /// [`Self::take_due_skips`] tells the peer. Returns `false`, and does
+    /// nothing, if it is known to have arrived.
+    ///
+    /// It may have arrived even so. `then` is for that case: it is to be sent
+    /// once the peer has the packet or skipped it ([`Self::take_after_skip`]).
+    pub fn withdraw(&self, stream_id: u64, event: &Bytes, then: Bytes) -> bool {
+        let Some(state) = self.streams.get(&stream_id) else {
+            return false;
+        };
+        let Some(seq) = state.with_reliability(|r| r.withdraw(event)) else {
+            return false;
+        };
+        let resume_at = state.skip_withdrawn();
+        drop(state);
+        let mut skips = self.unacked_skips.lock();
+        let skip = skips.entry(stream_id).or_insert_with(|| UnackedSkip {
+            resume_at: 0,
+            due: SystemClock::now(),
+            gap: SKIP_REPEAT,
+            then: Default::default(),
+        });
+        skip.resume_at = skip.resume_at.max(resume_at.unwrap_or(0));
+        if skip.then.len() >= MOST_AFTER_SKIP {
+            skip.then.pop_front();
+        }
+        skip.then.push_back((seq, then));
+        self.skipping.store(skips.len(), Ordering::Release);
+        true
+    }
+
+    /// The skips to send now, first copies and repeats alike.
+    pub fn take_due_skips(&self) -> Vec<StreamReset> {
+        if self.skipping.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let now = SystemClock::now();
+        let mut due = Vec::new();
+        let mut skips = self.unacked_skips.lock();
+        skips.retain(|&stream_id, skip| {
+            // With a closed stream goes everything that was sent on it.
+            let Some(state) = self.streams.get(&stream_id) else {
+                return false;
+            };
+            skip.resume_at = skip.resume_at.max(state.skip_withdrawn().unwrap_or(0));
+            if skip.resume_at > 0 && now >= skip.due {
+                skip.due = now + skip.gap;
+                skip.gap = (skip.gap * 2).min(SKIP_REPEAT_MAX);
+                due.push(StreamReset {
+                    stream_id,
+                    resume_at: skip.resume_at,
+                });
+            }
+            true
+        });
+        self.skipping.store(skips.len(), Ordering::Release);
+        due
+    }
+
+    /// The skip to answer a NACK with that asks for what was withdrawn.
+    pub fn skip_for_nack(&self, nack: &StreamNack) -> Option<StreamReset> {
+        if self.skipping.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let skips = self.unacked_skips.lock();
+        let resume_at = skips.get(&nack.stream_id)?.resume_at;
+        (nack.next_expected < resume_at).then_some(StreamReset {
+            stream_id: nack.stream_id,
+            resume_at,
+        })
+    }
+
+    /// The peer acknowledged something on `stream_id`: what was to be sent once it
+    /// has got or skipped what it has now.
+    pub fn take_after_skip(&self, stream_id: u64) -> Vec<Bytes> {
+        if self.skipping.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let mut skips = self.unacked_skips.lock();
+        let (Some(skip), Some(state)) = (skips.get_mut(&stream_id), self.streams.get(&stream_id))
+        else {
+            return Vec::new();
+        };
+        let frontier = state.with_reliability(|r| r.ack_frontier().unwrap_or(0));
+        drop(state);
+        // In the order they were withdrawn, which is not quite that of the stream.
+        let mut now = Vec::new();
+        skip.then.retain(|(seq, then)| {
+            let done = *seq < frontier;
+            if done {
+                now.push(then.clone());
+            }
+            !done
+        });
+        if skip.then.is_empty() && frontier >= skip.resume_at {
+            skips.remove(&stream_id);
+            self.skipping.store(skips.len(), Ordering::Release);
+        }
+        now
+    }
+
+    /// The peer will not send what is missing below `skip.resume_at`: go on from
+    /// there. What was held behind it can be released now, and the caller asks
+    /// for it ([`Self::take_in_order_frame`]). Returns what to acknowledge it
+    /// with, the bytes consumed and the next sequence expected, also for a
+    /// repeat. `None` for one that names a sequence no stream can have, or a
+    /// stream that this side gave up on.
+    pub fn apply_stream_skip(&self, skip: StreamReset) -> Option<(u64, u64)> {
+        if skip.resume_at > ReliableStream::SEQUENCE_END || self.is_recv_failed(skip.stream_id) {
+            return None;
+        }
+        // Created if unknown: all that was sent on it may be what was lost.
+        let state = self.get_or_create_stream_for_packet(skip.stream_id, true, None);
+        let ack_seq = state.with_reliability(|r| {
+            r.concede_rx_below(skip.resume_at);
+            r.rx_grant_seq()
+        });
+        Some((state.rx_credit().consumed(), ack_seq))
     }
 
     /// The peer applied a reset. A stream opened with
@@ -5886,6 +6033,15 @@ impl StreamState {
         continued.withheld += had.saturating_sub(most);
     }
 
+    /// Forget the withdrawn packets that were sent before everything that is
+    /// still wanted, and return where the peer is to go on. The peer will not
+    /// report their bytes, so those are written off once nothing is on its way.
+    fn skip_withdrawn(&self) -> Option<u64> {
+        let resume_at = self.with_reliability(|r| r.skip_withdrawn())?;
+        self.tx_unsettled.store(true, Ordering::Release);
+        Some(resume_at)
+    }
+
     /// Of the first `sent` bytes, those not reported consumed are lost.
     fn write_off(&self, sent: u64) {
         let lost = self.apply_consumed_total(sent);
@@ -9597,6 +9753,113 @@ mod tests {
             let state = session.try_stream(36).unwrap();
             assert!(state.with_reliability(|r| r.has_pending()));
         }
+    }
+
+    /// Requests nobody waits for are not sent again, and nothing waits for them:
+    /// neither what arrived behind them, which is delivered, nor what comes
+    /// next. What is still wanted is repaired as ever.
+    #[test]
+    fn what_is_withdrawn_is_skipped_and_the_rest_delivered() {
+        const ID: u64 = 41;
+        let (sender, _) = admission_session(ID, true, 10_000);
+        let (receiver, _) = admission_session(ID, true, 10_000);
+        let events: Vec<_> = (0..7_u8).map(|n| Bytes::from(vec![n; 100])).collect();
+        for event in &events {
+            let mut ticket = admit(&sender, request(ID, 1, 100, true));
+            let descriptor = Arc::new(RetransmitDescriptor {
+                events: vec![event.clone()],
+                ..(*tx_descriptor(&ticket)).clone()
+            });
+            ticket.commit(100, || descriptor);
+        }
+        let withdraw = |n: usize| sender.withdraw(ID, &events[n], Bytes::from(vec![n as u8]));
+        assert!(withdraw(2));
+        assert!(sender.take_due_skips().is_empty(), "it may still arrive");
+
+        // Only 0 and 3 do.
+        let arrives = |seq: u64| {
+            let state = receiver.get_or_create_stream_for_packet(ID, true, None);
+            let took = state.with_reliability(|r| r.on_receive(seq));
+            let behind_a_gap = seq >= state.with_reliability(|r| r.rx_ack_seq());
+            let lifetime = StreamLifetime {
+                session_id: receiver.session_id(),
+                epoch: state.epoch(),
+            };
+            drop(state);
+            if took && behind_a_gap {
+                let mut frame = held_frame(100);
+                frame.parsed.header.sequence = seq;
+                assert!(receiver.hold_in_order_frame(ID, seq, lifetime, frame));
+            }
+            took
+        };
+        let acknowledge = |ack_seq: u64| {
+            let state = sender.try_stream(ID).unwrap();
+            state.with_reliability(|r| r.on_ack(ack_seq, state.current_tx_seq()));
+            drop(state);
+            sender.take_after_skip(ID)
+        };
+        assert!(arrives(0) && arrives(3));
+        assert!(acknowledge(1).is_empty());
+        let state = sender.try_stream(ID).unwrap();
+        state.with_reliability(|r| r.on_ack_ranges(1, &[(3, 4)], 7));
+        drop(state);
+
+        std::thread::sleep(ReliableStream::UNKNOWN_PATH_RTO + Duration::from_millis(20));
+        assert!(!withdraw(0), "it arrived");
+        assert!(!sender.withdraw(ID, &Bytes::from(vec![1; 100]), Bytes::new()));
+        assert!(sender.take_due_skips().is_empty(), "1 is still wanted");
+        assert!(withdraw(1) && withdraw(4));
+        let skip = StreamReset {
+            stream_id: ID,
+            resume_at: 5,
+        };
+        assert_eq!(sender.take_due_skips(), [skip]);
+        assert!(sender.take_due_skips().is_empty(), "paced");
+        let nack = |next_expected| StreamNack {
+            stream_id: ID,
+            next_expected,
+            missing_bitmap: 0,
+        };
+        assert_eq!(sender.skip_for_nack(&nack(1)), Some(skip));
+        assert_eq!(sender.skip_for_nack(&nack(5)), None);
+        let again: Vec<_> = sender.collect_timed_out_retransmits();
+        let again: Vec<_> = again.iter().map(|d| d.seq).collect();
+        assert_eq!(again, [5, 6], "and nothing that was withdrawn");
+
+        let delivered = || {
+            std::iter::from_fn(|| receiver.take_in_order_frame(ID))
+                .map(|frame| frame.parsed.header.sequence)
+                .collect::<Vec<_>>()
+        };
+        assert!(delivered().is_empty());
+        for _ in 0..2 {
+            // A repeat is acknowledged as well.
+            let (_, ack_seq) = receiver.apply_stream_skip(skip).expect("it goes on");
+            assert_eq!(NamedSeq::decode(ack_seq).seq, 5);
+        }
+        assert_eq!(delivered(), [3]);
+        assert!(!arrives(2), "late, and nobody waits for it");
+        assert!(arrives(5));
+
+        let then: Vec<_> = acknowledge(6).iter().map(|then| then[0]).collect();
+        assert_eq!(then, [2, 1, 4], "in the order they were given up on");
+        assert!(sender.take_due_skips().is_empty());
+
+        // One that arrived after all needs no skip, and what was to follow it
+        // goes out as soon as that is known.
+        assert!(withdraw(6));
+        assert_eq!(acknowledge(7), [Bytes::from(vec![6_u8])]);
+        assert!(sender.take_due_skips().is_empty());
+
+        // A stream the receiver never saw begins behind what is skipped.
+        let all_lost = StreamReset {
+            stream_id: ID + 1,
+            resume_at: 3,
+        };
+        assert!(receiver.apply_stream_skip(all_lost).is_some());
+        let state = receiver.try_stream(ID + 1).unwrap();
+        assert_eq!(state.with_reliability(|r| r.rx_ack_seq()), 3);
     }
 
     /// The receiving side: a reset moves the cursor, a repeat is acknowledged

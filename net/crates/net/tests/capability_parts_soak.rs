@@ -63,7 +63,6 @@ fn config(buffer: usize) -> MeshNodeConfig {
         .with_session_timeout(Duration::from_secs(30))
         .with_handshake(3, Duration::from_secs(5))
         .with_capability_gc_interval(Duration::from_millis(500))
-        .with_capability_parts(true)
         .with_min_announce_interval(Duration::ZERO);
     cfg.socket_buffers = SocketBufferConfig {
         send_buffer_size: buffer,

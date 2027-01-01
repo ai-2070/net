@@ -500,10 +500,6 @@ struct MeshNewConfig {
     /// Reject unsigned capability announcements when `true`.
     /// Defaults to the core's default (`true`).
     require_signed_capabilities: Option<bool>,
-    /// Announce capabilities as signed entry parts
-    /// (`MeshNodeConfig::capability_parts`). Unset = the core's default
-    /// (on since the transition release).
-    capability_parts: Option<bool>,
     /// 1–4 bytes, each 0–255. Leave unset for `SubnetId::GLOBAL`.
     subnet: Option<Vec<u32>>,
     /// Optional `{"rules": [{"tag_prefix", "level", "values"}]}` policy.
@@ -751,9 +747,6 @@ pub unsafe extern "C" fn net_mesh_new(
     }
     if let Some(b) = cfg.require_signed_capabilities {
         node_cfg = node_cfg.with_require_signed_capabilities(b);
-    }
-    if let Some(b) = cfg.capability_parts {
-        node_cfg = node_cfg.with_capability_parts(b);
     }
     if let Some(path) = cfg.peer_store {
         // An empty path would open nothing and say so only in the log.
@@ -5697,9 +5690,9 @@ mod tests {
             }
         }
 
-        fn new_node(parts: bool) -> *mut MeshNodeHandle {
+        fn new_node() -> *mut MeshNodeHandle {
             let cfg = CString::new(format!(
-                r#"{{"bind_addr":"127.0.0.1:0","psk_hex":"{}","capability_parts":{parts}}}"#,
+                r#"{{"bind_addr":"127.0.0.1:0","psk_hex":"{}"}}"#,
                 "42".repeat(32),
             ))
             .unwrap();
@@ -5727,36 +5720,21 @@ mod tests {
         }
 
         /// A refused announce returns `NET_ERR_CAPABILITY_REFUSED`, not the
-        /// catch-all; the `capability_parts` config key reaches the core
-        /// (the same 12 KB set is refused with parts off and announced
-        /// with parts on).
+        /// catch-all; a set over one packet is not refused.
         #[test]
-        fn a_refused_announce_has_its_own_code_and_the_parts_key_is_forwarded() {
+        fn a_refused_announce_has_its_own_code() {
             let wide: Vec<String> = (0..300)
                 .map(|i| format!("user-tag-{i:04}-{}", "x".repeat(24)))
                 .collect();
-            let off = new_node(false);
-            assert_eq!(
-                announce(off, &wide),
-                NET_ERR_CAPABILITY_REFUSED,
-                "over one packet, parts off"
-            );
+            let node = new_node();
             let too_many: Vec<String> = (0..=8_192).map(|i| format!("t{i}")).collect();
             assert_eq!(
-                announce(off, &too_many),
+                announce(node, &too_many),
                 NET_ERR_CAPABILITY_REFUSED,
                 "over the tag cap"
             );
-            assert_eq!(announce(off, &["small".to_owned()]), 0);
-            free_node(off);
-
-            let on = new_node(true);
-            assert_eq!(
-                announce(on, &wide),
-                0,
-                "parts on: the same set goes out as parts"
-            );
-            free_node(on);
+            assert_eq!(announce(node, &wide), 0, "over one packet");
+            free_node(node);
         }
 
         /// `net_mesh_capabilities_of` and `net_mesh_find_capabilities`
@@ -5764,7 +5742,7 @@ mod tests {
         /// node is `null`.
         #[test]
         fn snapshots_carry_the_complete_flag() {
-            let node = new_node(false);
+            let node = new_node();
             assert_eq!(announce(node, &["role-a".to_owned()]), 0);
             let id = unsafe { net_mesh_node_id(node) };
 

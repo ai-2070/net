@@ -74,7 +74,7 @@ impl Attached {
 }
 
 /// The address of `peer` itself, unless it is behind a relay.
-fn ends_at(peer: &PeerInfo) -> Option<PeerAddr> {
+pub(super) fn ends_at(peer: &PeerInfo) -> Option<PeerAddr> {
     (!peer.transport.needs_routing_header()).then(|| peer.addr())
 }
 

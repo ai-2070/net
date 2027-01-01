@@ -45,7 +45,7 @@
 //!   own path and stays one complete era there; once any part of an
 //!   origin has verified, its `0x0C00` is no longer applied
 //!   ([`CapabilityParts::speaks_parts`]).
-//! - **Emission** (slice 5, behind `MeshNodeConfig::capability_parts`):
+//! - **Emission** (slice 5):
 //!   this node's own parts come from the [`emit::PartEmitter`] it holds
 //!   here, which keeps the current era's parts so the node answers `Want`s
 //!   for them and replays a beacon of them to late attachers (the relay
@@ -59,7 +59,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use net_wire::cap_part::{
     revision_wants, set_part_hop_count, CapPartReceiver, EntryRecord, NotHeld, Part, PartHeader,
-    PartVerdict, ReceiverEvent, ReceiverProfile, RepairMessage, RevisionId, StreamId, Want,
+    PartRange, PartVerdict, ReceiverEvent, ReceiverProfile, RepairMessage, RevisionId, StreamId,
+    Want,
 };
 
 use super::{
@@ -140,6 +141,21 @@ const BEACON_AFTER: [Duration; 4] = [
     Duration::from_secs(2),
 ];
 
+/// The era in a `Want` that is for no parts, but for beacons of the sets of the
+/// node that it goes to: whoever asks does not know what that node has. An era
+/// is the time that it began, so none is this one. A node that does not know
+/// this answers `NotHeld`.
+const ANY_ERA: u64 = 0;
+
+/// When a node asks a peer for beacons once it hears from it again, as long as
+/// they have not come.
+const ASK_AFTER: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_millis(300),
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+];
+
 /// The peers that are owed beacons of one of this node's own streams.
 #[derive(Default)]
 struct OwedBeacons(parking_lot::Mutex<HashMap<u64, (Instant, usize)>>);
@@ -149,6 +165,11 @@ impl OwedBeacons {
     /// that.
     fn owe(&self, peer: u64) {
         self.0.lock().insert(peer, (Instant::now(), 0));
+    }
+
+    /// `peer` asked for them. Asking often does not put them off, nor bring more.
+    fn owe_if_none(&self, peer: u64) {
+        self.0.lock().entry(peer).or_insert((Instant::now(), 0));
     }
 
     /// The peers whose next beacon is due, counted as sent.
@@ -381,7 +402,7 @@ pub struct CapabilityPartStats {
     /// Per-origin union rebuilds the store has run (decision 7's cost).
     pub union_rebuilds: u64,
     /// This node's own parts signed: eras, revisions and refreshes
-    /// (slice 5; zero with `capability_parts` off).
+    /// (slice 5).
     pub parts_signed: u64,
     /// Eras this node started for its own stream.
     pub eras_started: u64,
@@ -401,9 +422,6 @@ pub struct CapabilityPartStats {
     /// This node's own parts resent in answer to `Want`s (also counted
     /// in `parts_served`).
     pub own_parts_served: u64,
-    /// Whole-set `0x0C00` copies not sent because they do not fit one
-    /// packet (the transition's dual emission sends only those that do).
-    pub legacy_suppressed: u64,
     /// Org-scoped capability parts (slice 11): this node's own owner-stream
     /// parts signed (eras, revisions and refreshes).
     pub org_parts_signed: u64,
@@ -427,9 +445,6 @@ pub struct CapabilityPartStats {
     pub org_open_refused: u64,
     /// Parts envelopes dropped unopened over their session's budget.
     pub org_over_verify_budget: u64,
-    /// Legacy owner envelopes not built because the owner set no longer fits
-    /// one 6,144-byte envelope (the parts carry it).
-    pub org_legacy_suppressed: u64,
     /// Legacy owner envelopes not applied because their provider speaks org
     /// parts (decision 11).
     pub org_legacy_ignored: u64,
@@ -1454,6 +1469,13 @@ impl CapabilityParts {
         self.org.beacons.owe(peer);
     }
 
+    /// `peer` lost track of what this node has, and asks for beacons of it.
+    fn beacons_wanted(&self, peer: u64) {
+        self.beacons.owe_if_none(peer);
+        self.org.beacons.owe_if_none(peer);
+        self.wake();
+    }
+
     /// Forget the own-era marks of every peer `is_peer` no longer names.
     pub(super) fn retain_own_marks(&self, is_peer: impl Fn(u64) -> bool) {
         self.own_marks.lock().retain(|peer, _| is_peer(*peer));
@@ -1504,11 +1526,6 @@ impl CapabilityParts {
             s.parts_sent += parts;
             s.part_bytes_sent += bytes;
         });
-    }
-
-    /// Count a whole-set copy not sent because it is over one packet.
-    pub(super) fn note_legacy_suppressed(&self) {
-        self.count(|s| s.legacy_suppressed += 1);
     }
 
     fn count(&self, bump: impl FnOnce(&mut CapabilityPartStats)) {
@@ -1587,14 +1604,22 @@ impl CapabilityParts {
     /// signature is checked (§3, decision 12).
     #[cfg(test)]
     pub(super) fn admit(&self, from: u64, key: &PartKey, now: Now) -> Admit {
-        self.admit_at(self.verify_budget, from, key, now)
+        self.admit_at(self.verify_budget, from, key, false, now)
     }
 
-    /// [`Self::admit`] with the verification budget of `from`.
-    pub(super) fn admit_at(&self, rate: u32, from: u64, key: &PartKey, now: Now) -> Admit {
+    /// The same with the verification budget of `from`. It is verified `again`
+    /// even if a copy was, for what only this one can tell.
+    pub(super) fn admit_at(
+        &self,
+        rate: u32,
+        from: u64,
+        key: &PartKey,
+        again: bool,
+        now: Now,
+    ) -> Admit {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
-        if inner.dedup.contains(key) {
+        if !again && inner.dedup.contains(key) {
             inner.stats.parts_duplicate += 1;
             return Admit::Duplicate;
         }
@@ -2652,7 +2677,10 @@ impl MeshNode {
         } else {
             STRANGER_VERIFY_BUDGET_PER_SEC
         };
-        if parts.admit_at(rate, from_node, &key, now) != Admit::Verify {
+        // Only a direct copy says who the peer is, and a relayed one may have
+        // been faster.
+        let is_unknown = direct && !ctx.peer_entity_ids.contains_key(&from_node);
+        if parts.admit_at(rate, from_node, &key, is_unknown, now) != Admit::Verify {
             return;
         }
         if entity
@@ -2788,6 +2816,10 @@ impl MeshNode {
                 if origin != ctx.local_node_id && !ctx.carriage.between(origin, from_node) {
                     return;
                 }
+                if origin == ctx.local_node_id && want.target.era == ANY_ERA {
+                    parts.beacons_wanted(from_node);
+                    return;
+                }
                 #[cfg(feature = "webrtc")]
                 let Some(admission) = ctx.peers.get(&from_node).map(|p| p.admission) else {
                     return;
@@ -2832,6 +2864,38 @@ impl MeshNode {
                     vec![Bytes::from(bytes)],
                 );
             }
+        }
+    }
+
+    /// Ask `peer`, whom this node had taken for failed, for beacons of its sets.
+    /// The verdict dropped who it is and what it serves, and if it was only ours
+    /// the peer does not know. A beacon is signed, so it brings back the former,
+    /// and tells what is missing of the latter.
+    pub(super) async fn ask_for_beacons(&self, peer: u64) {
+        let Some(session) = self.peer_session_id(peer) else {
+            return;
+        };
+        let target = RevisionId {
+            origin: peer,
+            scope: net_wire::cap_part::SCOPE_PUBLIC,
+            era: ANY_ERA,
+            revision: 0,
+        };
+        let Ok(want) = Want::new(target, vec![PartRange { first: 0, last: 0 }]) else {
+            return;
+        };
+        let Ok(want) = RepairMessage::Want(want).encode() else {
+            return;
+        };
+        for wait in ASK_AFTER {
+            tokio::time::sleep(wait).await;
+            let is_known = self.peer_entity_id(peer).is_some();
+            if is_known || self.peer_session_id(peer) != Some(session) {
+                return;
+            }
+            let _ = self
+                .send_subprotocol_to_node(peer, SUBPROTOCOL_CAPABILITY_REPAIR, &want)
+                .await;
         }
     }
 
@@ -3053,7 +3117,7 @@ impl MeshNode {
         })
     }
 
-    /// The announce-time check with `capability_parts` on (slice 5): the
+    /// The announce-time check (slice 5): the
     /// set must be expressible as entries, no entry may be larger than a
     /// native receiver buffers ([`ReceiverProfile::NATIVE`]), and the
     /// bodies together must fit a receiver's per-origin store budget
@@ -3114,21 +3178,16 @@ impl MeshNode {
     /// Bring this node's own emitter up to `ann`, the announcement a send
     /// path just validated (slice 5). A new set starts an era, a change
     /// is a revision, an unchanged set a refresh; an older announcement
-    /// than the last synced changes nothing. Called only with
-    /// `capability_parts` on.
+    /// than the last synced changes nothing.
     pub(super) fn sync_own_parts(&self, ann: &CapabilityAnnouncement) {
         let entries = match entries_from_announcement(ann) {
             Ok(entries) => entries,
             Err(e) => {
-                // A set that cannot be entries but fits one packet goes
-                // out as the whole-set copy alone (`check_emission_fits`).
-                // The era of an earlier set is withdrawn: new sessions
-                // and `Want`s get nothing of it, so peers that have not
-                // heard it apply the copy at once; peers that have
-                // ignore the copy until its parts expire (decision 11).
-                tracing::debug!(
+                // An announce refuses such a set (`check_parts_announceable`).
+                // Peers must not go on hearing of an earlier one.
+                tracing::warn!(
                     error = %e,
-                    "capability parts: set not expressible as entries; whole-set copy only"
+                    "capability parts: set not expressible as entries; nothing is announced"
                 );
                 self.capability_parts.own().withdraw();
                 return;
@@ -3255,6 +3314,25 @@ impl MeshNode {
     #[doc(hidden)]
     pub fn drop_org_part_send_for_test(&self, index: usize) {
         self.capability_parts.org().drop_next_send_at(index);
+    }
+
+    /// Test seam (slice 11): the sealed owner-scoped set as a new peer would be
+    /// sent it now, one envelope per part. Empty when a send would be refused.
+    #[doc(hidden)]
+    pub fn org_part_envelopes_for_send_for_test(&self) -> Vec<Bytes> {
+        const NOBODY: u64 = u64::MAX;
+        if self.announcement_bytes_for_send().is_none() {
+            return Vec::new();
+        }
+        let org = self.capability_parts.org();
+        let sends = org.own_for(NOBODY, 0);
+        org.forget_own_marks(NOBODY);
+        sends
+            .into_iter()
+            .map(|send| match send {
+                org::OrgSend::Flood(envelope) | org::OrgSend::Unicast(envelope) => envelope,
+            })
+            .collect()
     }
 
     /// Test seam (slice 11): drop every inbound parts envelope from now on, as

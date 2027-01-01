@@ -341,7 +341,6 @@ async fn tool_watch_overflow_over_the_wire_drops_deltas_and_emits_resync() {
     // cannot accept a new direct handshake).
     let origin = MeshBuilder::new("127.0.0.1:0", &PSK)
         .unwrap()
-        .capability_parts(true)
         .build()
         .await
         .unwrap();

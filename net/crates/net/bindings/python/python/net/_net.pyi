@@ -1101,7 +1101,6 @@ class NetMesh:
         noise_static_key: Optional[bytes] = None,
         enable_sensing: Optional[bool] = None,
         sensing_incarnation_path: Optional[str] = None,
-        capability_parts: Optional[bool] = None,
         peer_store: Optional[str] = None,
         inbound_queue_bytes: Optional[int] = None,
         island_voters: Optional[List[int]] = None,
@@ -1130,8 +1129,8 @@ class NetMesh:
         - ``admission_replay``: the size of the replay guard those calls pass
           through: ``max_entries``, ``max_entries_per_caller``,
           ``owner_reserved_entries``, ``max_entries_per_external_org``,
-          ``fair_share_from_percent``. It remembers each call for about 330 s,
-          so a cap of N admits about N / 330 calls a second, sustained.
+          ``fair_share_from_percent``. A call counts for 30 s, so a cap of N
+          admits about N / 30 calls a second, sustained.
         """
         ...
 

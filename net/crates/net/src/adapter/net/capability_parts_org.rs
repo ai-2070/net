@@ -118,7 +118,6 @@ pub(crate) struct OrgCounters {
     pub(crate) parts_refused: u64,
     pub(crate) open_refused: u64,
     pub(crate) over_verify_budget: u64,
-    pub(crate) legacy_suppressed: u64,
     pub(crate) legacy_ignored: u64,
     pub(crate) records_published: u64,
     pub(crate) streams_retracted: u64,
@@ -148,7 +147,6 @@ impl OrgCounters {
         stats.org_parts_refused = self.parts_refused;
         stats.org_open_refused = self.open_refused;
         stats.org_over_verify_budget = self.over_verify_budget;
-        stats.org_legacy_suppressed = self.legacy_suppressed;
         stats.org_legacy_ignored = self.legacy_ignored;
         stats.org_records_published = self.records_published;
         stats.org_streams_retracted = self.streams_retracted;
@@ -1524,7 +1522,7 @@ impl OrgParts {
 
 impl MeshNode {
     /// Bring this node's org emitter up to `cached`, the emission the send
-    /// seqlock just validated (with `capability_parts` on): its owner-scoped
+    /// seqlock just validated: its owner-scoped
     /// services, sealed under `cached.scoped_authority` and the certificate
     /// `cached.public` carries. No service, authority or certificate
     /// withdraws the org era.

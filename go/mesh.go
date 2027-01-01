@@ -247,9 +247,9 @@ type ProtectedCallLimits struct {
 	MaxActivePerOrg    uint64 `json:"max_active_per_org,omitempty"`    // default 512
 }
 
-// AdmissionReplayLimits is MeshConfig.AdmissionReplay. The guard remembers
-// each call for about 330 s, so a cap of N admits about N / 330 calls a
-// second, sustained. A zero or nil field keeps its default, and NewMeshNode
+// AdmissionReplayLimits is MeshConfig.AdmissionReplay. A call counts towards
+// these limits for 30 s, so a cap of N admits about N / 30 calls a second,
+// sustained. A zero or nil field keeps its default, and NewMeshNode
 // refuses an inconsistent set.
 type AdmissionReplayLimits struct {
 	MaxEntries uint64 `json:"max_entries,omitempty"`
@@ -290,12 +290,6 @@ type MeshConfig struct {
 	// could not accept legacy unsigned peers the way Node and Python can
 	// (SDK audit 2026-10-11).
 	RequireSignedCapabilities *bool `json:"require_signed_capabilities,omitempty"`
-	// CapabilityParts announces this node's capabilities as signed entry
-	// parts (capability parts, slice 6), so a set larger than one packet
-	// can be published. Leave nil for the core default (on since the
-	// transition release; false restores the one-packet announcement). A
-	// pointer so false can be sent explicitly.
-	CapabilityParts *bool `json:"capability_parts,omitempty"`
 
 	// PeerStore is a file in which the node records the peers it dials, to
 	// keep them attached (KeepAttached) and to redial them when a node starts

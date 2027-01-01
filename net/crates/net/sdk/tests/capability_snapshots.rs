@@ -58,9 +58,7 @@ async fn a_partly_received_peer_is_discovered_incomplete_until_its_era_is_whole(
     let origin = Arc::new(
         MeshNode::new(
             origin_kp.clone(),
-            MeshNodeConfig::new(addr, PSK)
-                .with_heartbeat_interval(Duration::from_millis(200))
-                .with_capability_parts(false),
+            MeshNodeConfig::new(addr, PSK).with_heartbeat_interval(Duration::from_millis(200)),
         )
         .await
         .unwrap(),
@@ -157,12 +155,8 @@ async fn a_partly_received_peer_is_discovered_incomplete_until_its_era_is_whole(
 /// bindings surface — not an `Adapter` string.
 #[tokio::test]
 async fn an_announce_over_a_budget_is_the_typed_refusal() {
-    // Parts pinned OFF: this witness checks the one-packet refusal, which
-    // only a node with parts off makes (they are on by default since the
-    // transition release).
     let mesh = MeshBuilder::new("127.0.0.1:0", &PSK)
         .unwrap()
-        .capability_parts(false)
         .build()
         .await
         .unwrap();
@@ -186,23 +180,7 @@ async fn an_announce_over_a_budget_is_the_typed_refusal() {
         Some("too_many_tags")
     );
 
-    // Parts off: one packet is the bound.
+    // Over one packet is not over a budget.
     let wide = CapabilitySet::new().with_metadata("blob", "x".repeat(9_000));
-    let err = mesh
-        .announce_capabilities(wide.clone())
-        .await
-        .expect_err("over one packet");
-    assert_eq!(
-        err.announce_refusal().map(AnnounceRefusal::kind),
-        Some("over_one_packet")
-    );
-
-    // With parts on the same set is announced.
-    let parts = MeshBuilder::new("127.0.0.1:0", &PSK)
-        .unwrap()
-        .capability_parts(true)
-        .build()
-        .await
-        .unwrap();
-    parts.announce_capabilities(wide).await.expect("parts on");
+    mesh.announce_capabilities(wide).await.expect("announced");
 }

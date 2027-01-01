@@ -1094,17 +1094,48 @@ async fn rpc_unserved_service_is_answered_not_found_promptly() {
     assert_eq!(&reply.body[..], b"still here");
 }
 
+/// Give the two a session through a third node, which is returned.
+async fn connect_through_a_relay(a: &Arc<MeshNode>, b: &Arc<MeshNode>) -> Arc<MeshNode> {
+    let relay = build_node().await;
+    let at = relay.local_addr();
+    for node in [&relay, a, b] {
+        node.start();
+    }
+    for node in [a, b] {
+        let there = node.connect_via(at, relay.public_key(), relay.node_id());
+        there.await.expect("the relay is there");
+    }
+    let through = a.connect_via(at, b.public_key(), b.node_id());
+    through.await.expect("the relay passes it on");
+    relay
+}
+
 /// What `calls` small calls in turn cost: `(shared, sent)`, the
 /// acknowledgements of both sides that rode with another packet, and the ones
 /// that took a datagram of their own.
 async fn acknowledgements_of(calls: u64, caller_shares: bool, server_shares: bool) -> (u64, u64) {
+    acknowledgements_on(false, calls, caller_shares, server_shares).await
+}
+
+/// `relayed`: the two have no path but through a third node.
+async fn acknowledgements_on(
+    relayed: bool,
+    calls: u64,
+    caller_shares: bool,
+    server_shares: bool,
+) -> (u64, u64) {
     let node = |shares| async move {
         let cfg = test_config().with_shared_datagrams(shares);
         let node = MeshNode::new(EntityKeypair::generate(), cfg).await;
         Arc::new(node.expect("MeshNode::new"))
     };
     let (caller, server) = (node(caller_shares).await, node(server_shares).await);
-    handshake_pair(&caller, &server).await;
+    let _relay = if relayed {
+        Some(connect_through_a_relay(&caller, &server).await)
+    } else {
+        handshake_pair(&caller, &server).await;
+        None
+    };
     let _serve = server.serve_rpc("echo", Arc::new(EchoHandler)).unwrap();
     for node in [&caller, &server] {
         let announced = node.announce_capabilities(Default::default()).await;
@@ -1152,6 +1183,17 @@ async fn an_acknowledgement_rides_with_the_response() {
     let (shared, sent) = acknowledgements_of(CALLS, true, true).await;
     assert!(shared > CALLS, "{shared} shared, {sent} sent alone");
     assert!(sent < CALLS / 2, "{shared} shared, {sent} sent alone");
+}
+
+/// So it is through a relay, which has two datagrams to pass on and not four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledgement_rides_through_a_relay() {
+    const CALLS: u64 = 300;
+    let (shared, sent) = acknowledgements_on(true, CALLS, true, true).await;
+    assert!(shared > CALLS, "{shared} shared, {sent} sent alone");
+    assert!(sent < CALLS / 2, "{shared} shared, {sent} sent alone");
+    let (shared, _) = acknowledgements_on(true, 50, true, false).await;
+    assert_eq!(shared, 0, "to or from a peer that does not take them");
 }
 
 /// A peer that does not announce it, such as an older version, gets one packet
@@ -1207,6 +1249,88 @@ async fn calls_survive_the_loss_of_shared_datagrams() {
         stats.grant_packets_shared.load(Ordering::Relaxed)
     });
     assert!(shared.iter().all(|&n| n > 0), "{shared:?}");
+}
+
+/// Calls that nobody waits for any more are not delivered, and nothing waits for
+/// them. For a second the server hears nothing, and a call is made every 10 ms
+/// that is given up on after 50. Each used to be sent again until it arrived,
+/// and its CANCEL too, with every later call behind them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_given_up_on_in_an_outage_are_not_made_up_for() {
+    an_outage(true).await;
+}
+
+/// The same for callers that set no deadline, and drop the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nor_are_calls_that_were_dropped() {
+    an_outage(false).await;
+}
+
+async fn an_outage(by_deadline: bool) {
+    const LOST: usize = 100;
+    let (caller, server) = (build_node().await, build_node().await);
+    handshake_pair(&caller, &server).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let handler = CountingHandler {
+        count: count.clone(),
+    };
+    let _serve = server.serve_rpc("count", Arc::new(handler)).unwrap();
+    for node in [&caller, &server] {
+        let announced = node.announce_capabilities(Default::default()).await;
+        announced.expect("announce");
+    }
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let call = |patience_ms| {
+        let (caller, target) = (caller.clone(), server.node_id());
+        let patience = Duration::from_millis(patience_ms);
+        let opts = CallOptions {
+            deadline: by_deadline.then(|| Instant::now() + patience),
+            ..Default::default()
+        };
+        async move {
+            let call = caller.call(target, "count", Bytes::new(), opts);
+            match by_deadline {
+                true => call.await.map_err(|error| error.to_string()),
+                false => (tokio::time::timeout(patience, call).await)
+                    .map_err(|dropped| dropped.to_string())?
+                    .map_err(|error| error.to_string()),
+            }
+        }
+    };
+    for _ in 0..20 {
+        call(5_000).await.expect("call");
+    }
+    let resent = || {
+        let stats = caller.control_plane_stats();
+        stats.retransmit_packets_sent.load(Ordering::Relaxed)
+    };
+
+    server.block_peer(caller.local_addr());
+    let mut lost = Vec::new();
+    for _ in 0..LOST {
+        lost.push(tokio::spawn(call(50)));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for call in lost {
+        let ended = call.await.unwrap();
+        assert!(ended.is_err(), "{ended:?}");
+    }
+    let resent_before = resent();
+    server.unblock_peer(&caller.local_addr());
+    let begun = Instant::now();
+    call(5_000).await.expect("the first call after it");
+    let took = begun.elapsed();
+    for _ in 0..20 {
+        call(5_000).await.expect("call");
+    }
+    let (ran, resent) = (count.load(Ordering::Relaxed), resent() - resent_before);
+    let skips = caller.control_plane_stats();
+    let skips = skips.skip_packets_sent.load(Ordering::Relaxed);
+    println!("answered after {took:?}; {ran} ran, {resent} resent, {skips} skips");
+    // One that is given up on as soon as it is sent may be on its way, and stays.
+    assert!((41..=41 + LOST / 10).contains(&ran), "{ran} calls ran");
+    assert!(resent < LOST as u64 / 5, "{resent} packets sent again");
+    assert!(skips > 0);
 }
 
 /// A call that is lost has nothing behind it by which the server could notice.

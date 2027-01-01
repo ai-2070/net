@@ -96,7 +96,7 @@ async fn same_org_is_private_by_default() {
 
     assert!(
         converged(&mesh, || {
-            mesh.node().announcement_scoped_for_send_for_test().len() == 1
+            mesh.node().org_part_envelopes_for_send_for_test().len() == 1
                 && plaintext_has(&mesh, "nrpc:open")
                 && !plaintext_has(&mesh, "nrpc:internal.reindex")
         })

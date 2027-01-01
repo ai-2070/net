@@ -287,8 +287,12 @@ pub async fn one_at_a_time(
 
 /// Every declared caller of every service in turn, `at_once` calls at a time,
 /// each of those in a task of its own: the car's computers do not wait for each
-/// other to send.
-pub async fn whole_car(car: &Arc<Car>, at_once: usize, calls: usize) -> Result<String, Error> {
+/// other to send. Says how long they took, and how many failed.
+pub async fn whole_car(
+    car: &Arc<Car>,
+    at_once: usize,
+    calls: usize,
+) -> Result<(String, usize), Error> {
     let rights: Arc<Vec<_>> = Arc::new(
         (car.topology.services.values())
             .flat_map(|service| {
@@ -326,7 +330,7 @@ pub async fn whole_car(car: &Arc<Car>, at_once: usize, calls: usize) -> Result<S
         failed += own_failed;
     }
     let rate = calls as f64 / start.elapsed().as_secs_f64();
-    Ok(format!("{busy}, {rate:.0} calls/s, {failed} failed"))
+    Ok((format!("{busy}, {rate:.0} calls/s"), failed))
 }
 
 #[derive(Debug)]

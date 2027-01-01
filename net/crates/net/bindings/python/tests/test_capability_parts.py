@@ -1,8 +1,7 @@
 """Capability parts, slice 6 (CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md).
 
 The Python binding surfaces a discovered set's ``complete`` flag
-(``capabilities_of`` / ``find_capabilities``), the ``capability_parts``
-constructor option, and the typed announce refusal
+(``capabilities_of`` / ``find_capabilities``) and the typed announce refusal
 (``CapabilityAnnounceRefused``, classified by Rust via
 ``announce_refusal_kind``) against the shared fixture.
 """
@@ -44,25 +43,18 @@ def test_other_messages_are_not_refusals() -> None:
 
 
 def test_an_announce_over_a_budget_raises_the_typed_refusal() -> None:
-    off = NetMesh(_port(1), PSK, capability_parts=False)
+    m = NetMesh(_port(1), PSK)
     try:
         with pytest.raises(CapabilityAnnounceRefused) as too_many:
-            off.announce_capabilities({"tags": [f"t{i}" for i in range(8193)]})
+            m.announce_capabilities({"tags": [f"t{i}" for i in range(8193)]})
         assert announce_refusal_kind(str(too_many.value)) == "too_many_tags"
         assert isinstance(too_many.value, RuntimeError), "still a RuntimeError"
 
+        # Over one packet is not over a budget.
         wide = [f"user-tag-{i}-{'x' * 28}" for i in range(300)]
-        with pytest.raises(CapabilityAnnounceRefused) as over_packet:
-            off.announce_capabilities({"tags": wide})
-        assert announce_refusal_kind(str(over_packet.value)) == "over_one_packet"
+        m.announce_capabilities({"tags": wide})
     finally:
-        off.shutdown()
-
-    on = NetMesh(_port(2), PSK, capability_parts=True)
-    try:
-        on.announce_capabilities({"tags": wide})
-    finally:
-        on.shutdown()
+        m.shutdown()
 
 
 def test_snapshots_carry_the_complete_flag() -> None:

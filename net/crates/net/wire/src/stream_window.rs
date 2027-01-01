@@ -56,6 +56,15 @@ pub const SUBPROTOCOL_STREAM_ACK: u16 = 0x0B03;
 /// Subprotocol ID for a receiver → sender [`StreamResetAck`].
 pub const SUBPROTOCOL_STREAM_RESET_ACK: u16 = 0x0B04;
 
+/// Subprotocol ID for a sender → receiver stream skip, which has the form of a
+/// [`StreamReset`]: what lies below `resume_at` and has not arrived will not
+/// come, because nobody wants it any more. The receiver goes on from there, and
+/// nothing has failed: it delivers what it held behind the gaps, and its
+/// readers are not told. The [`StreamWindow`] that names `resume_at` as received
+/// acknowledges it; until then it is repeated. Only for a receiver that
+/// announces `net.reliable.stream_skip@1`.
+pub const SUBPROTOCOL_STREAM_SKIP: u16 = 0x0B05;
+
 /// Fixed wire size of a [`StreamReset`] and a [`StreamResetAck`] in bytes.
 #[cfg_attr(verus_only, verus_verify)]
 pub const STREAM_RESET_SIZE: usize = 16;

@@ -289,18 +289,11 @@ export interface MeshNodeConfig {
    */
   capabilityGcIntervalMs?: number;
   /**
-   * Drop inbound `CapabilityAnnouncement` packets without a
-   * signature. Default: false. Signature *validity* is not yet
-   * enforced end-to-end — this is presence-only policy today.
+   * Drop capability announcements without a signature. Default: true.
+   * One whose signature does not verify is always dropped, whatever this
+   * is set to.
    */
   requireSignedCapabilities?: boolean;
-  /**
-   * Announce this node's capabilities as signed entry parts (capability
-   * parts), so a set larger than one packet can be published. Omitted =
-   * the core default (on since the transition release; `false` restores
-   * the one-packet announcement).
-   */
-  capabilityParts?: boolean;
   /**
    * Pin this node to a specific subnet. Omitted = no restriction
    * (`SubnetId::GLOBAL`). Visibility checks on the publish +
@@ -451,8 +444,8 @@ export interface ProtectedCallLimits {
 }
 
 /**
- * {@link MeshNodeConfig.admissionReplay}. The guard remembers each call for
- * about 330 s, so a cap of N admits about N / 330 calls a second, sustained.
+ * {@link MeshNodeConfig.admissionReplay}. A call counts towards these limits for
+ * 30 s, so a cap of N admits about N / 30 calls a second, sustained.
  * An unset field keeps its default; an inconsistent set fails `create`.
  */
 export interface AdmissionReplayLimits {
@@ -677,7 +670,6 @@ export class MeshNode {
       numShards: config.numShards,
       capabilityGcIntervalMs: config.capabilityGcIntervalMs,
       requireSignedCapabilities: config.requireSignedCapabilities,
-      capabilityParts: config.capabilityParts,
       subnet: config.subnet,
       subnetPolicy: config.subnetPolicy,
       identitySeed: config.identitySeed,

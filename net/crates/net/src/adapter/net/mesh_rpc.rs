@@ -46,17 +46,17 @@ use crate::adapter::net::cortex::rpc::{
     StreamTerminalReason,
 };
 use crate::adapter::net::cortex::{
-    build_trace_headers, encode_request_grant, encode_rpc_route, encode_stream_grant,
-    parse_request_window_initial, peek_request_service, request_wire_size, EventMeta,
-    RpcAsyncResponseEmitter, RpcCancellationToken, RpcClientFold, RpcClientStreamingHandler,
-    RpcContext, RpcDuplexFold, RpcDuplexHandler, RpcHandler, RpcHandlerError, RpcInboundDispatcher,
-    RpcInboundEvent, RpcRequestChunkPayload, RpcRequestGrantEmitter, RpcRequestPayload,
-    RpcResponseEmitter, RpcResponsePayload, RpcServerFold, RpcServerStreamingFold, RpcStatus,
-    RpcStreamingHandler, RpcStreamingRequestFold, StreamItem, TraceContext, DISPATCH_RPC_CANCEL,
-    DISPATCH_RPC_FRAGMENT, DISPATCH_RPC_REQUEST, DISPATCH_RPC_REQUEST_CHUNK,
-    DISPATCH_RPC_REQUEST_GRANT, DISPATCH_RPC_STREAM_GRANT, EVENT_META_SIZE,
-    FLAG_RPC_CLIENT_STREAMING_REQUEST, FLAG_RPC_PROPAGATE_TRACE, FLAG_RPC_REQUEST_END,
-    FLAG_RPC_STREAMING_RESPONSE, HEADER_NRPC_REQUEST_WINDOW_INITIAL,
+    build_trace_headers, decode_rpc_route, encode_request_grant, encode_rpc_route,
+    encode_stream_grant, parse_request_window_initial, peek_request_service, request_wire_size,
+    EventMeta, RpcAsyncResponseEmitter, RpcCancellationToken, RpcClientFold,
+    RpcClientStreamingHandler, RpcContext, RpcDuplexFold, RpcDuplexHandler, RpcHandler,
+    RpcHandlerError, RpcInboundDispatcher, RpcInboundEvent, RpcRequestChunkPayload,
+    RpcRequestGrantEmitter, RpcRequestPayload, RpcResponseEmitter, RpcResponsePayload,
+    RpcServerFold, RpcServerStreamingFold, RpcStatus, RpcStreamingHandler, RpcStreamingRequestFold,
+    StreamItem, TraceContext, DISPATCH_RPC_CANCEL, DISPATCH_RPC_FRAGMENT, DISPATCH_RPC_REQUEST,
+    DISPATCH_RPC_REQUEST_CHUNK, DISPATCH_RPC_REQUEST_GRANT, DISPATCH_RPC_STREAM_GRANT,
+    EVENT_META_SIZE, FLAG_RPC_CLIENT_STREAMING_REQUEST, FLAG_RPC_PROPAGATE_TRACE,
+    FLAG_RPC_REQUEST_END, FLAG_RPC_STREAMING_RESPONSE, HEADER_NRPC_REQUEST_WINDOW_INITIAL,
     HEADER_NRPC_STREAM_WINDOW_INITIAL, MAX_RPC_BODY_LEN, RPC_FRAME_BODY_OFFSET, RPC_ROUTE_V1_SIZE,
 };
 use crate::error::AdapterError;
@@ -4559,22 +4559,71 @@ struct UnaryCallGuard {
     /// CANCEL, `true` is a no-op (still removes the pending
     /// entry).
     completed: bool,
+    /// Set while the REQUEST is out and unanswered: the session and stream it
+    /// went out on, and the REQUEST.
+    unanswered: Option<(u64, u64, Bytes)>,
 }
 
 impl Drop for UnaryCallGuard {
     fn drop(&mut self) {
         self.pending.cancel(self.call_id);
-        if !self.completed {
-            spawn_cancel_publish(
-                Arc::clone(&self.mesh),
-                self.target_node_id,
-                self.request_channel.clone(),
-                self.self_origin,
-                self.call_id,
-            );
+        // A REQUEST that got lost is not sent again. It would be until it
+        // arrives, with every later call waiting behind it. If it did arrive,
+        // its CANCEL follows as soon as that is known.
+        if let Some((session, stream, request)) = self.unanswered.take() {
+            let channel = ChannelId::new(self.request_channel.clone()).hash();
+            let cancel = cancel_frame(self.self_origin, self.call_id, channel);
+            let target = self.target_node_id;
+            if (self.mesh).withdraw_sent(target, session, stream, &request, cancel) {
+                return;
+            }
+        }
+        if self.completed {
+            return;
+        }
+        spawn_cancel_publish(
+            Arc::clone(&self.mesh),
+            self.target_node_id,
+            self.request_channel.clone(),
+            self.self_origin,
+            self.call_id,
+        );
+    }
+}
+
+/// OA2-E0.2: CANCEL is meta-only (no frame payload) — the RpcRouteV1
+/// discriminator still rides so ingress selects the exact request dispatcher,
+/// never a bucket-colliding sibling.
+fn cancel_frame(self_origin: u64, call_id: u64, request_channel: ChannelHash) -> Bytes {
+    let meta = EventMeta::new(DISPATCH_RPC_CANCEL, 0, self_origin, call_id, 0);
+    let mut buf = meta.to_bytes().to_vec();
+    encode_rpc_route(&mut buf, request_channel);
+    Bytes::from(buf)
+}
+
+impl MeshNode {
+    /// Publish these CANCELs of one service, as many to a packet as fit
+    /// everywhere. Best-effort, as each alone is.
+    pub(super) async fn publish_cancels(&self, target: u64, stream_id: u64, cancels: &[Bytes]) {
+        const MOST: usize = 1_024 / (net_wire::protocol::EventFrame::LEN_SIZE + CANCEL_BYTES);
+        let Some(channel) = cancels.first().and_then(|first| decode_rpc_route(first)) else {
+            return;
+        };
+        for some in cancels.chunks(MOST) {
+            let sent = self.publish_to_peer(target, channel, stream_id, true, some);
+            if let Err(e) = sent.await {
+                tracing::debug!(
+                    target_node = format!("{target:#x}"),
+                    error = %e,
+                    "rpc CANCEL of lost requests: publish failed",
+                );
+            }
         }
     }
 }
+
+/// The size of a [`cancel_frame`].
+const CANCEL_BYTES: usize = EVENT_META_SIZE + RPC_ROUTE_V1_SIZE;
 
 // ============================================================================
 // Streaming/duplex observer-fire bookkeeping.
@@ -6167,16 +6216,10 @@ fn spawn_cancel_publish(
         return;
     };
     handle.spawn(async move {
-        let meta = EventMeta::new(DISPATCH_RPC_CANCEL, 0, self_origin, call_id, 0);
         let request_channel_id = ChannelId::new(request_channel);
         let request_channel_hash = request_channel_id.hash();
         let stream_id = MeshNode::publish_stream_id(&request_channel_id);
-        // OA2-E0.2: CANCEL is meta-only (no frame payload) — the
-        // RpcRouteV1 discriminator still rides so ingress selects the
-        // exact request dispatcher, never a bucket-colliding sibling.
-        let mut buf = meta.to_bytes().to_vec();
-        encode_rpc_route(&mut buf, request_channel_hash);
-        let payload = Bytes::from(buf);
+        let payload = cancel_frame(self_origin, call_id, request_channel_hash);
         // Best-effort by design (the peer's keep-alive expiry is the
         // backstop), but a swallowed failure is invisible: say so at
         // debug level, so a loser that never got its CANCEL can be
@@ -9767,6 +9810,7 @@ impl MeshNode {
             self_origin,
             call_id,
             completed: false,
+            unanswered: None,
         };
 
         let meta = EventMeta::new(DISPATCH_RPC_REQUEST, 0, self_origin, call_id, 0);
@@ -9860,6 +9904,7 @@ impl MeshNode {
             return Err(err);
         }
         relay.sent(self);
+        guard.unanswered = Some((expected_session, route.request_stream_id, payload_bytes));
 
         // From here on, the REQUEST is in flight on the server. The
         // `UnaryCallGuard` installed right after `register_large` covers
@@ -9936,6 +9981,10 @@ impl MeshNode {
         let resp = match outcome {
             Ok(Ok(resp)) => {
                 guard.completed = true;
+                // Unless those are not the server's words: it has gone quiet.
+                if resp.status.is_ok() || connection_lost(&resp).is_none() {
+                    guard.unanswered = None;
+                }
                 resp
             }
             Ok(Err(_recv_err)) => {
@@ -9962,7 +10011,8 @@ impl MeshNode {
             }
             Err(_elapsed) => {
                 // Timeout: leave `completed=false` so Drop emits
-                // CANCEL automatically; surface Timeout to caller.
+                // CANCEL automatically, or withdraws a REQUEST that got
+                // lost; surface Timeout to caller.
                 //
                 // `elapsed_ms` is the whole call, from entry — the span
                 // the deadline bounds and the one the observer reports

@@ -16,13 +16,12 @@ install time.
 
 ### Changed
 
-- **Capability parts are on by default** (the transition release). A
-  node announces its capabilities as signed entry parts, so a set larger
-  than one packet is announced instead of refused, and still sends the
-  whole-set announcement beside them while it fits one packet. Pass
-  `capabilityParts: false` for the one-packet announcement of earlier
-  releases (refused when it does not fit). The next breaking release
-  removes the whole-set form.
+- **Capabilities are announced as signed entry parts only.** A set larger
+  than one packet is announced instead of refused. The whole-set
+  announcement is no longer sent beside the parts, so a node older than 0.48
+  does not discover this one; this one still discovers it. `capabilityParts`
+  on `MeshNodeConfig` is gone, as there is nothing left to choose. A metadata
+  key over 255 bytes is now always refused (`not_entries`).
 
 - **`EventStream.stop()` takes effect at once.** It used to be checked only
   before each poll, so the rest of a fetched batch, and the whole response of
@@ -93,15 +92,11 @@ install time.
   a peer whose entry has not arrived. `snapshotMatches` / `filterSnapshots`
   admit only `'true'` and never a peer with no snapshot (the eligibility
   floor). Pinned by `tests/cross_lang_capability/predicate_eval_partial.json`.
-- **`capabilityParts`** on `MeshNodeConfig`: announce as signed entry parts,
-  so a set larger than one packet can be published (on by default; see
-  above).
 
 ### Changed
 
 - **A refused announce throws the typed refusal.** `announceCapabilities`
-  on a set over a budget (the tag caps, one packet with capability parts
-  off, or an entry / the per-origin budget with them on) now throws an
+  on a set over a budget (the tag caps, an entry, or the per-origin budget) now throws an
   `Error` whose message is `announce_refused:<kind>: <message>` instead of
   `capability: connection error: …`; `announceRefusalKind(err)` returns the
   kind (`too_many_tags`, `tag_too_long`, `too_many_blob_heat_tags`,

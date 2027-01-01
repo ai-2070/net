@@ -3,9 +3,8 @@ package net
 // Capability parts, slice 6
 // (docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md):
 // the typed announce refusal (NET_ERR_CAPABILITY_REFUSED, -138, in place of
-// the catch-all NET_ERR_CAPABILITY for a refused set), the
-// MeshConfig.CapabilityParts knob, and capability snapshots carrying the
-// Complete flag.
+// the catch-all NET_ERR_CAPABILITY for a refused set), and capability
+// snapshots carrying the Complete flag.
 
 import (
 	"encoding/json"
@@ -60,12 +59,11 @@ func TestCapabilityRefusalFixtureIsReadable(t *testing.T) {
 	}
 }
 
-func newCapsMesh(t *testing.T, parts bool) *MeshNode {
+func newCapsMesh(t *testing.T) *MeshNode {
 	t.Helper()
 	m, err := NewMeshNode(MeshConfig{
-		BindAddr:        reserveLocalUDPPort(t),
-		PskHex:          meshPsk,
-		CapabilityParts: &parts,
+		BindAddr: reserveLocalUDPPort(t),
+		PskHex:   meshPsk,
 	})
 	if err != nil {
 		t.Fatalf("new mesh: %v", err)
@@ -73,7 +71,7 @@ func newCapsMesh(t *testing.T, parts bool) *MeshNode {
 	return m
 }
 
-func TestAnnounceRefusalIsTypedAndCapabilityPartsReachesTheConfig(t *testing.T) {
+func TestAnnounceRefusalIsTyped(t *testing.T) {
 	tooMany := make([]string, 8193)
 	for i := range tooMany {
 		tooMany[i] = fmt.Sprintf("t%d", i)
@@ -83,24 +81,18 @@ func TestAnnounceRefusalIsTypedAndCapabilityPartsReachesTheConfig(t *testing.T) 
 		wide[i] = fmt.Sprintf("user-tag-%04d-%s", i, strings.Repeat("x", 24))
 	}
 
-	off := newCapsMesh(t, false)
-	defer off.Shutdown()
-	if err := off.AnnounceCapabilities(CapabilitySet{Tags: tooMany}); !errors.Is(err, ErrCapabilityRefused) {
+	m := newCapsMesh(t)
+	defer m.Shutdown()
+	if err := m.AnnounceCapabilities(CapabilitySet{Tags: tooMany}); !errors.Is(err, ErrCapabilityRefused) {
 		t.Fatalf("over the tag cap: got %v, want ErrCapabilityRefused", err)
 	}
-	if err := off.AnnounceCapabilities(CapabilitySet{Tags: wide}); !errors.Is(err, ErrCapabilityRefused) {
-		t.Fatalf("over one packet with parts off: got %v, want ErrCapabilityRefused", err)
-	}
-
-	on := newCapsMesh(t, true)
-	defer on.Shutdown()
-	if err := on.AnnounceCapabilities(CapabilitySet{Tags: wide}); err != nil {
-		t.Fatalf("with CapabilityParts the same set goes out as parts: %v", err)
+	if err := m.AnnounceCapabilities(CapabilitySet{Tags: wide}); err != nil {
+		t.Fatalf("a set over one packet is announced: %v", err)
 	}
 }
 
 func TestCapabilitySnapshotsCarryComplete(t *testing.T) {
-	m := newCapsMesh(t, false)
+	m := newCapsMesh(t)
 	defer m.Shutdown()
 	if err := m.AnnounceCapabilities(CapabilitySet{Tags: []string{"role-a"}}); err != nil {
 		t.Fatalf("announce: %v", err)

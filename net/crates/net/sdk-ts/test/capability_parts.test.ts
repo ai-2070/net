@@ -22,8 +22,8 @@ afterEach(async () => {
   }
 });
 
-async function node(capabilityParts?: boolean): Promise<MeshNode> {
-  const n = await MeshNode.create({ bindAddr: '127.0.0.1:0', psk: PSK, capabilityParts });
+async function node(): Promise<MeshNode> {
+  const n = await MeshNode.create({ bindAddr: '127.0.0.1:0', psk: PSK });
   nodes.push(n);
   return n;
 }
@@ -60,19 +60,15 @@ describe('announce refusal (cross-binding fixture)', () => {
 });
 
 describe('capability parts on a live node', () => {
-  it('an announce over a budget throws the typed refusal; capabilityParts is forwarded', async () => {
-    const off = await node(false);
+  it('an announce over a budget throws the typed refusal; one over a packet does not', async () => {
+    const n = await node();
     const tooMany = Array.from({ length: 8193 }, (_, i) => `t${i}`);
-    const e1 = await refusalOf(off.announceCapabilities({ tags: tooMany }));
+    const e1 = await refusalOf(n.announceCapabilities({ tags: tooMany }));
     expect(announceRefusalKind(e1)).toBe('too_many_tags');
     expect((e1 as Error).message.startsWith('announce_refused:too_many_tags: ')).toBe(true);
 
     const wide = Array.from({ length: 300 }, (_, i) => `user-tag-${i}-${'x'.repeat(28)}`);
-    const e2 = await refusalOf(off.announceCapabilities({ tags: wide }));
-    expect(announceRefusalKind(e2)).toBe('over_one_packet');
-
-    const on = await node(true);
-    await on.announceCapabilities({ tags: wide });
+    await n.announceCapabilities({ tags: wide });
   });
 
   it('snapshots carry the complete flag', async () => {

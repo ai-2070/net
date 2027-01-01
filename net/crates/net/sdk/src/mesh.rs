@@ -268,8 +268,6 @@ pub struct MeshBuilder {
     #[cfg(feature = "port-mapping")]
     try_port_mapping: bool,
     announce_noise_key: bool,
-    /// `None` keeps the core's default.
-    capability_parts: Option<bool>,
     inbound_queue_bytes: Option<usize>,
     max_datagram_bytes: Option<usize>,
     find_datagram_size: Option<bool>,
@@ -321,7 +319,6 @@ impl MeshBuilder {
             #[cfg(feature = "port-mapping")]
             try_port_mapping: false,
             announce_noise_key: false,
-            capability_parts: None,
             inbound_queue_bytes: None,
             max_datagram_bytes: None,
             find_datagram_size: None,
@@ -597,18 +594,6 @@ impl MeshBuilder {
         self
     }
 
-    /// Announce this node's capabilities as signed entry parts, so a set
-    /// larger than one packet (many tools, inline schemas, hundreds of
-    /// services) reaches peers instead of being refused. On by default
-    /// (the transition release); the whole-set announcement still goes out
-    /// beside the parts while it fits one packet, for peers that predate
-    /// parts. `false` restores the one-packet announcement, refused when it
-    /// does not fit. See `MeshNodeConfig::capability_parts`.
-    pub fn capability_parts(mut self, enable: bool) -> Self {
-        self.capability_parts = Some(enable);
-        self
-    }
-
     /// The most event bytes held for [`Mesh::recv`] and
     /// [`Mesh::recv_shard`]. Past it, a reliable event waits with its
     /// sender, which sends it again, and a fire-and-forget one is dropped.
@@ -684,13 +669,15 @@ impl MeshBuilder {
     }
 
     /// Size the replay guard that protected (org-admitted) calls to this node
-    /// pass through. It remembers each call for about 330 s, so a cap of N
-    /// admits about N / 330 calls a second, sustained.
+    /// pass through. A call counts for 30 s, so a cap of N admits about N / 30
+    /// calls a second, sustained. It is refused if it comes again for as long
+    /// as its proof is good, whatever the cap.
     ///
-    /// The defaults allow ~3,100 a second to the node, for up to ~300 MiB.
+    /// The defaults allow ~17,000 a second to the node, which takes ~500 MiB.
+    /// 3,000 a second take ~60 MiB.
     /// One caller on a quiet node may use half of that (an external
-    /// organization, ~1,200 a second); once the guard is that full, each
-    /// caller and each external organization is held to ~200. Set
+    /// organization, ~6,500 a second); once the guard is that full, each
+    /// caller and each external organization is held to ~1,100. Set
     /// `fair_share_from_percent` to 0 to hold them to it always. An invalid
     /// config fails [`Self::build`].
     pub fn admission_replay(mut self, config: AdmissionReplayConfig) -> Self {
@@ -849,9 +836,6 @@ impl MeshBuilder {
         }
         if self.announce_noise_key {
             config = config.with_announce_noise_key(true);
-        }
-        if let Some(enable) = self.capability_parts {
-            config = config.with_capability_parts(enable);
         }
         if let Some(bytes) = self.inbound_queue_bytes {
             config = config.with_inbound_queue_bytes(bytes);
@@ -2010,11 +1994,10 @@ impl Mesh {
     /// `node_id`'s capability set as this node has discovered it, with
     /// its `complete` flag, or `None` when nothing is known of it.
     ///
-    /// `complete` is `false` only for a peer announcing as capability
-    /// parts ([`crate::MeshBuilder::capability_parts`]) whose current
-    /// era has not fully arrived: the set holds what has landed, and an
-    /// absence in it is not yet evidence. A whole-set announcement, and
-    /// this node's own set, is always complete. Evaluate predicates over
+    /// `complete` is `false` while a peer's current era has not fully
+    /// arrived: the set holds what has landed, and an absence in it is not
+    /// yet evidence. The whole-set announcement of a node older than 0.48,
+    /// and this node's own set, is always complete. Evaluate predicates over
     /// it with
     /// [`Predicate::evaluate_partial`](crate::capabilities::predicate::Predicate::evaluate_partial),
     /// passing the flag, so a negated predicate waits for completeness.

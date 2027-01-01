@@ -4380,8 +4380,7 @@ impl CallLimits {
     /// The defaults: 4096 / 256 / 512, 30 s verification deadline. The Q1
     /// initial per-caller ceiling was 64, which a caller with a 100 ms handler
     /// met at 640 calls a second. 256 is a sixteenth of the node, the share the
-    /// replay guard gives a caller, and at that handler time leaves the replay
-    /// guard the limit (~1,600 a second). Two callers can now fill their
+    /// replay guard gives a caller, and at that handler time allows 2,560. Two callers can now fill their
     /// organization's 512.
     pub const fn q1_defaults() -> Self {
         Self {
@@ -5277,8 +5276,8 @@ pub struct ProtectedCallRegistry {
     /// The grant-revocation feed, held beside the raise feed and replaced
     /// with it.
     grant_subscription: Mutex<Option<RaiseSubscription>>,
-    /// Test and fixture builds only: it keeps one entry per completed call
-    /// and is never pruned, so a production node must not carry it.
+    /// Test and fixture builds only: it keeps one entry per completed call,
+    /// of the last 100,000 at most.
     #[cfg(any(test, feature = "fixtures"))]
     removals: Mutex<HashMap<(ProtectedCallKey, u64), usize>>,
 }
@@ -6199,11 +6198,14 @@ impl ProtectedCallRegistry {
         self.bytes.wake_call(key, incarnation);
         #[cfg(any(test, feature = "fixtures"))]
         {
-            *self
-                .removals
-                .lock()
-                .entry((key.clone(), incarnation))
-                .or_insert(0) += 1;
+            // A test asks right after the call. The `vehicle` example is a
+            // fixture build too, and makes twelve thousand calls a second.
+            const MOST_REMOVALS: usize = 100_000;
+            let mut removals = self.removals.lock();
+            if removals.len() >= MOST_REMOVALS {
+                removals.clear();
+            }
+            *removals.entry((key.clone(), incarnation)).or_insert(0) += 1;
         }
         true
     }
@@ -9917,6 +9919,8 @@ struct CallStreams {
     reply: u64,
     /// `None` when there was no session to send on.
     session: Option<u64>,
+    /// Whether the node was found quiet before, while this call waited.
+    was_quiet: bool,
 }
 
 /// How many entries of ended calls [`RpcClientPending::streams`] may keep
@@ -9956,6 +9960,7 @@ impl RpcClientPending {
                 request,
                 reply,
                 session,
+                was_quiet: false,
             },
         );
     }
@@ -9980,7 +9985,9 @@ impl RpcClientPending {
         self.senders.iter().map(|entry| entry.value().0).collect()
     }
 
-    /// End every call to a node that `is_quiet`.
+    /// End every call to a node that `is_quiet`, and was the time before. A call
+    /// made since then is not to be blamed for a silence that began before it:
+    /// the node may be back, and have had no time to say so.
     pub(crate) fn fail_quiet(&self, is_quiet: impl Fn(u64) -> bool) {
         // Collected first: `is_quiet` reads the peer table, which must not
         // happen under a shard lock of this map.
@@ -9989,7 +9996,12 @@ impl RpcClientPending {
             let Some(node) = self.senders.get(&call_id).map(|entry| entry.value().0) else {
                 continue;
             };
-            if is_quiet(node) {
+            if !is_quiet(node) {
+                continue;
+            }
+            let was_quiet = (self.streams.get_mut(&call_id))
+                .is_none_or(|mut call| std::mem::replace(&mut call.was_quiet, true));
+            if was_quiet {
                 self.lose(call_id, node, "the provider stopped answering");
             }
         }
@@ -14233,6 +14245,28 @@ mod tests {
         assert!(sending.get().is_some_and(is_connection_lost));
         assert!(is_connection_lost(&upload.try_recv().expect("terminal")));
         assert_eq!(pending.retained_for_test(), (0, 0));
+    }
+
+    /// A silence ends the calls that waited through a check of it, and not one
+    /// that was made since.
+    #[test]
+    fn a_call_is_not_ended_for_a_silence_before_it() {
+        const PROVIDER: u64 = 0x42;
+        let pending = RpcClientPending::new();
+        let mut earlier = pending.register_streaming(1, PROVIDER);
+        pending.bind_streams(1, 10, 11, Some(1));
+        pending.fail_quiet(|_| true);
+        assert!(earlier.try_recv().is_err(), "it has only been found quiet");
+
+        let mut later = pending.register_streaming(2, PROVIDER);
+        pending.bind_streams(2, 10, 11, Some(1));
+        pending.fail_quiet(|_| true);
+        assert!(matches!(
+            earlier.try_recv(),
+            Ok(StreamItem::Error(resp)) if is_connection_lost(&resp)
+        ));
+        pending.fail_quiet(|_| false);
+        assert!(later.try_recv().is_err(), "the provider answers again");
     }
 
     /// A public call ends when its caller's session does, or when the caller

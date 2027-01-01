@@ -1496,15 +1496,10 @@ mod mesh_bindings {
         /// `start()` so a restarted node never advertises itself before it
         /// can serve.
         pub peer_store: Option<String>,
-        /// Drop inbound `CapabilityAnnouncement` packets without a
-        /// signature. Default: false. Signature *validity* is not
-        /// yet enforced; this is presence-only policy today.
+        /// Drop capability announcements without a signature. Default:
+        /// true. One whose signature does not verify is always dropped,
+        /// whatever this is set to.
         pub require_signed_capabilities: Option<bool>,
-        /// Announce this node's capabilities as signed entry parts
-        /// (capability parts), so a set larger than one packet can be
-        /// published. Unset = the core default (on since the transition
-        /// release; `false` restores the one-packet announcement).
-        pub capability_parts: Option<bool>,
         /// The most event bytes held for the receive calls. Past it, a
         /// reliable event waits with its sender, which sends it again, and
         /// a fire-and-forget one is dropped. Default 64 MiB; must be
@@ -1517,9 +1512,9 @@ mod mesh_bindings {
         /// How many protected (org-admitted) calls to this node may be
         /// active at once. A call holds its slot until its handler returns.
         pub protected_call_limits: Option<ProtectedCallLimitsJs>,
-        /// The size of the replay guard protected calls pass through. It
-        /// remembers each call for about 330 s, so a cap of N admits about
-        /// N / 330 calls a second, sustained.
+        /// The size of the replay guard protected calls pass through. A call
+        /// counts for 30 s, so a cap of N admits about N / 30 calls a second,
+        /// sustained.
         pub admission_replay: Option<AdmissionReplayJs>,
         /// Pin this node to a specific subnet. Defaults to
         /// `SubnetId::GLOBAL` (no restriction). Visibility checks on
@@ -2012,9 +2007,6 @@ mod mesh_bindings {
             }
             if let Some(b) = options.require_signed_capabilities {
                 config = config.with_require_signed_capabilities(b);
-            }
-            if let Some(b) = options.capability_parts {
-                config = config.with_capability_parts(b);
             }
             if let Some(bytes) = options.inbound_queue_bytes {
                 // With 0 the node would drop everything sent to it.

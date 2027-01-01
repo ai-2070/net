@@ -1042,7 +1042,7 @@ fn no_control_plane_implementation_touches_the_data_path() {
             "stream_send",
             "open_stream",
             "send_subprotocol",
-            "announce_to_peer",
+            "announce_capabilities",
             "RtcLeafTransport",
             "LeafSession",
             "complete_handshake",

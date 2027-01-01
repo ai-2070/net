@@ -4,6 +4,7 @@
 //! exactly as in production.
 
 use super::*;
+use crate::announce::SUBPROTOCOL_CAPABILITY_ANN;
 use crate::cap_parts::{
     canonical_json, LEAF_MAX_ENTRY_BYTES, PART_VERIFY_BUDGET_PER_SEC, REPAIR_QUIET_MS,
 };
@@ -84,10 +85,9 @@ fn entry_events(node: &mut LeafNode) -> Vec<(String, String, EntryChangeKind)> {
         .collect()
 }
 
-/// A leaf announces as signed parts — parts first, then the whole-set
-/// copy that fits one packet — and the peer leaf materializes its
-/// entries: discovery, its Noise key, `complete`, one event per entry.
-/// Its `0x0C00` copy is then not applied (decision 11).
+/// A leaf announces as signed parts, and nothing else, and the peer leaf
+/// materializes its entries: discovery, its Noise key, `complete`, one
+/// event per entry.
 #[test]
 fn a_leaf_announces_as_parts_and_its_peer_materializes_the_entries() {
     let (mut a, mut b) = pair();
@@ -96,13 +96,8 @@ fn a_leaf_announces_as_parts_and_its_peer_materializes_the_entries() {
         .announce_capabilities(bid, &["chat".to_string(), "region:eu".to_string()])
         .expect("announce");
     assert!(matches!(report.emitted, Emitted::Era { parts: 1, .. }));
-    assert!(report.legacy_sent, "a small set also goes out whole");
     let ids = pump(&mut a, &mut b);
-    assert_eq!(
-        ids,
-        [SUBPROTOCOL_CAPABILITY_PART, SUBPROTOCOL_CAPABILITY_ANN],
-        "parts first, then the whole-set copy"
-    );
+    assert_eq!(ids, [SUBPROTOCOL_CAPABILITY_PART]);
 
     assert!(b.capability_parts().speaks_parts(aid));
     let held = b.announcement_for(aid).expect("discoverable");
@@ -136,12 +131,6 @@ fn a_leaf_announces_as_parts_and_its_peer_materializes_the_entries() {
         e,
         LeafEvent::CapabilityCompleteness { complete: true, node_id, .. } if *node_id == aid
     )));
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, LeafEvent::Announcement(_))),
-        "the whole-set copy of an origin that speaks parts is not applied"
-    );
     assert_eq!(b.query("region:eu").matches("\"complete\":true").count(), 1);
 }
 
@@ -219,13 +208,10 @@ fn a_follower_join_is_one_diff() {
 }
 
 /// A union over one packet — refused outright before slice 7 (slice 0,
-/// gap 1) — now goes out as parts alone: no `0x0C00` copy, and the
-/// peer sees every follower's capability.
-///
-/// Inverse: send the whole-set copy whatever its size — the send
-/// refuses the over-packet document and `announce_capabilities` fails.
+/// gap 1) — goes out as parts, and the peer sees every follower's
+/// capability.
 #[test]
-fn a_union_over_one_packet_goes_out_as_parts_alone() {
+fn a_union_over_one_packet_goes_out_as_parts() {
     let (mut a, mut b) = pair();
     let (aid, bid) = (a.node_id(), b.node_id());
     let mut registry = FollowerRegistry::new();
@@ -249,7 +235,6 @@ fn a_union_over_one_packet_goes_out_as_parts_alone() {
         "the premise: a union no single packet can carry"
     );
     let report = a.announce_capabilities(bid, &union).expect("announced");
-    assert!(!report.legacy_sent, "the whole-set copy does not fit");
     assert!(report.parts_sent > 1, "{report:?}");
     let ids = pump(&mut a, &mut b);
     assert_eq!(count(&ids, SUBPROTOCOL_CAPABILITY_ANN), 0, "{ids:?}");
@@ -287,7 +272,7 @@ fn a_lost_part_costs_one_want_and_the_leaf_answers_it() {
         b.on_datagram(aid, packet.packet, start);
     }
     assert!(!b.capability_parts().is_complete(aid));
-    pump(&mut b, &mut a); // the stream acks of the whole-set copy
+    pump(&mut b, &mut a);
 
     b.tick(start + Duration::from_millis(REPAIR_QUIET_MS - 100));
     assert_eq!(
@@ -702,14 +687,14 @@ fn link(a: &mut LeafNode, b: &mut LeafNode) {
     b.drain_events();
 }
 
-/// A union no single packet carries: parts are its only form.
+/// A union no single packet carries.
 fn union_over_one_packet() -> Vec<String> {
     let union: Vec<String> = (0..40)
         .map(|i| format!("group-{}.capability-{i:02}.{}", i % 8, "x".repeat(200)))
         .collect();
     assert!(
         union.iter().map(String::len).sum::<usize>() > announce::MAX_ANNOUNCEMENT_WIRE_BYTES,
-        "the premise: no whole-set copy goes out"
+        "the premise"
     );
     union
 }
@@ -717,8 +702,7 @@ fn union_over_one_packet() -> Vec<String> {
 /// Review of #1615: a leaf announcing to a SECOND peer — another anchor,
 /// or the same one over a new session after a reconnect — with the same
 /// set sends it the whole era. The emitter's shared broadcast cursor gave
-/// it nothing (the set unchanged, and no whole-set copy for a set over
-/// one packet), so the new peer had no era to repair from until the next
+/// it nothing (the set unchanged), so the new peer had no era to repair from until the next
 /// keep-alive.
 ///
 /// The expiry is wall-clock SECONDS, so a re-announcement of the same set
@@ -753,7 +737,6 @@ fn every_peer_and_every_new_session_gets_the_whole_era() {
 
     let first = a.announce_capabilities(bid, &union).expect("to b");
     assert!(matches!(first.emitted, Emitted::Era { .. }), "{first:?}");
-    assert!(!first.legacy_sent);
     let era_parts = first.parts_sent;
     assert!(era_parts > 1, "{first:?}");
     let ids = pump(&mut a, &mut b);

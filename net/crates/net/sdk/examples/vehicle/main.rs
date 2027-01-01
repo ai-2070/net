@@ -25,7 +25,7 @@
 //! It starts the car, tries every unit against every service, races several
 //! units for the brakes, and measures calls and then the car as it drives. With
 //! `--driving` it does only the last, beside everything or only what is named:
-//! `nothing`, `cameras`, `update` or `flood`. What is known about the real car
+//! `nothing`, `cameras`, `update` or `flood`. It fails if a call does. What is known about the real car
 //! and what is assumed is in `g90.json` and `w214.json`; the plan is
 //! `docs/internal/plans/VEHICLE_TESTBED_PLAN.md`.
 
@@ -186,8 +186,9 @@ async fn run() -> Result<(), Error> {
             wrong => Err(format!("{wrong} wrong").into()),
         };
     }
+    let mut failed = 0;
     if !std::env::args().any(|arg| arg == "--driving") {
-        calls_and_race(&car, profile, seed, calls).await?;
+        failed += calls_and_race(&car, profile, seed, calls).await?;
     }
     println!("driving, every sensor read at its own rate");
     let time = std::time::Duration::from_secs(seconds);
@@ -199,17 +200,24 @@ async fn run() -> Result<(), Error> {
     for beside in beside {
         let driven = loads::drive(&car, profile, beside, time).await?;
         println!("  beside {beside:?}\n    {driven}");
+        failed += driven.failed();
     }
-    Ok(())
+    match failed {
+        0 => Ok(()),
+        failed => Err(format!("{failed} calls failed or were answered wrong").into()),
+    }
 }
 
+/// How many calls failed, or had another answer than the topology says.
 async fn calls_and_race(
     car: &std::sync::Arc<Car>,
     profile: &runs::Profile,
     seed: u64,
     calls: usize,
-) -> Result<(), Error> {
-    println!("call matrix\n  {}", runs::matrix(car).await);
+) -> Result<usize, Error> {
+    let matrix = runs::matrix(car).await;
+    let mut all_failed = matrix.wrong.len();
+    println!("call matrix\n  {matrix}");
     for (gap, why) in &car.topology.known_gaps {
         println!("  known gap, {gap}: {why}");
     }
@@ -232,8 +240,9 @@ async fn calls_and_race(
         println!("  one at a time, {what:<16}: {times}");
     }
     for at_once in [10, 100] {
-        let busy = runs::whole_car(car, at_once, calls).await?;
-        println!("  whole car, {at_once:>3} at once: {busy}");
+        let (busy, failed) = runs::whole_car(car, at_once, calls).await?;
+        println!("  whole car, {at_once:>3} at once: {busy}, {failed} failed");
+        all_failed += failed;
     }
-    Ok(())
+    Ok(all_failed)
 }

@@ -32,7 +32,7 @@ The space is 16 bits — 65,536 IDs. The substrate has carved out the first `0x2
 | `0x0B01`           | Stream NACK — reliable-stream retransmit signaling         |
 | `0x0B02`           | Stream RESET — reliable-stream hard-failure signal         |
 | `0x0B03`           | Stream ACK — SACK-range acknowledgements for retransmit pruning |
-| `0x0C00`           | Capability announcement                                    |
+| `0x0C00`           | Capability announcement of a node older than 0.48; received, no longer sent |
 | `0x0C01`           | Route withdrawal — poison-reverse; a node floods "destination unreachable *via me*" on peer failure (0.32) |
 | `0x0C02`           | Sensing interest — capability-sensing interest registration; never emitted unless `enable_sensing_coalescing` is on (0.33) |
 | `0x0C03`           | Readiness attestation — the provider-signed reply to a sensing interest; same flag gate as `0x0C02` (0.33) |

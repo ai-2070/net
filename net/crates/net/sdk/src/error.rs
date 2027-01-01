@@ -154,8 +154,7 @@ pub enum SdkError {
     /// An announce — or a service registration that would change what
     /// the next announce publishes — refused the capability set it was
     /// given, and nothing was changed. Not retryable as is: the set must
-    /// shrink (or, for an over-one-packet set, go out as capability
-    /// parts, [`crate::MeshBuilder::capability_parts`]).
+    /// shrink.
     ///
     /// [`net::error::AnnounceRefusal::kind`] is the stable
     /// classification, and [`net::error::AnnounceRefusal::to_wire`] the

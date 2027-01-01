@@ -35,10 +35,13 @@
 //! entries, new admissions DENY with [`ReplayOutcome::CapacityExhausted`]
 //! and bump a metric rather than evicting a live guard.
 //!
-//! The caps are therefore RATE limits. An entry lives for the proof's
-//! remaining life plus the 300 s skew ceiling, about 330 s for the default
-//! 30 s proof, so a cap of N admits about N / 330 calls a second for as long
-//! as a caller keeps going.
+//! A proof can be good for minutes: its remaining life plus the 300 s skew
+//! ceiling, about 330 s for the default 30 s proof. What the limits need to
+//! know of a call, they need for its first [`HELD_FOR`] only. After that
+//! `Spent` goes on refusing it in a tenth of the space, to the same moment.
+//!
+//! The caps are therefore RATE limits: a cap of N admits about N / 30 calls a
+//! second for as long as a caller keeps going.
 //!
 //! Only the total is needed to bound memory. The per-caller and per-org
 //! limits are there for fairness, because a full guard refuses everybody: they
@@ -55,9 +58,11 @@
 //! application's concern (as it is for nRPC today).
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -81,20 +86,26 @@ mod calls;
 #[path = "../../../../proofs/replay-guard/src/core_calls.rs"]
 mod core_calls;
 
-/// Ceiling on tracked in-flight+recent admissions (plan §2.5). At about
-/// 330 s an entry it admits ~3,100 protected calls a second per provider
-/// node, for up to ~300 MiB, allocated only as calls arrive. It was 65,536,
-/// which stopped a provider at ~200 a second. Sized so a
-/// burst of legitimate concurrent callers fits comfortably while a
+/// How long the full record of an admitted call is kept, the one the limits
+/// count. The call is refused for as long as its proof could be accepted,
+/// which is up to minutes longer: see `Spent`.
+pub const HELD_FOR: Duration = Duration::from_secs(30);
+
+/// Ceiling on tracked in-flight+recent admissions (plan §2.5). At
+/// [`HELD_FOR`] an entry it admits ~17,000 protected calls a second per
+/// provider node. With what `Spent` keeps that is ~500 MiB, and ~60 MiB at
+/// 3,000 a second, allocated only as calls arrive. When entries were held for
+/// 330 s, twice as many were ~3,100 a second in ~250 MiB, and the brake unit of
+/// the `vehicle` example gets 5,600.
+/// Sized so a burst of legitimate concurrent callers fits comfortably while a
 /// single caller cannot exhaust process memory with novel
 /// `call_id`s. Flagged for OA-2 measurement before freeze.
 #[cfg_attr(verus_only, verus_verify)]
-pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 1_048_576;
+pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 524_288;
 
-/// Per-caller ceiling (E1.5, verdict §10): ~200 protected calls a second
+/// Per-caller ceiling (E1.5, verdict §10): ~1,100 protected calls a second
 /// sustained, from one caller to one provider, once the guard is busy
-/// ([`AdmissionReplayConfig::fair_share_from_percent`]). It was 4,096, which
-/// is 12 a second. Policy runs
+/// ([`AdmissionReplayConfig::fair_share_from_percent`]). Policy runs
 /// AFTER replay insertion, so even a policy-vetoed VALID proof
 /// consumes a slot; without a per-caller sub-ceiling a single
 /// credentialed caller could fill the whole global map and starve
@@ -102,7 +113,7 @@ pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 1_048_576;
 /// burst from one caller while leaving ample global headroom for
 /// everyone else (16× fits under the global default).
 #[cfg_attr(verus_only, verus_verify)]
-pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER: usize = 65_536;
+pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER: usize = 32_768;
 
 /// Entries reserved for the PROVIDER'S OWN owner org (§5).
 ///
@@ -117,7 +128,7 @@ pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER: usize = 65_536;
 /// size. Partitioning does: external callers can never touch this reserve, so
 /// no external coalition of any size can deny the provider's own org.
 #[cfg_attr(verus_only, verus_verify)]
-pub const DEFAULT_OWNER_RESERVED_REPLAY_ENTRIES: usize = 262_144;
+pub const DEFAULT_OWNER_RESERVED_REPLAY_ENTRIES: usize = 131_072;
 
 /// Aggregate ceiling for ONE external acting organization, across ALL of its
 /// member identities (§5).
@@ -128,10 +139,10 @@ pub const DEFAULT_OWNER_RESERVED_REPLAY_ENTRIES: usize = 262_144;
 /// issuer, the peer/session, or any claimed wire field — because those are
 /// either attacker-chosen or free to mint.
 #[cfg_attr(verus_only, verus_verify)]
-pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_EXTERNAL_ORG: usize = 65_536;
+pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_EXTERNAL_ORG: usize = 32_768;
 
 /// How full the guard is when the per-caller and per-org limits start to
-/// apply. At half, one caller alone can sustain ~1,600 calls a second (~1,200
+/// apply. At half, one caller alone can sustain ~8,700 calls a second (~6,500
 /// from an external org, which half the external pool allows), and the other
 /// half is left to be shared out.
 #[cfg_attr(verus_only, verus_verify)]
@@ -1188,9 +1199,126 @@ impl AdmissionFailureLimiter {
         self.buckets.lock().by_peer.len()
     }
 }
+
+/// How much time one map of [`Spent`] covers. Shorter ones give memory back
+/// sooner, and make every call look in more of them.
+const SLICE: Duration = Duration::from_secs(60);
+
+/// What is left of an admitted call once nothing counts it any more: that
+/// there was one, until when its proof could be accepted, and enough of the
+/// binding digest to tell a replay from a call id used twice.
+///
+/// The call is known by a keyed 64-bit hash of `(caller, call_id)`. Two calls
+/// with the same one are taken for a collision, and the later is refused. With
+/// five million remembered that happens to one call in 10^12.
+///
+/// Calls are kept by when they end, in maps of [`SLICE`] each, so what is over
+/// goes all at once and nothing has to be sorted.
+#[derive(Default)]
+struct Spent {
+    /// Slices are counted from here: the first call's time.
+    start: Option<Instant>,
+    slices: BTreeMap<u64, Slice>,
+}
+
+type Slice = HashMap<u64, SpentCall, BuildHasherDefault<IsHash>>;
+
+struct SpentCall {
+    /// Microseconds into its slice, rounded up.
+    until: u32,
+    digest: [u8; 4],
+}
+
+/// For keys that are hashes already.
+#[derive(Default)]
+struct IsHash(u64);
+
+impl Hasher for IsHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
+        }
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+}
+
+impl Spent {
+    /// The slice that `at` is in, and how far.
+    fn place(&mut self, at: Instant) -> (u64, Duration) {
+        let start = *self.start.get_or_insert(at);
+        let since = at.saturating_duration_since(start);
+        let slice = since.as_secs() / SLICE.as_secs();
+        let begins = Duration::from_secs(slice * SLICE.as_secs());
+        (slice, since.saturating_sub(begins))
+    }
+
+    /// Move the slices that are over as of `now` to `over`. For the caller to
+    /// drop once it has let go of the lock: that can take milliseconds.
+    fn forget(&mut self, now: Instant, over: &mut Vec<Slice>) {
+        let (current, _) = self.place(now);
+        while let Some(first) = self.slices.first_entry() {
+            if *first.key() >= current {
+                break;
+            }
+            over.push(first.remove());
+        }
+    }
+
+    /// What a call that was admitted before is refused as.
+    fn refuse(&self, call: u64, digest: &[u8; 32], now: Instant) -> Option<ReplayOutcome> {
+        let since = now.saturating_duration_since(self.start?);
+        for (slice, calls) in &self.slices {
+            let Some(spent) = calls.get(&call) else {
+                continue;
+            };
+            let begins = Duration::from_secs(slice * SLICE.as_secs());
+            if begins + Duration::from_micros(spent.until.into()) > since {
+                return Some(match digest.starts_with(&spent.digest) {
+                    true => ReplayOutcome::Replay,
+                    false => ReplayOutcome::CallIdCollision,
+                });
+            }
+        }
+        None
+    }
+
+    fn remember(&mut self, call: u64, digest: &[u8; 32], until: Instant) {
+        let (slice, into) = self.place(until);
+        // The last slice says how large this one will be. Growing it bit by bit
+        // would move it again and again, with every other call waiting.
+        let like = self.slices.range(..slice).next_back();
+        let size = like.map_or(0, |(_, calls)| calls.len());
+        let calls = (self.slices.entry(slice))
+            .or_insert_with(|| Slice::with_capacity_and_hasher(size, Default::default()));
+        let spent = SpentCall {
+            until: into.as_nanos().div_ceil(1_000) as u32,
+            digest: [digest[0], digest[1], digest[2], digest[3]],
+        };
+        calls.insert(call, spent);
+    }
+}
+
+/// What the guard's one lock covers.
+#[derive(Default)]
+struct Remembered {
+    /// Calls of the last [`HELD_FOR`], which the limits count.
+    held: ReplayState,
+    /// Every call that has to be refused for longer than that.
+    spent: Spent,
+}
+
 /// The volatile admission replay guard. One per provider node.
 pub struct AdmissionReplayGuard {
-    entries: Mutex<ReplayState>,
+    entries: Mutex<Remembered>,
+    /// Keys the hashes in [`Spent`], so that no caller can aim at one.
+    hash: RandomState,
     config: AdmissionReplayConfig,
     /// Count of admissions denied for GLOBAL capacity — a metric
     /// surface (§2.5: "deny + metric on exhaustion").
@@ -1220,7 +1348,8 @@ impl AdmissionReplayGuard {
 
     fn from_validated(config: AdmissionReplayConfig) -> Self {
         Self {
-            entries: Mutex::new(ReplayState::default()),
+            entries: Mutex::default(),
+            hash: RandomState::new(),
             config,
             capacity_denials: AtomicU64::new(0),
             per_caller_denials: AtomicU64::new(0),
@@ -1253,6 +1382,9 @@ impl AdmissionReplayGuard {
     /// One lock acquisition covers eviction, the collision check,
     /// and the insert, so two concurrent presentations of one
     /// proof can never both see "absent" and both admit.
+    ///
+    /// The call counts towards the limits for [`HELD_FOR`] at most, and is
+    /// refused until `expires_at`.
     pub fn admit(
         &self,
         principal: ReplayPrincipal<'_>,
@@ -1261,15 +1393,27 @@ impl AdmissionReplayGuard {
         expires_at: Instant,
         now: Instant,
     ) -> ReplayOutcome {
+        let call = self.hash.hash_one((principal.caller, call_id));
+        let held_until = expires_at.min(now + HELD_FOR);
+        // Made before the lock is taken, so dropped after it is let go.
+        let mut over = Vec::new();
         let mut st = self.entries.lock();
-        let outcome = st.admit(
+        st.spent.forget(now, &mut over);
+        if let Some(refused) = st.spent.refuse(call, &binding_digest, now) {
+            return refused;
+        }
+        let outcome = st.held.admit(
             &self.config,
             principal,
             call_id,
             binding_digest,
-            expires_at,
+            held_until,
             now,
         );
+        if outcome == ReplayOutcome::Admitted && held_until < expires_at {
+            st.spent.remember(call, &binding_digest, expires_at);
+        }
+        drop(st);
         let denials = match outcome {
             ReplayOutcome::Admitted | ReplayOutcome::Replay | ReplayOutcome::CallIdCollision => {
                 return outcome
@@ -1288,25 +1432,30 @@ impl AdmissionReplayGuard {
     /// capacity — but a periodic sweep keeps steady-state memory
     /// low. Returns how many entries were reclaimed.
     pub fn evict_expired(&self, now: Instant) -> usize {
-        self.entries.lock().reclaim_expired(now, usize::MAX)
+        let mut over = Vec::new();
+        let mut st = self.entries.lock();
+        st.spent.forget(now, &mut over);
+        st.held.reclaim_expired(now, usize::MAX)
     }
 
-    /// Current tracked-entry count across all callers (test/metric
-    /// surface).
+    /// Entries that count towards the limits, across all callers (test/metric
+    /// surface). Calls older than [`HELD_FOR`] are not among them, and are
+    /// refused all the same.
     pub fn len(&self) -> usize {
-        self.entries.lock().total
+        self.entries.lock().held.total
     }
 
-    /// `true` iff no entries are tracked.
+    /// `true` iff no entry counts towards the limits.
     pub fn is_empty(&self) -> bool {
-        self.entries.lock().total == 0
+        self.entries.lock().held.total == 0
     }
 
-    /// Number of entries currently tracked for one caller
+    /// Number of entries that count towards one caller's limit
     /// (test/metric surface).
     pub fn caller_len(&self, caller: &EntityId) -> usize {
         self.entries
             .lock()
+            .held
             .by_caller
             .get(caller)
             .map_or(0, HashMap::len)
@@ -1320,12 +1469,12 @@ impl AdmissionReplayGuard {
     /// Live entries charged to one acting org, across ALL of its member
     /// identities (§5 test/metric surface).
     pub fn org_len(&self, org: &OrgId) -> usize {
-        self.entries.lock().org_live(org)
+        self.entries.lock().held.org_live(org)
     }
 
     /// Live entries drawing on the EXTERNAL pool (§5 test/metric surface).
     pub fn external_len(&self) -> usize {
-        self.entries.lock().external_total
+        self.entries.lock().held.external_total
     }
 
     /// Total admissions denied because one EXTERNAL ORG exhausted its
@@ -2004,26 +2153,132 @@ mod tests {
         assert_eq!(guard.len(), 3);
     }
 
+    /// How long a call with a proof of 30 s is refused if it comes again.
+    const LIFE: Duration = Duration::from_secs(330);
+
+    /// `rate` calls a second from each of `callers`, for `secs`. All have to
+    /// be admitted.
+    fn sustain(guard: &AdmissionReplayGuard, callers: u8, rate: u64, secs: u64, start: Instant) {
+        for i in 0..rate * secs {
+            let now = start + Duration::from_micros(i * 1_000_000 / rate);
+            for c in 0..callers {
+                let outcome = admit_owner(guard, &caller(c), i, [c; 32], now + LIFE, now);
+                assert_eq!(outcome, ReplayOutcome::Admitted, "call {i} of {c}");
+            }
+        }
+    }
+
     /// The defaults sustain their advertised rate for longer than an entry
     /// lives, which is what a cap of N entries has to mean: the old per-caller
     /// default refused a caller at 12 calls a second, 330 s in.
     #[test]
-    fn the_default_caps_sustain_1500_calls_a_second_from_a_lone_caller() {
+    fn the_default_caps_sustain_8000_calls_a_second_from_a_lone_caller() {
         let guard = AdmissionReplayGuard::with_defaults();
-        let start = Instant::now();
-        let window = Duration::from_secs(330);
-        for i in 0..1_500u64 * 400 {
-            let now = start + Duration::from_micros(i * 1_000_000 / 1_500);
-            let mut digest = [0u8; 32];
-            digest[..8].copy_from_slice(&i.to_le_bytes());
-            assert_eq!(
-                admit_owner(&guard, &caller(1), i, digest, now + window, now),
-                ReplayOutcome::Admitted,
-                "call {i}"
-            );
-        }
+        sustain(&guard, 1, 8_000, 70, Instant::now());
         // Reclaimed as it went: no more than one window's worth is held.
-        assert!(guard.len() <= 1_500 * 331, "{} held", guard.len());
+        assert!(guard.len() <= 8_000 * 31, "{} held", guard.len());
+    }
+
+    /// Four computers read the brake unit's sensors, 5,600 times a second in
+    /// all. With entries that lived for 330 s, it refused the busiest of them
+    /// after a minute and a half.
+    #[test]
+    fn the_default_caps_carry_a_car_for_as_long_as_it_drives() {
+        // A hundredth of the calls and of the room, for ten minutes.
+        let all = AdmissionReplayConfig::default();
+        let guard = AdmissionReplayGuard::new(AdmissionReplayConfig {
+            max_entries: all.max_entries / 100,
+            max_entries_per_caller: all.max_entries_per_caller / 100,
+            owner_reserved_entries: all.owner_reserved_entries / 100,
+            max_entries_per_external_org: all.max_entries_per_external_org / 100,
+            fair_share_from_percent: all.fair_share_from_percent,
+        });
+        sustain(&guard, 4, 14, 600, Instant::now());
+    }
+
+    /// A call stops to count long before its proof stops to be good. It is
+    /// refused to the end, by the same name as before.
+    #[test]
+    fn a_call_that_no_longer_counts_is_still_refused() {
+        let guard = AdmissionReplayGuard::with_defaults();
+        let t = Instant::now();
+        let until = t + LIFE;
+        let again = |digest: u8, now| admit_owner(&guard, &caller(1), 7, [digest; 32], until, now);
+        assert_eq!(again(1, t), ReplayOutcome::Admitted);
+        assert_eq!(guard.len(), 1);
+
+        let quiet = t + HELD_FOR;
+        assert_eq!(guard.evict_expired(quiet), 1);
+        assert!(guard.is_empty());
+        for now in [quiet, t + 2 * SLICE, until - Duration::from_micros(1)] {
+            assert_eq!(again(1, now), ReplayOutcome::Replay);
+            assert_eq!(again(2, now), ReplayOutcome::CallIdCollision);
+        }
+        assert!(guard.is_empty(), "a refused call takes no room");
+        // Another caller's call of that number is not that call.
+        let other = admit_owner(&guard, &caller(2), 7, [1; 32], quiet + LIFE, quiet);
+        assert_eq!(other, ReplayOutcome::Admitted);
+
+        let next = admit_owner(&guard, &caller(1), 7, [2; 32], until + LIFE, until);
+        assert_eq!(next, ReplayOutcome::Admitted, "its window closed");
+    }
+
+    #[test]
+    fn what_is_over_is_forgotten() {
+        let guard = AdmissionReplayGuard::with_defaults();
+        let t = Instant::now();
+        sustain(&guard, 1, 10, 600, t);
+        let spent = || {
+            let st = guard.entries.lock();
+            st.spent.slices.values().map(HashMap::len).sum::<usize>()
+        };
+        let most = 10 * (LIFE + SLICE).as_secs() as usize + 1;
+        assert!((3_300..=most).contains(&spent()), "{}", spent());
+        guard.evict_expired(t + Duration::from_secs(600) + LIFE + SLICE);
+        assert_eq!(spent(), 0);
+    }
+
+    /// The guard answers as one would that keeps every call to its end, also
+    /// when times go back a little, as those of two threads do.
+    #[test]
+    fn forgetting_the_details_changes_no_answer() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let guard = AdmissionReplayGuard::with_defaults();
+        let mut all: HashMap<(u8, u64), (u8, Instant)> = HashMap::new();
+        let mut latest = Instant::now() + Duration::from_secs(1);
+        let mut said = [0; 3];
+        for _ in 0..50_000 {
+            latest += Duration::from_millis(below(400));
+            let now = latest - Duration::from_micros(below(100));
+            let (c, id, digest) = (below(3) as u8, below(1_500), below(2) as u8);
+            let until = now + Duration::from_millis(1 + below(630_000));
+            let expected = match all.get(&(c, id)) {
+                Some((same, end)) if *end > latest => match *same == digest {
+                    true => ReplayOutcome::Replay,
+                    false => ReplayOutcome::CallIdCollision,
+                },
+                // Over for one thread and not for the other: both are right.
+                Some((_, end)) if *end > now => continue,
+                _ => ReplayOutcome::Admitted,
+            };
+            let outcome = admit_owner(&guard, &caller(c), id, [digest; 32], until, now);
+            assert_eq!(outcome, expected);
+            match outcome {
+                ReplayOutcome::Admitted => {
+                    all.insert((c, id), (digest, until));
+                    said[0] += 1;
+                }
+                ReplayOutcome::Replay => said[1] += 1,
+                _ => said[2] += 1,
+            }
+        }
+        assert!(said.iter().all(|times| *times > 5_000), "{said:?}");
     }
 
     fn roomy() -> AdmissionReplayConfig {
@@ -2123,7 +2378,8 @@ mod tests {
     fn reclaiming_follows_expiry_and_never_touches_a_live_entry() {
         let guard = AdmissionReplayGuard::with_defaults();
         let t = Instant::now();
-        let at = |s: u64| t + Duration::from_secs(s);
+        // Quarters of a second: none of this is about HELD_FOR.
+        let at = |n: u64| t + Duration::from_millis(250 * n);
         let c = caller(2);
         for (id, expires) in [(1, 30), (2, 10), (3, 20), (4, 40)] {
             admit_owner(&guard, &c, id, [id as u8; 32], at(expires), t);
@@ -2141,7 +2397,7 @@ mod tests {
         assert_eq!(replayed, ReplayOutcome::Replay);
         assert_eq!(guard.evict_expired(at(60)), 1);
         assert!(guard.is_empty());
-        assert!(guard.entries.lock().by_expiry.is_empty());
+        assert!(guard.entries.lock().held.by_expiry.is_empty());
 
         // Behind a backlog longer than one admission reclaims, an expired id
         // is still reusable at once.
@@ -2156,7 +2412,7 @@ mod tests {
         let replayed = admit_owner(&guard, &c, 49, [2; 32], at(400), at(200));
         assert_eq!(replayed, ReplayOutcome::Replay);
         assert_eq!(guard.evict_expired(at(300)), 1);
-        assert!(guard.entries.lock().by_expiry.is_empty());
+        assert!(guard.entries.lock().held.by_expiry.is_empty());
     }
 
     /// No single admission clears a large backlog: it runs under the lock

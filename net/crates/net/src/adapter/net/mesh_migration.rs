@@ -1226,22 +1226,16 @@ mod network_tests {
             let (peers, origin) = peers::<3>(20_000, true).await;
             let [a, b, c] = &peers;
             // From the cutover on nothing gets from the source or the
-            // orchestrator to the target.
+            // orchestrator to the target. A packet that is only lost would be
+            // sent again, and could make the target live before it restarts.
             let handler = a.mesh.migration_handler.load_full().unwrap();
-            let cut = [Arc::downgrade(&a.mesh), Arc::downgrade(&c.mesh)];
+            let others = [a.mesh.local_addr(), c.mesh.local_addr()];
+            let target = Arc::downgrade(&b.mesh);
             let hooks = MigrationHandlerHooks {
                 orchestrator_policy: MigrationOrchestratorPolicy::AnyAdmittedPeer,
                 pre_cleanup: Some(Arc::new(move |_| {
-                    for mesh in cut.iter().filter_map(Weak::upgrade) {
-                        let hook: StreamDeliverHook = Arc::new(move |stream, _, _| {
-                            let ours = stream >> 48 == u64::from(SUBPROTOCOL_MIGRATION);
-                            let verdict = match ours {
-                                true => StreamDeliverVerdict::Lose,
-                                false => StreamDeliverVerdict::Deliver,
-                            };
-                            Box::pin(async move { verdict })
-                        });
-                        mesh.set_stream_deliver_hook_for_test(Some(hook));
+                    if let Some(target) = target.upgrade() {
+                        others.iter().for_each(|addr| target.block_peer(*addr));
                     }
                 })),
                 ..Default::default()
@@ -1269,8 +1263,8 @@ mod network_tests {
                     Arc::new(MigrationTargetHandler::new(daemons.clone())),
                     b.mesh.node_id(),
                 )));
-            for mesh in [&a.mesh, &c.mesh] {
-                mesh.set_stream_deliver_hook_for_test(None);
+            for other in [&a.mesh, &c.mesh] {
+                b.mesh.unblock_peer(&other.local_addr());
             }
             until("the daemon to go on", || a.daemons.contains(origin)).await;
             assert!(!daemons.contains(origin) && source.frozen_daemons().is_empty());

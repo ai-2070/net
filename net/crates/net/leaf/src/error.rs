@@ -116,13 +116,11 @@ pub enum LeafError {
     ///
     /// Two places raise it (`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`):
     ///
-    /// - **the whole-set document** ([`crate::announce::build_announcement`],
-    ///   [`crate::node::LeafNode::announce_to_peer`]) over one packet,
+    /// - **the whole-set document** ([`crate::announce::build_announcement`]) over one packet,
     ///   [`MAX_ANNOUNCEMENT_WIRE_BYTES`](crate::announce::MAX_ANNOUNCEMENT_WIRE_BYTES)
     ///   — a `0x0C00` announcement is never fragmented (gap 1, slice 0).
     ///   [`crate::node::LeafNode::announce_capabilities`] does not
-    ///   raise this one: it sends such a set as capability parts and
-    ///   leaves the whole-set copy out;
+    ///   raise this one: it sends capability parts;
     /// - **the parts form** ([`crate::cap_parts::check_announceable`]):
     ///   one entry over what a native receiver buffers, an id over 255
     ///   bytes, or bodies over a native receiver's per-origin budget.
