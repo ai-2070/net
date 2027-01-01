@@ -47,6 +47,32 @@
       ],
       "matchCurrentValue": "/^22/",
       "enabled": false
+    },
+    {
+      "description": "The ubuntu-24.04 runner pins stay: Playwright does not support its browsers on ubuntu-26.04 (see the comments at each runs-on). Drop this once Playwright ships 26.04 support.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDatasources": [
+        "github-runner"
+      ],
+      "matchPackageNames": [
+        "ubuntu"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "getrandom_03 is the renamed 0.3 line of getrandom in net-mesh-wire: it turns on wasm_js for the 0.3 copy that snow pulls in, and 0.4 has its own line beside it. Moving it to 0.4 breaks the wasm32 build. Remove the dependency, and this rule, once nothing pulls in getrandom 0.3.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchDepNames": [
+        "getrandom_03"
+      ],
+      "allowedVersions": "<0.4"
     }
   ]
 }
