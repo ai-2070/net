@@ -1,0 +1,20 @@
+.github/workflows/ci.yml
+  s_818f958fbb6166::t_4e52d87554df58 1239,1247,1314-1316,1329-1330,1336-1337
+  s_818f958fbb6166::t_13d2db5c0274d5 1374,1382
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dae79374b3529306b6b8205dc7ab70ebb7146953",
+  "prompts": {},
+  "sessions": {
+    "s_818f958fbb6166": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ff370afb-801c-4edb-a4a3-5819b3253f85",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
