@@ -133,6 +133,11 @@ names another generation than the current one is `stale_generation`. An expired 
 withdrawn registration has no current generation, so a late renewal is refused, and a
 new put names the ended generation that the refusal reports as `current_generation`.
 
+A put that replaces a registration and leaves `access` as it was ends no running call.
+One that is not delivered yet goes to the new endpoint under the new generation. With
+another `access` the running calls end as `unknown`, as they do after a withdrawal.
+`net-serverless.deployment` (§7) cannot be registered: it is `malformed`.
+
 ## 4. Replies and outcomes
 
 `/v1/invoke` answers one of five outcomes. The HTTP status is a hint for proxies and

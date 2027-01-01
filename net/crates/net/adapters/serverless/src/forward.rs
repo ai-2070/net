@@ -26,7 +26,7 @@ use crate::contract::{
 use crate::deliver::{Courier, Delivered, Parcel};
 use crate::endpoint::Endpoint;
 use crate::gate::{Gate, Headers, Sender};
-use crate::host::{Hosted, Unusable, Warning};
+use crate::host::{Hosted, Unusable, Warning, MARKER_SERVICE};
 use crate::ledger::{ActsAs, CredentialId, Ledger, Need, Permit, Secret, TokenRecord};
 use crate::registry::{Live, Refused, Registration, Registry};
 use crate::scope::{ScopeDoc, Verb};
@@ -59,7 +59,9 @@ pub struct Reply {
 #[derive(Default)]
 struct Offers {
     registry: Registry,
-    serving: HashMap<(String, String), ServeHandle>,
+    /// To whom each is offered, and what offers it. Dropping that ends the calls that
+    /// run through it, so it stays for as long as it can.
+    serving: HashMap<(String, String), (Access, ServeHandle)>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -82,7 +84,11 @@ struct Inner {
     /// Identities that were not started, and why.
     refused: BTreeMap<String, String>,
     workloads: HashMap<String, CredentialId>,
+    /// Every delivery looks in here, so it is never held while a file is written.
     offers: Mutex<Offers>,
+    /// Held for the whole of a change to the registrations. The file and [`Offers`]
+    /// have them in the same order that way.
+    changes: Mutex<()>,
     courier: Courier,
     deliveries: Semaphore,
     deliveries_of: HashMap<String, Semaphore>,
@@ -268,10 +274,11 @@ impl Forward {
                 registry: Registry::restore(list.unwrap_or_default()),
                 serving: HashMap::new(),
             }),
+            changes: Mutex::new(()),
             tokens: Mutex::new(()),
             _lock: lock,
         }));
-        forward.resume(now).await?;
+        forward.resume(now).await;
         Ok(forward)
     }
 
@@ -310,7 +317,7 @@ impl Forward {
     }
 
     /// Serve again what was registered before the restart.
-    async fn resume(&self, now: u64) -> Result<(), String> {
+    async fn resume(&self, now: u64) {
         let inner = &self.0;
         {
             let mut offers = inner.offers.lock();
@@ -338,19 +345,14 @@ impl Forward {
                             .withdraw(&r.deployment, &r.capability, r.generation, now);
                     continue;
                 }
-                match self.serve(&r.deployment, &r.capability, r.generation, live.access) {
-                    Ok(handle) => {
-                        offers.serving.insert((r.deployment, r.capability), handle);
-                    }
-                    Err(e) => return Err(format!("{} {}: {e}", r.deployment, r.capability)),
-                }
             }
+            // What cannot be served is found out, and logged, one by one.
+            let _ = self.align(&mut offers, now);
         }
         self.sweep(now).await;
         for host in inner.hosts.values().chain(&inner.shared) {
             host.announce().await;
         }
-        Ok(())
     }
 
     /// The forward's public key, which clients and endpoints pin.
@@ -521,7 +523,12 @@ impl Forward {
 
     async fn put(&self, sender: &Sender, ask: Put, now: u64) -> Result<Value, Refused> {
         let capability = contract::capability(ask.capability)?;
+        let replaces = contract::generation(ask.replaces_generation)?;
         let lease = contract::lease(ask.lease_seconds)?;
+        if capability == MARKER_SERVICE {
+            // The deployment's node serves that one for us.
+            return Err(Code::Malformed.into());
+        }
         let (hosted, permit) = self.offering(sender, &capability, now)?;
         let inner = &self.0;
         let live = Live {
@@ -530,65 +537,66 @@ impl Forward {
             lease_until: inner.lease_until(&permit.credential, now, lease),
         };
         inner.endpoint(&hosted.label, &capability, &live, now)?;
-        let (until, access) = (live.lease_until, live.access);
-        let (label, name) = (hosted.label.clone(), capability.clone());
+        let until = live.lease_until;
+        let name = (hosted.label.clone(), capability.clone());
         let generation = self
-            .change(move |forward, offers| {
-                let generation = offers
-                    .registry
-                    .put(&label, &name, ask.replaces_generation, live)?;
-                // What was served under the old generation ends here.
-                let key = (label, name);
-                offers.serving.remove(&key);
-                match forward.serve(&key.0, &key.1, generation, access) {
-                    Ok(handle) => {
-                        offers.serving.insert(key, handle);
-                        Ok(generation)
-                    }
-                    Err(e) => {
-                        tracing::error!(deployment = %key.0, capability = %key.1, error = %e, "cannot serve");
-                        offers.registry.withdraw(&key.0, &key.1, generation, 0)?;
-                        Err(Code::Busy.into())
-                    }
-                }
+            .settle("registered", &permit, capability, hosted, true, move |r| {
+                r.put(&name.0, &name.1, replaces, live)
             })
             .await?;
-        audit("registered", &permit, &capability, generation);
-        hosted.announce().await;
         Ok(registered(generation, until, hosted.warnings(now)))
     }
 
     async fn renew(&self, sender: &Sender, ask: Renew, now: u64) -> Result<Value, Refused> {
         let capability = contract::capability(ask.capability)?;
+        let generation = contract::generation(ask.generation)?;
         let lease = contract::lease(ask.lease_seconds)?;
         let (hosted, permit) = self.offering(sender, &capability, now)?;
         let until = self.0.lease_until(&permit.credential, now, lease);
-        let (label, name) = (hosted.label.clone(), capability.clone());
-        self.change(move |_, offers| {
-            offers
-                .registry
-                .renew(&label, &name, ask.generation, until, now)
+        let name = (hosted.label.clone(), capability.clone());
+        self.settle("renewed", &permit, capability, hosted, false, move |r| {
+            r.renew(&name.0, &name.1, generation, until, now)
+                .map(|()| generation)
         })
         .await?;
-        audit("renewed", &permit, &capability, ask.generation);
-        Ok(registered(ask.generation, until, hosted.warnings(now)))
+        Ok(registered(generation, until, hosted.warnings(now)))
     }
 
     async fn withdraw(&self, sender: &Sender, ask: Withdraw, now: u64) -> Result<Value, Refused> {
         let capability = contract::capability(ask.capability)?;
+        let generation = contract::generation(ask.generation)?;
         let (hosted, permit) = self.offering(sender, &capability, now)?;
-        let (label, name) = (hosted.label.clone(), capability.clone());
-        self.change(move |_, offers| {
-            offers
-                .registry
-                .withdraw(&label, &name, ask.generation, now)?;
-            offers.serving.remove(&(label, name));
-            Ok(())
+        let name = (hosted.label.clone(), capability.clone());
+        self.settle("withdrawn", &permit, capability, hosted, true, move |r| {
+            r.withdraw(&name.0, &name.1, generation, now)
+                .map(|()| generation)
         })
         .await?;
-        audit("withdrawn", &permit, &capability, ask.generation);
-        hosted.announce().await;
         Ok(json!({ "outcome": "ok" }))
+    }
+
+    /// Change one registration, log it, and tell the mesh if it has to know. All of
+    /// that happens even if whoever asked hangs up in the middle.
+    async fn settle(
+        &self,
+        what: &'static str,
+        permit: &Permit,
+        capability: String,
+        hosted: &Hosted,
+        announce: bool,
+        change: impl FnOnce(&mut Registry) -> Result<u64, Refused> + Send + 'static,
+    ) -> Result<u64, Refused> {
+        let (credential, root) = (permit.credential, permit.root);
+        let (forward, label) = (self.clone(), hosted.label.clone());
+        let done = tokio::spawn(async move {
+            let generation = forward.change(change).await?;
+            tracing::info!(%credential, %root, %capability, generation, "{what}");
+            if let Some(host) = forward.0.hosts.get(&label).filter(|_| announce) {
+                host.announce().await;
+            }
+            Ok(generation)
+        });
+        done.await.unwrap_or_else(|_| Err(Code::Busy.into()))
     }
 
     async fn delegate(&self, sender: &Sender, ask: Delegate, now: u64) -> Result<Value, Refused> {
@@ -627,51 +635,71 @@ impl Forward {
     /// Change the registrations: all of it and on disk, or nothing.
     async fn change<T: Send + 'static>(
         &self,
-        change: impl FnOnce(&Forward, &mut Offers) -> Result<T, Refused> + Send + 'static,
+        change: impl FnOnce(&mut Registry) -> Result<T, Refused> + Send + 'static,
     ) -> Result<T, Refused> {
         let forward = self.clone();
         let done = tokio::task::spawn_blocking(move || {
-            let mut offers = forward.0.offers.lock();
-            let before = offers.registry.clone();
-            let result = change(&forward, &mut offers);
-            if offers.registry != before {
-                let path = forward.0.state.path("registrations.json");
-                if let Err(e) = State::write_json(&path, &offers.registry.list()) {
-                    tracing::error!(error = %e, "registrations not written");
-                    // What is served now has a generation that the old list does not
-                    // know, so it answers that it has ended. Serve the old again.
-                    let changed = std::mem::replace(&mut offers.registry, before);
-                    forward.serve_changed(&mut offers, &changed);
-                    return Err(Code::Busy.into());
-                }
+            let inner = &forward.0;
+            let _one_at_a_time = inner.changes.lock();
+            let before = inner.offers.lock().registry.clone();
+            let mut after = before.clone();
+            let result = change(&mut after)?;
+            if after == before {
+                return Ok(result);
             }
-            result
+            let write = |registry: &Registry| {
+                let path = inner.state.path("registrations.json");
+                State::write_json(&path, &registry.list()).map_err(|e| {
+                    tracing::error!(error = %e, "registrations not written");
+                    Refused::from(Code::Busy)
+                })
+            };
+            write(&after)?;
+            let now = now_ms();
+            let mut offers = inner.offers.lock();
+            offers.registry = after;
+            if forward.align(&mut offers, now).is_ok() {
+                return Ok(result);
+            }
+            offers.registry = before.clone();
+            let _ = forward.align(&mut offers, now);
+            drop(offers);
+            write(&before)?;
+            Err(Code::Busy.into())
         });
         done.await.unwrap_or_else(|_| Err(Code::Busy.into()))
     }
 
-    /// Serve what differs between the registrations and `other` as the former say.
-    fn serve_changed(&self, offers: &mut Offers, other: &Registry) {
-        let other = other.list();
+    /// Serve what stands, to whom it is for, and nothing else. What is served already
+    /// stays as it is, with the calls that run through it.
+    fn align(&self, offers: &mut Offers, now: u64) -> Result<(), ()> {
+        let mut standing = HashMap::new();
         for r in offers.registry.list() {
-            if other.contains(&r) {
-                continue;
-            }
-            let key = (r.deployment, r.capability);
-            offers.serving.remove(&key);
-            if let Some(live) = r.live {
-                if let Ok(handle) = self.serve(&key.0, &key.1, r.generation, live.access) {
-                    offers.serving.insert(key, handle);
+            if let Some(live) = r.live.filter(|l| now < l.lease_until) {
+                if self.0.hosts.contains_key(&r.deployment) {
+                    standing.insert((r.deployment, r.capability), live.access);
                 }
             }
         }
-        let known: Vec<_> = offers
-            .registry
-            .list()
-            .into_iter()
-            .map(|r| (r.deployment, r.capability))
-            .collect();
-        offers.serving.retain(|key, _| known.contains(key));
+        offers
+            .serving
+            .retain(|key, (access, _)| standing.get(key) == Some(access));
+        let mut all = Ok(());
+        for (key, access) in standing {
+            if offers.serving.contains_key(&key) {
+                continue;
+            }
+            match self.serve(&key.0, &key.1, access) {
+                Ok(handle) => {
+                    offers.serving.insert(key, (access, handle));
+                }
+                Err(e) => {
+                    tracing::error!(deployment = %key.0, capability = %key.1, error = %e, "cannot serve");
+                    all = Err(());
+                }
+            }
+        }
+        all
     }
 
     /// Offer a capability to the mesh under the deployment's own identity.
@@ -679,7 +707,6 @@ impl Forward {
         &self,
         deployment: &str,
         capability: &str,
-        generation: u64,
         access: Access,
     ) -> Result<ServeHandle, String> {
         let hosted = self.0.hosts.get(deployment).ok_or("not hosted")?;
@@ -694,7 +721,7 @@ impl Forward {
         hosted
             .mesh
             .serve_org_calls(capability, access, move |call| {
-                deliver(inner.clone(), label.clone(), name.clone(), generation, call)
+                deliver(inner.clone(), label.clone(), name.clone(), call)
             })
             .map_err(text)
     }
@@ -713,16 +740,9 @@ impl Forward {
         {
             return;
         }
+        let forward = self.clone();
         let ended = self
-            .change(move |forward, offers| {
-                let ended = offers
-                    .registry
-                    .end(now, |label| forward.0.is_gone(label, now));
-                for key in &ended {
-                    offers.serving.remove(key);
-                }
-                Ok(ended)
-            })
+            .change(move |registry| Ok(registry.end(now, |label| forward.0.is_gone(label, now))))
             .await
             .unwrap_or_default();
         self.after_end(&ended).await;
@@ -789,13 +809,7 @@ impl Forward {
         });
         let name = label.to_string();
         let ended = self
-            .change(move |_, offers| {
-                let ended = offers.registry.end(0, |l| l == name);
-                for key in &ended {
-                    offers.serving.remove(key);
-                }
-                Ok(ended)
-            })
+            .change(move |registry| Ok(registry.end(0, |l| l == name)))
             .await;
         if let Ok(ended) = &ended {
             self.after_end(ended).await;
@@ -938,7 +952,6 @@ async fn deliver(
     inner: Weak<Inner>,
     deployment: String,
     capability: String,
-    generation: u64,
     call: OrgCall,
 ) -> Result<Bytes, OrgHandlerError> {
     let status = |code: u16, message: String| OrgHandlerError::Application { code, message };
@@ -956,12 +969,12 @@ async fn deliver(
     }
     // After the waiting, so that what ended meanwhile is not delivered.
     let now = now_ms();
-    let live = inner
+    let (generation, live) = inner
         .offers
         .lock()
         .registry
-        .live(&deployment, &capability, generation, now)
-        .cloned()
+        .live(&deployment, &capability, now)
+        .map(|(generation, live)| (generation, live.clone()))
         .ok_or_else(ended)?;
     let endpoint = inner
         .endpoint(&deployment, &capability, &live, now)
@@ -1006,16 +1019,6 @@ fn registered(generation: u64, lease_until: u64, warnings: Vec<Warning>) -> Valu
         "lease_until": lease_until,
         "warnings": warnings,
     })
-}
-
-fn audit(what: &str, permit: &Permit, capability: &str, generation: u64) {
-    tracing::info!(
-        credential = %permit.credential,
-        root = %permit.root,
-        %capability,
-        generation,
-        "{what}"
-    );
 }
 
 /// The headers that say who sent a request, if none is there twice.

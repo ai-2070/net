@@ -48,10 +48,25 @@ async fn a_registration_is_callable_until_it_is_withdrawn() {
         ("fn.b", "elsewhere.example", "host_not_allowed"),
         ("fn.b", "127.0.0.1", "host_not_allowed"),
         ("FN.b", HOST, "malformed"),
+        // What the deployment's node serves by itself.
+        ("net-serverless.deployment", HOST, "malformed"),
     ] {
         let (_, reply) = f.put_with("orders", capability, 0, "same_org", host).await;
         assert_eq!(reply["code"], code, "{capability} {host}");
     }
+
+    // One that cannot be written down does not happen, and what stood still does.
+    let file = setup.state.path("registrations.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    for reply in [
+        f.put("orders", "fn.read", 2).await,
+        f.withdraw("orders", "fn.read", 2).await,
+    ] {
+        assert_eq!(reply.1["code"], "busy", "{}", reply.1);
+    }
+    std::fs::remove_dir(&file).unwrap();
+    assert_eq!(outcome(&client, "fn.read").await, REACHED);
 
     assert_eq!(f.withdraw("orders", "fn.read", 2).await.0, 200);
     until_outcome(&client, "fn.read", "error").await;
@@ -96,7 +111,7 @@ async fn a_restart_keeps_what_stands_and_ends_what_ran_out() {
     // Nobody registered anything again.
     until_outcome(&client, "fn.keeps", REACHED).await;
     let gone = outcome(&client, "fn.ends").await;
-    assert!(gone.starts_with("error"), "{gone}");
+    assert!(gone.starts_with("error org discovery: "), "{gone}");
     let (_, reply) = f.renew("orders", "fn.ends", 1).await;
     assert_eq!(reply["code"], "stale_generation");
     assert_eq!(reply["current_generation"], 1);

@@ -361,7 +361,7 @@ pub enum DeliveryReply {
 
 /// What `/v1/invoke` answers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Outcome {
     /// It ran.
     Ok {
@@ -509,6 +509,15 @@ pub fn capability(text: String) -> Result<String, Code> {
 /// Whether `text` can be a deployment's label.
 pub fn is_label(text: &str) -> bool {
     name(text, 63, b"-")
+}
+
+/// Check a registration's generation.
+pub fn generation(number: u64) -> Result<u64, Code> {
+    if number < INTEGER_LIMIT {
+        Ok(number)
+    } else {
+        Err(Code::Malformed)
+    }
 }
 
 /// Check how long a lease is.

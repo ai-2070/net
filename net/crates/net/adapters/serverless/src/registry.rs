@@ -194,20 +194,11 @@ impl Registry {
         ended
     }
 
-    /// The offer under exactly this generation, if it stands.
-    pub fn live(
-        &self,
-        deployment: &str,
-        capability: &str,
-        generation: u64,
-        now: u64,
-    ) -> Option<&Live> {
-        self.entries
-            .get(&key(deployment, capability))
-            .filter(|r| r.generation == generation)?
-            .live
-            .as_ref()
-            .filter(|l| now < l.lease_until)
+    /// The offer that stands now, and its generation.
+    pub fn live(&self, deployment: &str, capability: &str, now: u64) -> Option<(u64, &Live)> {
+        let entry = self.entries.get(&key(deployment, capability))?;
+        let live = entry.live.as_ref().filter(|l| now < l.lease_until)?;
+        Some((entry.generation, live))
     }
 }
 
@@ -241,7 +232,7 @@ mod tests {
         assert_eq!(r.renew("a", "x", 1, 999, 0), Err(stale(2)));
         assert_eq!(r.withdraw("a", "x", 1, 0), Err(stale(2)));
         assert_eq!(r, before);
-        assert!(r.live("a", "x", 1, 0).is_none() && r.live("a", "x", 2, 0).is_some());
+        assert_eq!(r.live("a", "x", 0), Some((2, &live(200))));
     }
 
     #[test]
@@ -250,7 +241,7 @@ mod tests {
         r.put("a", "x", 0, live(100)).unwrap();
         assert_eq!(r.renew("a", "x", 1, 150, 99), Ok(()));
         // Over, and nobody has swept yet.
-        assert!(r.live("a", "x", 1, 150).is_none());
+        assert!(r.live("a", "x", 150).is_none());
         assert_eq!(r.renew("a", "x", 1, 300, 150), Err(stale(1)));
         assert_eq!(r.end(150, |_| false), [("a".into(), "x".into())]);
         assert_eq!(r.end(150, |_| false), []);

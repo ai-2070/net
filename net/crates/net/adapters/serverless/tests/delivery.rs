@@ -329,6 +329,33 @@ async fn a_caller_that_stops_waiting_ends_the_request() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
 
+/// As at every deploy. A call that runs meanwhile is not given up for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_that_is_replaced_leaves_running_calls_alone() {
+    let w = world(HOST).await;
+    w.function.does(Does::Late);
+    let (running, ()) = tokio::join!(outcome(&w.client, "fn.a"), async {
+        until("the function has it", || async {
+            (w.function.seen.lock().len() == 1).then_some(())
+        })
+        .await;
+        assert_eq!(w.f.put("orders", "fn.a", 1).await.1["generation"], 2);
+    });
+    assert_eq!(running, "ok {}");
+    w.function.does(Does::Says(echo));
+    assert_eq!(outcome(&w.client, "fn.a").await, "ok {}");
+    let seen = w.function.seen.lock().pop().unwrap();
+    let d: Delivery = serde_json::from_slice(&seen.body).unwrap();
+    assert_eq!(d.generation, 2);
+
+    // It is for others now, so whoever it was for has to be asked again.
+    let (status, reply) =
+        w.f.put_with("orders", "fn.a", 2, "same_org_or_granted", HOST)
+            .await;
+    assert_eq!(status, 200, "{reply}");
+    until_outcome(&w.client, "fn.a", "ok {}").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_host_itself_gets_a_delivery_and_only_while_it_may() {
     // A certificate for another name.

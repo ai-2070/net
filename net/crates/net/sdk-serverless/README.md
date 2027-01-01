@@ -52,6 +52,8 @@ Put it behind a function URL with response streaming off. `createHandler` gives 
 - **A bearer token is as good as a password.** Whoever has it can use it until it ends or is revoked. Only the
   signed credential of a deployment protects against a token that leaks.
 - **A registration ends unless it is renewed.** Renew it on a schedule, not only when you deploy.
+- **Registering again** at a deploy leaves running calls alone, unless it changes `access` or the registration was
+  withdrawn in between. Then their callers are told `unknown`.
 - **A delivery could arrive twice.** An instance remembers what it has run, but instances do not share that memory.
   Within half a minute, somebody who can read the delivery inside TLS could bring it to another instance. If your
   handler has effects, recognize a repeat by `callId`.
