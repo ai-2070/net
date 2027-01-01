@@ -1,0 +1,24 @@
+net/crates/net/adapters/serverless/tests/delivery.rs
+  s_818f958fbb6166::t_b82c3d2455eaca 31-32,50,71,113-115,124-127,171,356-445
+  s_818f958fbb6166::t_71e576bb5526f8 446
+docs/internal/plans/SERVERLESS_CAPABILITY_INTEGRATION_PLAN.md
+  s_818f958fbb6166::t_402466354ca056 1107-1111
+net/crates/net/adapters/serverless/README.md
+  s_818f958fbb6166::t_7743aa1f4f47d4 59-64
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2592e44cf819225f1ce327c9c3ef6c1917583760",
+  "prompts": {},
+  "sessions": {
+    "s_818f958fbb6166": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ff370afb-801c-4edb-a4a3-5819b3253f85",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
