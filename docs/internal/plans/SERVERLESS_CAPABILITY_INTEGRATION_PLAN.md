@@ -675,8 +675,8 @@ Conditions for that proof to mean something:
   back twice, a child has an extra host, and a child outlives its parent.
 - The proof's README says what is **not** covered: theft of tokens, that a hash
   identifies a token, the clock, and usage across a restart. The theorem holds for
-  one run of the forward. Whether rate counters survive a restart is a G3 decision;
-  if they do not, a restart refills them, and the docs must say so.
+  one run of the forward. Rate counters do not survive a restart, which refills them
+  (G3, closed by the contract), and the docs say so.
 
 **Until these proofs pass in CI, no release note, README or guide may say that the
 bearer token is proved, or that its scopes or quotas cannot be exceeded.** The
@@ -740,9 +740,9 @@ factoring while retaining the dependency boundaries and acceptance outcomes.
 
 | Surface | Proposed path / existing integration |
 |---|---|
-| Portable npm package | New `net/crates/net/sdk-serverless/` with `src/`, `test/`, `examples/`, manifest and lockfile |
+| Portable npm package | New `net/crates/net/sdk-serverless/` with `src/`, `test/`, `examples/` and manifest. No lockfile: it has no dependencies, and those it is built with are not pinned, as in the other npm packages here |
 | Rust HTTPS adapter | New `net/crates/net/adapters/serverless/`, depending on public `net-mesh-sdk` only, with a dependency-boundary test modelled on `adapters/mcp/tests/dependency_boundary.rs`. Hosts one mesh node per registered deployment identity (G1 proposal). HTTP crates at the versions already locked (axum 0.8, hyper 1, rustls 0.23), taken directly rather than through the SDK's `rtc-bootstrap` feature |
-| Narrow org SDK seams | None required by the G1 proposal for v1. Phase 2 (non-custodial callers, end-to-end re-verification) would need core admission changes and a raw-proof pass-through; separately gated |
+| Narrow org SDK seams | Four, listed in §8 of the contract: `toward`, `reach`, `serve_org_calls` and the roster. The G1 proposal expected none for v1. Phase 2 (non-custodial callers, end-to-end re-verification) would need core admission changes and a raw-proof pass-through; separately gated |
 | Bearer token and quota ledger | New files of their own in `net/crates/net/adapters/serverless/src/`, compiled by the proof package as well |
 | Proofs | `net/crates/net/proofs/bearer/`, with its theorems and mutants; path filter in `.github/workflows/proofs-core.yml` |
 | Contract fixtures | New `net/crates/net/adapters/serverless/tests/fixtures/`, consumed by Rust and TS tests |
@@ -1076,8 +1076,8 @@ bounded; do not convert every optional follow-on into a prerequisite.
 - 2027-01-01 Stage 1: the contract's codecs, the request gate, the credential ledger and
   the quota meters (`adapters/serverless`), the npm client and handler
   (`sdk-serverless`), and one fixture that both reproduce. The four theorems are proved
-  and 51 broken versions are refused, on a local machine; whether that holds in CI is for
-  the PR to show. They are in `proofs/bearer` and not in `proofs/token`, which is about
+  and 51 broken versions are refused, on a local machine and since then in CI (run
+  53104660992, jobs `Core proofs (bearer, …)`, at `0475a84e3`). They are in `proofs/bearer` and not in `proofs/token`, which is about
   another token and another crate. The meters follow the order of the calls that the
   ledger makes under its lock; the ledger itself is tested and not proved. Nothing
   listens on a port yet.
@@ -1106,8 +1106,9 @@ bounded; do not convert every optional follow-on into a prerequisite.
   organization, a repeated request, and children that together ask for more than their
   parent has.
 - 2027-01-01 Stage 5: latency ranking is **deferred**, as G4 was closed. v1 ships the
-  fallback and says so: a call goes where this caller has the fewest calls open, and
-  otherwise to the lowest identity. Tested in both directions with two functions, one of
+  fallback and says so: of two providers, picked at random if there are more, a call goes
+  to the one with which this caller has fewer calls open, and if all are level to the
+  lowest identity. Tested in both directions with two functions, one of
   them slow: calls made meanwhile go to the other, and no failure of the first is
   followed by a second attempt anywhere.
 - 2027-01-01 Stage 6, the part that needs no account: `tests/npm.rs` packs the npm

@@ -46,6 +46,7 @@ Unpack the Verus release that [`proofs-core.yml`](../../../../../.github/workflo
 the Rust version it names, and `cargo-nocap` as it does. Then, from this directory:
 
     export NOCAP_VERUS_DIR=/path/to/verus
+    export RUSTUP_TOOLCHAIN=1.100.1   # the one it names: this repository pins another for everything else
     cargo nocap check --locked     # the proofs, a few seconds once Verus's library is built
     ./mutants.sh                   # 51 broken versions, each of which has to be refused
 

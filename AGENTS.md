@@ -13,7 +13,8 @@ The repository is **polyglot with one Rust core**:
 - `net/crates/net/sdk-ts/` — TypeScript SDK (pure-TS mirror, tested with vitest).
 - `net/crates/net/sdk-py/` — Python SDK (`net_sdk` package, pytest).
 - `net/crates/net/bindings/` — FFI shims: `go/*-ffi` (7 rlibs + `net-ffi` cdylib), `node/` (napi), `python/` (pyo3/maturin).
-- `net/crates/net/cli/` — `net-cli` binary (no lib target). `net/crates/net/deck/` — `net-deck` TUI. `net/crates/net/adapters/mcp/` — MCP bridge. `net/crates/net/payments/` — x402 payments. `net/crates/net/aggregator-daemon/`.
+- `net/crates/net/cli/` — `net-cli` binary (no lib target). `net/crates/net/deck/` — `net-deck` TUI. `net/crates/net/adapters/mcp/` — MCP bridge. `net/crates/net/payments/` — x402 payments. `net/crates/net/aggregator-daemon/`. `net/crates/net/adapters/serverless/` — `net-mesh-serverless`, the serverless forward (`net-forward`).
+- `net/crates/net/sdk-serverless/` — `@net-mesh/serverless`, the npm package that functions use to talk to the forward (vitest; `contract_v1.json` of the forward's tests holds both to the same bytes).
 - `go/` — Go bindings (cgo against a single Rust cdylib). Module `github.com/ai-2070/net/go`, Go 1.26.
 - `web/` — Next.js docs/marketing site (docs content lives in `web/src/content/docs/`).
 - `docs/` — design docs (`docs/internal/` plans/audits, `docs/misc/`). Crate-level design docs in `net/crates/net/docs/` (BEHAVIOR.md, SENSING.md, ORGANIZATIONS.md, TRANSPORT.md, etc.).
@@ -130,7 +131,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 # The first three feature lists are ci.yml's "Documentation" job, verbatim —
 # that job rustdocs the root plus net-cli, net-deck, net-aggregator-daemon,
 # net-mesh-sdk, net-mesh-sdk-macros, net-rpc-ffi, net-org-ffi, net-mesh-mcp,
-# net-mesh-wire and net-payments (ten `-p` steps).
+# net-mesh-serverless, net-mesh-wire and net-payments (eleven `-p` steps).
 #
 # `net-mesh-wire` is the tokio-free wire layer the core depends on, and it is
 # NOT reachable from the root `cargo doc` above — the root documents only

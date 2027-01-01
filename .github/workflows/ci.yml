@@ -1361,6 +1361,16 @@ jobs:
             echo "satisfy it compiles to a silent 0-test binary), or to UNPINNED_OK."
             exit 1
           fi
+          # net-mesh-serverless runs whole-crate, which passes over an ignored
+          # test without a word. Those have to be pinned by name.
+          { grep -lE '^[[:space:]]*#\[ignore' adapters/serverless/tests/*.rs || true; } \
+            | sed 's|adapters/serverless/tests/||; s|\.rs$||' | sort -u > /tmp/ignored_serverless.txt
+          missing=$(comm -23 /tmp/ignored_serverless.txt /tmp/pinned_serverless.txt)
+          if [ -n "$missing" ]; then
+            echo "::error::net-mesh-serverless test(s) with #[ignore] that no CI step runs by name:"
+            printf '  %s\n' $missing
+            exit 1
+          fi
           # The reverse drift, checked per crate: a pin that names no test in
           # the crate ITS OWN invocation runs in fails that run with a
           # confusing cargo error, so name it here instead. A pin attributed to

@@ -3,8 +3,9 @@
 //!
 //! A signed request is taken once. Its nonce is remembered for as long as its
 //! timestamp is good, and nothing stamped before the oldest thing that could have
-//! been forgotten is taken at all, so neither a restart nor a clock that is set
-//! back opens the past again.
+//! been forgotten is taken at all. So a restart does not open the past again, and
+//! neither does a clock that is set back. Both together do: nothing remembers over a
+//! restart how late it was.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 

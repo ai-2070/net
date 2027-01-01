@@ -35,7 +35,8 @@ where it did not. Those marked **(chosen)** were not separately reviewed by the 
 - Every JSON object is strict: an unknown field, a duplicate field or a missing
   required field is `malformed`. New fields need a new contract number.
 - `contract` is the integer `1`. Anything else is `unsupported_contract`.
-- Keys and ids are 64 lower-case hex digits. Payloads are standard padded base64 in
+- Keys and the ids of organizations, identities and credentials are 64 lower-case hex
+  digits. A nonce and a `call_id` are 32. Payloads are standard padded base64 in
   `payload_b64`; the bytes are opaque to the forward.
 - Times are integer Unix milliseconds unless the name ends in `_seconds`. Integers
   stay below 2^53.
@@ -87,13 +88,19 @@ net-serverless-request-v1
 **Freshness.** A signed request is accepted from 30 s before to 5 s after the
 forward's clock. Its nonce is remembered, per deployment, for as long as the request
 would be accepted. Nothing stamped at or before a forgotten nonce is accepted either, so
-setting the clock back does not reopen the past. At 16,384
+setting the clock back does not reopen the past while the forward runs. At 16,384
 remembered nonces the next request is refused as `busy`, never accepted unchecked.
 
 **After a restart** the nonces are gone. The newest request the previous process can
 have accepted was stamped no later than 5 s after it stopped. So until the forward's
 clock has passed `start + 5 s`, and for every request stamped at or before that, it
 answers `restarting`. Nothing was dispatched, so the client may sign again and resend.
+
+This counts on a clock that does not go back over the restart. If it does, a request that
+the previous process accepted after the time that the clock now shows is accepted once
+more when that time comes again. Only somebody who read it inside TLS can send it. No
+time is kept on disk against that: one wrong clock in the far future would then lock
+every deployment out until an operator notices.
 
 **Replies** carry `x-net-signature` under the forward's key, which is how a client
 knows that it talked to the forward it pinned:
@@ -254,7 +261,7 @@ with `code`.
 
 | Reply | Outcome |
 |---|---|
-| The wrapper's, for this `call_id` | As it says |
+| The wrapper's, for this `call_id` | As it says. A `refused` may have an empty `call_id`, and has one from the npm handler: what it refuses it may not have been able to read |
 | 403, 404, 413 or 429 without the wrapper's header | `platform_rejected`: the platform answered before the function ran |
 | The connection could not be opened | `platform_rejected` |
 | Anything else, or none in time | `unknown` |

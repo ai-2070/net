@@ -12,7 +12,8 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{Native, Org, Setup};
-use net_sdk::org::OrgClient;
+use net_sdk::org::{OrgClient, OrgSdkError};
+use net_serverless::state::MAX_DEPLOYMENTS;
 
 fn ps(what: &str) -> f64 {
     let pid = std::process::id().to_string();
@@ -27,8 +28,14 @@ fn ps(what: &str) -> f64 {
     })
 }
 
+/// How many there are. Nobody yet is none, and anything else that goes wrong is no
+/// number at all.
 async fn count(client: &OrgClient, service: &str) -> usize {
-    client.prepare(service).await.unwrap_or(0)
+    match client.prepare(service).await {
+        Ok(n) => n,
+        Err(OrgSdkError::Discovery(_)) => 0,
+        Err(e) => panic!("{service}: {e}"),
+    }
 }
 
 async fn until_count(client: &OrgClient, service: &str, n: usize) -> Duration {
@@ -49,10 +56,14 @@ async fn until_count(client: &OrgClient, service: &str, n: usize) -> Duration {
 
 #[tokio::main]
 async fn main() {
-    let n: usize = std::env::args()
-        .nth(1)
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(16);
+    let n: usize = match std::env::args().nth(1).map(|n| n.parse()) {
+        None => 16,
+        Some(Ok(n)) if (1..=MAX_DEPLOYMENTS).contains(&n) => n,
+        Some(_) => {
+            eprintln!("capacity [N]: 1 to {MAX_DEPLOYMENTS} deployments");
+            std::process::exit(2);
+        }
+    };
     let org = Org::new();
     let native = Native::start(&org, &[]).await;
     let client = native.client(&org);
@@ -87,7 +98,8 @@ async fn main() {
     let status = f.forward.status(net_serverless::forward::now_ms());
     let peers = status.deployments.iter().map(|d| d.peers).min();
 
-    f.withdraw("d0", "fn.load", 1).await;
+    let (status, reply) = f.withdraw("d0", "fn.load", 1).await;
+    assert_eq!(status, 200, "{reply}");
     let gone = until_count(&client, "fn.load", n - 1).await;
     println!(
         "deployments {n}: start {opened:.1?}, put {put:.1?} each, all found after {seen:.1?}, \

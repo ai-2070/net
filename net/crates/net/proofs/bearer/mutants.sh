@@ -94,6 +94,11 @@ run() {
   return $bad
 }
 
+# A name with a typo would test nothing, and that would look like success.
+for name in "$@"; do
+  mutations | cut -d'|' -f1 | grep -xF -- "$name" >/dev/null || { echo "no such mutant: $name" >&2; exit 2; }
+done
+
 pids=() bad=0
 for ((job = 0; job < JOBS; job++)); do run "$job" "$@" & pids+=($!); done
 for pid in "${pids[@]}"; do wait "$pid" || bad=1; done
