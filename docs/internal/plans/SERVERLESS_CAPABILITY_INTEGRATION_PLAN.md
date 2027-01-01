@@ -19,8 +19,11 @@ HTTP/authentication dependencies are gated below, not silently selected here.
 
 ## Status
 
-**Draft — G1 approved by the owner on 2026-12-30 (§3), together with the
-decisions in the next section. Not implementation-ready: G2–G5 remain open.**
+**In implementation since 2027-01-01, on the owner's instruction. Stage 0 is closed:
+[Serverless Contract v1](SERVERLESS_CONTRACT_V1.md) freezes the encodings, bounds and
+new API. G1 was approved on 2026-12-30 (§3); G2, G3 and G4 are closed by that contract,
+which marks the choices the owner has not reviewed separately. G5 is open: no cloud
+account is used without separate approval.**
 
 **Baseline: `master` at `a49b58e3a70e1d42f1412c3ac009857f9a160f9a`
 (re-checked 2026-12-17).** The plan was first refreshed on 2026-12-16 to
@@ -511,12 +514,14 @@ first, then orders candidates deterministically by lowest provider `EntityId`
 (`sdk/src/org/call.rs:13`). When sensing is active it applies an advisory
 sensed order, and a call deadline becomes a `ConsumerLatencyBudget` selection
 input (`:526–544`); that deadline path, `call_bytes_deadline`, is
-`#[doc(hidden)]` binding plumbing, not an application API. Among candidates
-with a live direct session, the first one wins (`:1482–1500`). The v1
-fallback should be stated honestly: with two healthy deployments and no
-sensing, every call goes to the deployment with the lower `EntityId`. That is
-stable but does not spread load. Whether the adapter feeds serverless start
-estimates (cold start included) into sensing is G4.
+`#[doc(hidden)]` binding plumbing, not an application API.
+
+**Changed since (read at `c7b40eb61`).** Without readiness evidence, selection now
+compares the caller's own open calls to each connected provider and keeps the lowest
+`EntityId` only when they are level (`sdk/src/org/call.rs:1653`, `select_spread`). So
+with two healthy deployments and no sensing, calls made one at a time all go to one
+of them, and calls made together spread. That is the v1 fallback, and G4 is closed
+with it: start estimates are not fed into sensing.
 
 ### 6. Bounded unary protocol and honest outcomes
 
@@ -965,6 +970,10 @@ per probe; docs-only planning requires no Cargo build.
 
 ## Open decisions and dispatch gates
 
+**As of 2027-01-01** G1 to G4 are closed, the last three by
+[Serverless Contract v1](SERVERLESS_CONTRACT_V1.md) §1. Only G5 is open. The table
+records what each gate asked.
+
 | Gate | Required decision | Blocks |
 |---|---|---|
 | G1 | Caller authority, provider identity/representation, signed or delegated HTTP-to-mesh binding. **Approved 2026-12-30 (§3): custodial per-deployment identities hosted by the adapter, with a shared identity for simple callers only** | Any production bridge or security claim |
@@ -1056,3 +1065,10 @@ bounded; do not convert every optional follow-on into a prerequisite.
   explicit call-shape field to the HTTP contract (§6, Stage 0), with `unary` as its
   only v1 value, so that streaming can be added later without breaking the contract.
   Documentation only.
+- 2027-01-01 Stage 0 closed, on the owner's instruction to start. Wrote
+  [Serverless Contract v1](SERVERLESS_CONTRACT_V1.md): encodings, bounds, outcomes,
+  signing transcripts, token and roster formats, the SDK additions and the negative
+  schedules. Read the SDK again at `c7b40eb61`. Two findings changed the plan: unsensed
+  selection spreads by open calls now (§5), and nothing in `OrgClient` can hold a call to
+  a named organization, so one narrow addition is needed. One departure from §8: no
+  subnet targets in v1, because the facade cannot enforce one. Documentation only.
