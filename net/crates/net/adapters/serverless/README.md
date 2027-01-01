@@ -28,6 +28,10 @@ net-mesh org sign-forward-roster --deployment orders=ENTITY@GENERATION \
 `roster.json` goes into the state directory. **`kill.json` does not**: keep it where
 whoever has to stop the forward finds it. Then `net-forward --state DIR run`.
 
+On Windows, restrict the state directory to the forward's own account yourself: its
+files take the permissions of the directory. Elsewhere they are made readable for their
+owner only.
+
 `forward.json` says what the operator decides: `peers` to connect to, `partners` whose
 members may connect, and `hosts` that functions may be on. Nothing is allowed there by
 default.

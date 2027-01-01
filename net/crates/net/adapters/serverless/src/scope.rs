@@ -129,7 +129,8 @@ impl ScopeDoc {
                     CapabilityDoc::Exact(name) => (true, contract::capability(name.clone())?),
                     CapabilityDoc::Prefix(text) => {
                         // What a name can start with: a name's letters, up to its length.
-                        contract::capability(format!("{text}0"))?;
+                        let end = if text.len() < 128 { "0" } else { "" };
+                        contract::capability(format!("{text}{end}"))?;
                         if text.is_empty() {
                             return Err(Code::Malformed);
                         }
@@ -197,6 +198,18 @@ pub(crate) mod tests {
             calls_per_minute: 10,
             max_active: 2,
         }
+    }
+
+    #[test]
+    fn a_prefix_may_be_as_long_as_a_name() {
+        let read = |text: String| {
+            let mut doc = doc();
+            doc.targets[0].capability = CapabilityDoc::Prefix(text);
+            doc.check().is_ok()
+        };
+        assert!(read("a".repeat(128)) && read("a".repeat(126) + "."));
+        // No name of 128 characters ends like that, so none starts with it.
+        assert!(!read("a".repeat(127) + ".") && !read("a".repeat(129)));
     }
 
     #[test]

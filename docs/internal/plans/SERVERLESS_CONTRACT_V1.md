@@ -263,8 +263,9 @@ address. The host has to be in the deployment's `offer` scope and allowed by the
 operator. Redirects are not followed and proxies from the environment are not used.
 The name is resolved by the forward; if **any** address is not a public one the
 delivery is refused, and the connection goes to an address that was checked. The
-operator may list hosts that may be private, and only there another port. For such a
-host the operator can name the one certificate to trust instead of the public ones.
+operator may list hosts that may be private, and only there another port: in the
+operator's entry, never in the URL. For such a host the operator can name the one
+certificate to trust instead of the public ones.
 
 Host, scope, lease and generation are checked again for every delivery. At most 256
 deliveries run at once, and 64 for one deployment; one more is `0xF501`.
@@ -352,8 +353,10 @@ partner's record has no such replacement and lasts until its 300 s run out.
 
 **Installing a renewal** takes a restart. The warning goes away with it.
 
-Secrets are owner-only. Files are replaced through a temporary one and a rename, and
-are on disk before the operation is answered.
+On Unix, secrets are owner-only and one that others can read is refused. On Windows
+they take the permissions of their directory: the operator has to restrict it, and the
+forward warns at every start. Files are replaced through a temporary one and a rename,
+and are on disk before the operation is answered.
 
 **Roster.** Signed by the organization root over
 

@@ -92,6 +92,15 @@ fn public(seed: &[u8; 32]) -> String {
     hex::encode(SigningKey::from_bytes(seed).verifying_key().to_bytes())
 }
 
+/// Remove files that were made for something that failed.
+fn forget(paths: &[&Path]) {
+    for path in paths {
+        if let Err(e) = std::fs::remove_file(path) {
+            eprintln!("net-forward: remove {} yourself: {e}", path.display());
+        }
+    }
+}
+
 fn init(
     state: &State,
     organization: String,
@@ -101,11 +110,13 @@ fn init(
     let text = |e: net_serverless::state::StateError| e.to_string();
     contract::key(&organization).map_err(|_| "--organization is not an id")?;
     let psk = State::read_secret(psk).map_err(text)?;
+    State::create_dir(&state.path("")).map_err(text)?;
     State::create_dir(&state.path("deployments")).map_err(text)?;
+    state.warn_if_open();
     let seed = random()?;
     // First, so that a second `init` stops here and changes nothing.
-    State::write_secret(&state.path("forward.key"), &seed).map_err(text)?;
-    State::write_secret(&state.path("mesh.psk"), &psk).map_err(text)?;
+    let key = state.path("forward.key");
+    State::write_secret(&key, &seed).map_err(text)?;
     let config = Config {
         organization,
         listen,
@@ -115,7 +126,15 @@ fn init(
         max_deployments: 16,
         max_payload_bytes: contract::DEFAULT_PAYLOAD_BYTES,
     };
-    State::write_json(&state.path("forward.json"), &config).map_err(text)?;
+    let secret = state.path("mesh.psk");
+    State::write_secret(&secret, &psk)
+        .and_then(|()| {
+            State::write_json(&state.path("forward.json"), &config)
+                .inspect_err(|_| forget(&[&secret]))
+        })
+        // So that it can be tried again.
+        .inspect_err(|_| forget(&[&key]))
+        .map_err(text)?;
     Ok(json!({
         "forward": public(&seed),
         "config": state.path("forward.json"),
@@ -138,21 +157,26 @@ fn add(
         scope.check().map_err(|_| "the scope is not valid")?;
     }
     state.config().map_err(text)?;
+    state.warn_if_open();
     let dir = state.identity_dir(label, shared);
     State::create_dir(&dir).map_err(text)?;
     let identity = random()?;
-    State::write_secret(&dir.join("identity.key"), &identity).map_err(text)?;
     let workload = match shared {
         true => None,
         false => Some(random()?),
     };
+    let key = dir.join("identity.key");
+    State::write_secret(&key, &identity).map_err(text)?;
     let deployment = Deployment {
         bind,
         workload_key: workload.as_ref().map(public),
         scope,
         disabled: false,
     };
-    State::write_json(&dir.join("deployment.json"), &deployment).map_err(text)?;
+    State::write_json(&dir.join("deployment.json"), &deployment)
+        // So that it can be tried again. Nobody has been told of that key.
+        .inspect_err(|_| forget(&[&key]))
+        .map_err(text)?;
     let entity = public(&identity);
     Ok(json!({
         "entity": entity,

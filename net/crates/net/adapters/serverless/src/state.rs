@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The state directory. Everything in it is for its owner only, and a file is
 //! replaced as a whole: written next to it, flushed, and renamed.
+//!
+//! On Windows the first is for whoever sets it up to see to. Files take the
+//! permissions of their directory there, and [`State::warn_if_open`] says so.
 
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use ed25519_dalek::SigningKey;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -127,7 +129,8 @@ pub struct State {
     dir: PathBuf,
 }
 
-static STAGED: AtomicU64 = AtomicU64::new(0);
+/// What is in the name of a file that is not complete yet.
+const STAGED: &str = ".tmp.";
 
 impl State {
     /// The state directory at `dir`. It is not looked at yet.
@@ -149,7 +152,7 @@ impl State {
         }
     }
 
-    /// Make a directory that only we can read.
+    /// Make a directory that only we can read, or make it so if it is there.
     pub fn create_dir(path: &Path) -> Result<(), StateError> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -158,7 +161,45 @@ impl State {
             use std::os::unix::fs::DirBuilderExt as _;
             builder.mode(0o700);
         }
-        builder.create(path).map_err(|e| fail(path, e))
+        builder.create(path).map_err(|e| fail(path, e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| fail(path, e))?;
+        }
+        Ok(())
+    }
+
+    /// Say so where this cannot keep the secrets to their owner.
+    pub fn warn_if_open(&self) {
+        #[cfg(not(unix))]
+        tracing::warn!(
+            state = %self.dir.display(),
+            "this directory holds the keys of every hosted identity, and on this system its files \
+             can be read by whoever may read the directory: let only the forward's own account"
+        );
+    }
+
+    /// Remove what a process that was killed in the middle of a write has left. Only
+    /// for whoever holds the lock.
+    pub(crate) fn clean(&self) {
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().contains(STAGED) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options.open(path)
     }
 
     /// Replace a file, or create it.
@@ -167,18 +208,13 @@ impl State {
     }
 
     fn put(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        let n = STAGED.fetch_add(1, Ordering::Relaxed);
+        // Not the process id, which is the same at every start in a container.
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(std::io::Error::other)?;
         let mut staged = path.as_os_str().to_os_string();
-        staged.push(format!(".tmp.{}.{n}", std::process::id()));
+        staged.push(format!("{STAGED}{}", hex::encode(random)));
         let staged = PathBuf::from(staged);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&staged)?;
+        let mut file = Self::create_new(&staged)?;
         let written = file
             .write_all(bytes)
             .and_then(|()| file.sync_all())
@@ -187,9 +223,13 @@ impl State {
             let _ = std::fs::remove_file(&staged);
         }
         written?;
-        // The rename is on disk once the directory is.
+        Self::sync_parent(path)
+    }
+
+    /// A new name is on disk once its directory is.
+    fn sync_parent(_path: &Path) -> std::io::Result<()> {
         #[cfg(unix)]
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = _path.parent() {
             std::fs::File::open(parent)?.sync_all()?;
         }
         Ok(())
@@ -237,12 +277,21 @@ impl State {
         contract::key(text.trim_end()).map_err(|_| fail(path, "not 64 lower-case hex digits"))
     }
 
-    /// Write 32 secret bytes to a file that is not there yet.
+    /// Write 32 secret bytes to a file that is not there yet. Of two that try this at
+    /// once, one is refused.
     pub fn write_secret(path: &Path, secret: &[u8; 32]) -> Result<(), StateError> {
-        if path.exists() {
-            return Err(fail(path, "already there"));
+        let mut file = Self::create_new(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => fail(path, "already there"),
+            _ => fail(path, e),
+        })?;
+        let written = file
+            .write_all(format!("{}\n", hex::encode(secret)).as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| Self::sync_parent(path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(path);
         }
-        Self::write(path, format!("{}\n", hex::encode(secret)).as_bytes())
+        written.map_err(|e| fail(path, e))
     }
 
     /// `forward.json`.
@@ -269,9 +318,13 @@ impl State {
         };
         let mut labels = Vec::new();
         for entry in entries {
-            let name = entry.map_err(|e| fail(&path, e))?.file_name();
+            let entry = entry.map_err(|e| fail(&path, e))?;
+            let name = entry.file_name();
             // Anything else, such as a desktop's index file, is not a deployment.
-            if let Some(name) = name.to_str().filter(|n| contract::is_label(n)) {
+            if let Some(name) = name
+                .to_str()
+                .filter(|n| contract::is_label(n) && entry.path().is_dir())
+            {
                 labels.push(name.to_string());
             }
         }
@@ -337,6 +390,59 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
             assert!(State::read_secret(&path).is_err());
         }
+    }
+
+    #[test]
+    fn of_all_that_write_a_secret_at_once_one_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k");
+        let wrote: Vec<u8> = std::thread::scope(|scope| {
+            let path = &path;
+            let all: Vec<_> = (0..16u8)
+                .map(|i| scope.spawn(move || State::write_secret(path, &[i; 32]).ok().map(|()| i)))
+                .collect();
+            all.into_iter().filter_map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(wrote.len(), 1);
+        assert_eq!(State::read_secret(&path).unwrap(), [wrote[0]; 32]);
+    }
+
+    #[test]
+    fn what_a_killed_process_left_is_removed_and_in_nobodys_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::at(dir.path());
+        for name in ["seen.json.tmp.1.0", "seen.json.tmp.0011223344556677"] {
+            std::fs::write(state.path(name), "{").unwrap();
+        }
+        State::write_json(&state.path("seen.json"), &1).unwrap();
+        state.clean();
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["seen.json"]);
+    }
+
+    #[test]
+    fn only_a_directory_is_a_deployment() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::at(dir.path());
+        let made = state.identity_dir("orders", false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(&made)
+                .unwrap();
+            State::create_dir(&made).unwrap();
+            let mode = std::fs::metadata(&made).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        State::create_dir(&made).unwrap();
+        std::fs::write(state.identity_dir("notes", false), "x").unwrap();
+        assert_eq!(state.labels().unwrap(), ["orders"]);
     }
 
     #[test]

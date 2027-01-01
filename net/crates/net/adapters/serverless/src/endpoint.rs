@@ -103,7 +103,8 @@ impl Endpoint {
         if !is_host(host) || !policy.allows(host) {
             return Err(Code::HostNotAllowed);
         }
-        // The port of a private host is the operator's to say.
+        // The port of a private host is the operator's to say, in its `addr`. The URL
+        // has none there, either, and the connection goes to the operator's.
         if url.port().is_some() {
             return Err(Code::HostNotAllowed);
         }
@@ -149,6 +150,7 @@ mod tests {
             "https://a.fn.example.com/",
             "https://other.example/",
             "https://fn.example.com:8443/",
+            "https://fn.internal:8443/",
             "https://fn.example.com./",
             "https://169.254.169.254/latest/meta-data",
             "https://0x7f.1/",

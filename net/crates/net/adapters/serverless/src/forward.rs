@@ -157,6 +157,8 @@ impl Forward {
         let lock = std::fs::File::create(state.path("lock")).map_err(text)?;
         lock.try_lock()
             .map_err(|_| "another forward is running on this state directory")?;
+        state.clean();
+        state.warn_if_open();
         let key = state.forward_key().map_err(text)?;
         let public = key.verifying_key().to_bytes();
         let organization = contract::key(&config.organization).map_err(text)?;

@@ -10,6 +10,7 @@ use common::*;
 use net_sdk::org::DispatcherScope;
 use net_serverless::contract::{self, CONTRACT};
 use net_serverless::forward::{now_ms, Forward};
+use net_serverless::state::State;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt as _;
 
@@ -210,12 +211,23 @@ async fn the_operator_sets_up_and_runs_it_from_the_command_line() {
         "--psk-file",
         psk.to_str().unwrap(),
     ];
+    // One that fails halfway can be tried again.
+    let state = State::at(fresh.dir.path());
+    let config = state.path("forward.json");
+    std::fs::create_dir(&config).unwrap();
+    assert!(cli(&fresh, &init).unwrap_err().contains("forward.json"));
+    std::fs::remove_dir(&config).unwrap();
     let reply = cli(&fresh, &init).unwrap();
     assert_eq!(reply["forward"].as_str().unwrap().len(), 64);
     assert!(cli(&fresh, &init).unwrap_err().contains("already there"));
     let scope = fresh.dir.path().join("scope.json");
     std::fs::write(&scope, serde_json::to_vec(&fresh.scope(&org)).unwrap()).unwrap();
     let add = ["add", "orders", "--scope", scope.to_str().unwrap()];
+    let file = state.identity_dir("orders", false);
+    let file = file.join("deployment.json");
+    std::fs::create_dir_all(&file).unwrap();
+    assert!(cli(&fresh, &add).unwrap_err().contains("deployment.json"));
+    std::fs::remove_dir(&file).unwrap();
     let reply = cli(&fresh, &add).unwrap();
     assert_eq!(reply["workload_key"].as_str().unwrap().len(), 64);
     assert!(cli(&fresh, &add).unwrap_err().contains("already there"));
