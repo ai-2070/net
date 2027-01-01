@@ -1,0 +1,139 @@
+docs/internal/plans/SERVERLESS_CAPABILITY_INTEGRATION_PLAN.md
+  s_818f958fbb6166::t_310960d653a688 657,746,1075-1082
+net/crates/net/proofs/bearer/.gitignore
+  s_818f958fbb6166::t_e6b06f0fb0d6cd 1
+net/crates/net/sdk-serverless/.gitignore
+  s_818f958fbb6166::t_e4855b38034853 1-3
+  s_818f958fbb6166::t_d7467f5b775812 4
+net/crates/net/sdk-serverless/LICENSE-MIT
+  s_818f958fbb6166::t_e4855b38034853 1-21
+net/crates/net/sdk-serverless/src/lambda.ts
+  s_818f958fbb6166::t_e4855b38034853 1-42
+net/crates/net/proofs/bearer/README.md
+  s_818f958fbb6166::t_cf2e3f02dcd1ae 1-54
+net/crates/net/adapters/serverless/tests/contract_fixture.rs
+  s_818f958fbb6166::t_cf2e3f02dcd1ae 434
+  s_818f958fbb6166::t_3a996b25bdbe88 1-433,435-563
+net/crates/net/sdk-serverless/src/contract.ts
+  s_818f958fbb6166::t_e4855b38034853 1-191
+net/crates/net/sdk-serverless/src/handler.ts
+  s_818f958fbb6166::t_e4855b38034853 1-180
+  s_818f958fbb6166::t_1641dac99467a9 181-186
+docs/internal/plans/SERVERLESS_CONTRACT_V1.md
+  s_818f958fbb6166::t_cf2e3f02dcd1ae 87-89,158-160,337-339
+.github/scripts/check-versions.py
+  s_818f958fbb6166::t_cf2e3f02dcd1ae 64
+net/crates/net/proofs/bearer/src/quota.rs
+  s_818f958fbb6166::t_6e8812f8d0cde3 7,12,20,26,32,42,46,50,57,64,71,77,81,86,92,104,184,197,235,254,277,285,301,317,322,334,448
+  s_818f958fbb6166::t_c3646001b25cc8 1-6,8-11,13-19,21-25,27-31,33-41,43-45,47-49,51-56,58-63,65-70,72-76,78-80,82-85,87-91,93-103,105-159,185-190,192,194-196,198-203,205,207,227,232-234,236-253,255-276,278,281-284,286-293,295-300,302-309,312-316,319-321,323-332,335-412,437,445-447,449-471,476-483,491,493,570-575,577-610,612-636,638-655,657-680,682-688,720-730,734,736-739,741,744-747
+  s_818f958fbb6166::t_5efd188985f134 279-280,294,310-311,318,681
+  s_818f958fbb6166::t_3555d06a8445e8 160-183,191,193,204,206,208-226,228-231,333,413-436,438-444,472-475,492,576,611,637,656,731
+  s_818f958fbb6166::t_08159700959336 484-490,494-569,689-719,732-733,735,740,742-743
+net/crates/net/adapters/serverless/LICENSE-MIT
+  s_818f958fbb6166::t_0b9a6a06ef7dba 1-21
+net/crates/net/proofs/bearer/src/lib.rs
+  s_818f958fbb6166::t_e6b06f0fb0d6cd 1-7,10-12
+  s_818f958fbb6166::t_c3646001b25cc8 8-9,13-14
+net/crates/net/proofs/bearer/src/scope.rs
+  s_818f958fbb6166::t_e6b06f0fb0d6cd 1-6,8-29,31-69,71-76,78-229,231-242,244-283,291
+  s_818f958fbb6166::t_30ef62976d3052 284-290
+  s_818f958fbb6166::t_7af4b157850daf 7,30,70,77,230,243
+net/crates/net/proofs/bearer/Cargo.toml
+  s_818f958fbb6166::t_e6b06f0fb0d6cd 1-21
+net/crates/net/adapters/serverless/LICENSE-APACHE
+  s_818f958fbb6166::t_0b9a6a06ef7dba 1-190
+net/crates/net/adapters/serverless/src/quota_rules.rs
+  s_818f958fbb6166::t_95e4546b934363 238-239,292-293
+  s_818f958fbb6166::t_c3646001b25cc8 1-17,19-36,38-45,48-52,54-56,58-75,78-85,90-114,117-121,124-136,139-184,186-207,210-237,240-277,279-291,294-312
+  s_818f958fbb6166::t_c9956e78207432 86-89
+  s_818f958fbb6166::t_6e8812f8d0cde3 18,37,46-47,57,77,138,185,278
+  s_818f958fbb6166::t_3555d06a8445e8 76,115-116,122-123,137,208-209
+  s_818f958fbb6166::t_30ef62976d3052 53
+net/crates/net/sdk-serverless/tsconfig.json
+  s_818f958fbb6166::t_e4855b38034853 1-17
+net/crates/net/adapters/serverless/tests/fixtures/contract_v1.json
+  s_818f958fbb6166::t_310960d653a688 839
+  s_818f958fbb6166::t_3a996b25bdbe88 1-838,840-1197
+net/crates/net/sdk-serverless/src/client.ts
+  s_818f958fbb6166::t_e4855b38034853 1-291
+net/crates/net/sdk-serverless/package.json
+  s_818f958fbb6166::t_e4855b38034853 1-39
+net/crates/net/adapters/serverless/src/scope_rules.rs
+  s_818f958fbb6166::t_e6b06f0fb0d6cd 1-126,128-131,133-160,162-172,174-319,321-339
+  s_818f958fbb6166::t_30ef62976d3052 132,161
+  s_818f958fbb6166::t_7af4b157850daf 127,173,320
+net/crates/net/Cargo.toml
+  s_818f958fbb6166::t_0b9a6a06ef7dba 11
+.github/workflows/proofs-core.yml
+  s_818f958fbb6166::t_cf2e3f02dcd1ae 5,29-30,59
+net/crates/net/sdk-serverless/src/index.ts
+  s_818f958fbb6166::t_e4855b38034853 1-6
+net/crates/net/adapters/serverless/Cargo.toml
+  s_818f958fbb6166::t_0b9a6a06ef7dba 1-21,23-44
+  s_818f958fbb6166::t_c9956e78207432 22
+net/crates/net/adapters/serverless/src/lib.rs
+  s_818f958fbb6166::t_3a996b25bdbe88 13,18
+  s_818f958fbb6166::t_0b9a6a06ef7dba 1-12,14-17,19-22
+net/crates/net/proofs/bearer/mutants.sh
+  s_818f958fbb6166::t_08cdb6796dfa50 1-57,59-100
+  s_818f958fbb6166::t_3a996b25bdbe88 58
+net/crates/net/adapters/serverless/src/ledger.rs
+  s_818f958fbb6166::t_0b9a6a06ef7dba 1-187,192-500,505-513,518-524,534,540-542,547-556,564-590,595-613,618-621,628-629,634-644,649-653,657-665,669-692
+  s_818f958fbb6166::t_c9956e78207432 188-191,501-504,514-517,525-533,535-539,543-546,557-563,591-594,614-617,622-627,630-633,645-648,654-656,666-668
+.github/workflows/ci.yml
+  s_818f958fbb6166::t_cf2e3f02dcd1ae 6921-6975,7242-7243
+  s_818f958fbb6166::t_21e625a446db3a 7244-7246
+net/crates/net/adapters/serverless/tests/dependency_boundary.rs
+  s_818f958fbb6166::t_c9956e78207432 15-18,23-26
+  s_818f958fbb6166::t_0b9a6a06ef7dba 1-14,19-22,27-28
+net/crates/net/sdk-serverless/test/handler.test.ts
+  s_818f958fbb6166::t_0b2da2a45f5330 1-172
+net/crates/net/sdk-serverless/src/signing.ts
+  s_818f958fbb6166::t_e4855b38034853 1-87
+net/crates/net/adapters/serverless/src/scope.rs
+  s_818f958fbb6166::t_c9956e78207432 241-254
+  s_818f958fbb6166::t_0b9a6a06ef7dba 1-240,255-259
+net/crates/net/sdk-serverless/LICENSE-APACHE
+  s_818f958fbb6166::t_e4855b38034853 1-190
+net/crates/net/sdk-serverless/tsconfig.test.json
+  s_818f958fbb6166::t_e4855b38034853 1-13
+net/crates/net/adapters/serverless/src/gate.rs
+  s_818f958fbb6166::t_3a996b25bdbe88 1-235
+net/crates/net/adapters/serverless/src/contract.rs
+  s_818f958fbb6166::t_0b9a6a06ef7dba 1-150,154-699,707-739,768-769,774-775,781-782
+  s_818f958fbb6166::t_c9956e78207432 151-153,700-706,740-767,770-773,776-780
+net/crates/net/Cargo.lock
+  s_818f958fbb6166::t_4109060f87dfa6 3708-3724
+net/crates/net/proofs/bearer/Cargo.lock
+  s_818f958fbb6166::t_496ed18b1d0a97 1-149
+net/crates/net/sdk-serverless/README.md
+  s_818f958fbb6166::t_1f5e85b256c68e 1-58
+net/crates/net/sdk-serverless/examples/caller.ts
+  s_818f958fbb6166::t_ae8d79c278cdbf 1-29
+net/crates/net/sdk-serverless/examples/provider.ts
+  s_818f958fbb6166::t_13b5f9273ab061 1-19
+net/crates/net/sdk-serverless/examples/register.ts
+  s_818f958fbb6166::t_d847e804d97b69 1-25
+net/crates/net/sdk-serverless/test/client.test.ts
+  s_818f958fbb6166::t_88f2d41512cc9c 1-169
+net/crates/net/sdk-serverless/test/contract.test.ts
+  s_818f958fbb6166::t_2096df4868d1dc 1-84
+net/crates/net/sdk-serverless/test/fixture.ts
+  s_818f958fbb6166::t_b66f9813923166 1-31
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0475a84e3dfcc9dee768e985010637999ae054b5",
+  "prompts": {},
+  "sessions": {
+    "s_818f958fbb6166": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ff370afb-801c-4edb-a4a3-5819b3253f85",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
