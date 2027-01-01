@@ -156,8 +156,10 @@ pub struct OrgCall {
 }
 
 impl OrgCall {
-    /// Resolves once the caller has cancelled. What the handler returns after that is
-    /// not sent.
+    /// Resolves once nobody waits for this call any more: its caller has cancelled or
+    /// its time is over, its session was replaced, the authority it was admitted under
+    /// was revoked, or this service is no longer served. What the handler returns after
+    /// that is not sent.
     ///
     /// Takes nothing from the call, so that it can wait while the handler uses it.
     pub fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {

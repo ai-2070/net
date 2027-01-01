@@ -10,9 +10,12 @@ export interface Context {
   callId: string;
   capability: string;
   caller: c.Caller;
-  /** When the caller stops waiting, Unix milliseconds. */
+  /**
+   * When the caller has stopped waiting for sure, Unix milliseconds. This is up to 10 s after the deadline that it
+   * named, because its clock may be that far behind.
+   */
   deadlineAt: number;
-  /** Aborts at the deadline. */
+  /** Aborts at `deadlineAt`. */
   signal: AbortSignal;
 }
 

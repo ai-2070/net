@@ -55,7 +55,7 @@ pub struct Parcel<'a> {
     pub capability: &'a str,
     /// The registration it was called under.
     pub generation: u64,
-    /// When the caller stops waiting, Unix milliseconds.
+    /// When the caller has stopped waiting for sure, Unix milliseconds.
     pub deadline_at: u64,
     /// Who called.
     pub caller: Caller,

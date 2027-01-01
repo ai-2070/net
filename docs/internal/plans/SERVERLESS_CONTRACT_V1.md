@@ -225,6 +225,11 @@ net-serverless-delivery-v1
   forward key (32) | deployment label | timestamp | nonce (16) | SHA-256(body) (32)
 ```
 
+`deadline_at` is 10 s after the deadline that the caller named, and at most 300 s from
+now. A deadline is a time of the calling node's clock, which the mesh allows to be 10 s
+behind. Taken as it is, a short call from such a node would be refused or cut short
+here, after its admission. A caller that stops waiting earlier ends the request (below).
+
 The wrapper checks, before any application code: the pinned forward key, the
 signature, the timestamp (30 s and 5 s, as above), the deployment label, the contract,
 `call_shape`, that it has a handler for the capability, and that the deadline has not

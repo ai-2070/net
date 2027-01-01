@@ -984,15 +984,20 @@ async fn deliver(
     let endpoint = inner
         .endpoint(&deployment, &capability, &live, now)
         .map_err(|_| ended())?;
+    // The caller's clock may be behind ours, and then its deadline looks as if it were
+    // sooner, or over. The mesh has let the call in, so it is not for us to refuse it.
+    // A caller that stops waiting says so, and that ends the request in time.
+    let deadline = call
+        .deadline_unix_ms
+        .map_or(now + contract::DEFAULT_DEADLINE_MS, |at| {
+            at.saturating_add(contract::CLOCK_TOLERANCE_MS)
+        });
     let latest = now + contract::MAX_DEADLINE_MS;
     let parcel = Parcel {
         deployment: &deployment,
         capability: &capability,
         generation,
-        deadline_at: call
-            .deadline_unix_ms
-            .unwrap_or(now + contract::DEFAULT_DEADLINE_MS)
-            .min(latest),
+        deadline_at: deadline.min(latest),
         caller: Caller {
             entity: hex::encode(call.caller.entity.as_bytes()),
             acting_org: hex::encode(call.caller.acting_org.as_bytes()),
@@ -1005,7 +1010,7 @@ async fn deliver(
     let delivered = tokio::select! {
         delivered = inner.courier.deliver(&endpoint, parcel, now) => delivered,
         // The request ends with its connection. The function may still run.
-        () = call.cancelled() => Delivered::Unknown("the caller cancelled".into()),
+        () = call.cancelled() => Delivered::Unknown("the call was ended".into()),
     };
     let (outcome, result) = match delivered {
         Delivered::Ok(body) => ("ok", Ok(body)),

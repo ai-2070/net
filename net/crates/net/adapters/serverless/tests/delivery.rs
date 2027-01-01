@@ -220,8 +220,9 @@ async fn a_function_gets_exactly_the_call_and_the_caller_its_answer() {
         ("orders", "fn.a")
     );
     assert_eq!((d.generation, d.call_shape.as_str()), (1, "unary"));
+    // The clocks may differ, so it is given longer than the caller waits.
     let left = d.deadline_at - timestamp;
-    assert!((5_000..=9_000).contains(&left), "{left}");
+    assert!((15_000..=19_000).contains(&left), "{left}");
     assert_eq!(d.caller.entity, w.native.peer().entity);
     assert_eq!(d.caller.acting_org, w.org.hex());
     assert_eq!(d.caller.provider_org, w.org.hex());
@@ -277,6 +278,7 @@ async fn a_caller_that_stops_waiting_ends_the_request() {
     let w = world(HOST).await;
     w.function.does(Does::Stalls);
     let body = bytes::Bytes::new();
+    let started = tokio::time::Instant::now();
     let late = w
         .client
         .call_bytes_deadline("fn.a", body.clone(), 1_000, 0)
@@ -300,6 +302,8 @@ async fn a_caller_that_stops_waiting_ends_the_request() {
         (w.function.hung_up_on.load(Ordering::SeqCst) == 1).then_some(())
     })
     .await;
+    // When it stopped, and not when everybody's clock agrees that it has.
+    assert!(started.elapsed() < Duration::from_secs(5));
 
     let token = w.client.reserve_cancel_token();
     let (client, other) = (w.client.clone(), w.client.clone());

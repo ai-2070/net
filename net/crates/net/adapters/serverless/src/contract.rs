@@ -26,6 +26,9 @@ pub const MAX_DEADLINE_MS: u64 = 300_000;
 pub const MAX_AGE_MS: u64 = 30_000;
 /// How far a signed message's clock may be ahead of ours.
 pub const MAX_AHEAD_MS: u64 = 5_000;
+/// How far the clock of a calling node may be behind, as the mesh allows it
+/// (`DEADLINE_SKEW_TOLERANCE_NS`). The deadline of a call is a time of that clock.
+pub const CLOCK_TOLERANCE_MS: u64 = 10_000;
 /// The shortest and the longest lease.
 pub const LEASE_SECONDS: std::ops::RangeInclusive<u64> = 60..=7 * 24 * 60 * 60;
 /// The lease when none is asked for.
@@ -316,7 +319,8 @@ pub struct Delivery {
     pub generation: u64,
     /// Names this call in both directions.
     pub call_id: String,
-    /// When the caller stops waiting.
+    /// When the caller has stopped waiting for sure: [`CLOCK_TOLERANCE_MS`] after the
+    /// deadline that it named.
     pub deadline_at: u64,
     /// Who called.
     pub caller: Caller,
