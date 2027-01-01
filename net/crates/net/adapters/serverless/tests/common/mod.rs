@@ -362,6 +362,7 @@ impl Setup {
     }
 
     pub async fn start(&self) -> Running {
+        let started = std::time::Instant::now();
         let forward = self.open().await;
         let server = Server::start(forward.clone()).await.unwrap();
         // Everything signed before this could be a repeat from before the start.
@@ -369,6 +370,7 @@ impl Setup {
         Running {
             public: self.forward.verifying_key().to_bytes(),
             workloads: self.workloads.clone(),
+            started,
             forward,
             server,
         }
@@ -382,6 +384,8 @@ pub fn write_grant(path: &Path, grant: &impl serde::Serialize) {
 pub struct Running {
     pub public: [u8; 32],
     pub workloads: BTreeMap<String, SigningKey>,
+    /// Just before it started.
+    pub started: std::time::Instant,
     pub forward: Forward,
     pub server: Server,
 }

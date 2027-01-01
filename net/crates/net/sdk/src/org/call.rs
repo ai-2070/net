@@ -651,7 +651,7 @@ impl OrgClient {
             .node
             .call(provider.node_id(), service, request, opts)
             .await
-            .map_err(map_rpc_error)?;
+            .map_err(map_unary_error)?;
 
         Ok(reply.body)
     }
@@ -743,7 +743,7 @@ impl OrgClient {
             .node
             .call(provider.node_id(), service, request, opts)
             .await
-            .map_err(map_rpc_error)?;
+            .map_err(map_unary_error)?;
 
         Ok(reply.body)
     }
@@ -2544,6 +2544,17 @@ fn map_rpc_error(e: RpcError) -> OrgSdkError {
     }
 }
 
+/// [`map_rpc_error`] for a UNARY call, whose caller has to know whether it may
+/// have run. An engine that ends a call which it had admitted also answers
+/// `0x0009`, and says with a header that the handler ran. That is no refusal,
+/// so it stays `Rpc`, where [`RpcError::handler_ran`] tells it apart.
+fn map_unary_error(e: RpcError) -> OrgSdkError {
+    if e.handler_ran() {
+        return OrgSdkError::Rpc(e);
+    }
+    map_rpc_error(e)
+}
+
 /// The coarse reason carried by a `0x0009` response, if it decodes.
 ///
 /// `emit_admission_denial` ships the reason as a one-byte BODY; the caller-side
@@ -2601,6 +2612,31 @@ mod tests {
                 other => panic!("expected AdmissionDenied, got {other:?}"),
             }
         }
+    }
+
+    /// A denial that comes after the handler ran is none: whoever takes it for
+    /// one calls again, and it runs again.
+    #[test]
+    fn a_denial_after_the_handler_ran_is_not_a_refusal() {
+        let RpcError::ServerError {
+            status, message, ..
+        } = denial(CoarseAdmissionReason::Denied)
+        else {
+            unreachable!()
+        };
+        let late = RpcError::ServerError {
+            status,
+            message,
+            headers: vec![("nrpc-handler-ran".to_string(), b"1".to_vec())],
+        };
+        match map_unary_error(late) {
+            OrgSdkError::Rpc(e) => assert!(e.handler_ran()),
+            other => panic!("expected Rpc, got {other:?}"),
+        }
+        assert!(matches!(
+            map_unary_error(denial(CoarseAdmissionReason::Denied)),
+            OrgSdkError::AdmissionDenied(CoarseAdmissionReason::Denied)
+        ));
     }
 
     /// An undecodable body still reports a denial — the least-informative

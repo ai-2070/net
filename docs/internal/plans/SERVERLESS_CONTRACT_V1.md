@@ -191,6 +191,7 @@ the provider's code is `refused` or `denied`:
 | No session with the provider | `refused`, `provider_not_connected` |
 | The provider has no room | `refused`, `busy` |
 | Admission refused | `denied` |
+| Admission let it in, and its authority ended while it ran | `unknown` |
 | An application status (`0x8000` and up, but those above) | `app_error` |
 | A panic, a service that stopped meanwhile, a lost or oversized answer, a lost connection | `unknown` |
 
@@ -388,11 +389,16 @@ in the status, in the health report, and in the reply to every lease renewal
 | `Mesh::serve_org_calls` and `OrgCall` | A byte handler learns neither the caller's deadline, which the delivery has to name, nor that the caller has cancelled, which ends the request (added in Stage 3) |
 | `org::ForwardRoster` | An object signed by the organization root, which the CLI signs and the forward checks |
 
-Nothing in the core, in admission, on the wire or in the leaf changes.
+Nothing in admission or in the leaf changes, and no message gets a new form. One thing
+in the core does: when the authority of a unary call ends while it runs, the provider
+answers with the status of a refusal. It now adds the header that says that the handler
+ran (`nrpc-handler-ran`), which existed already for replies that cannot be delivered.
+Without it nobody can tell `denied` from `unknown`. **A provider of an older version does
+not send it**, and a call that was ended there in this way is still told as `denied`.
 
 **Selection changed since the plan's baseline.** Without readiness evidence,
 `OrgClient` no longer always takes the lowest `EntityId`. It compares its own open
-calls and keeps the lowest id only when they are level
+calls to two providers picked at random, and keeps the lowest id only when all are level
 (`sdk/src/org/call.rs:1653`). Calls made one at a time still all go to one deployment;
 calls made together spread. The plan's §5 is corrected.
 

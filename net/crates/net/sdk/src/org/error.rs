@@ -40,6 +40,9 @@ pub enum OrgSdkError {
     Discovery(#[from] OrgDiscoveryError),
 
     /// The provider's admission engine refused the call (`RpcStatus 0x0009`).
+    /// A unary call did not run then: one that was admitted, and whose authority
+    /// ended while it ran, is an [`Rpc`](Self::Rpc) error for which
+    /// [`RpcError::handler_ran`] is true.
     /// The reason is the coarse wire bucket by design — see the module docs.
     #[error("org admission denied by provider: {0:?}")]
     AdmissionDenied(CoarseAdmissionReason),

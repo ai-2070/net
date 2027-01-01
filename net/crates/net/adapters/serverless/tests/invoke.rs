@@ -12,9 +12,11 @@ use net_sdk::capabilities::CapabilitySet;
 use net_sdk::mesh_rpc::ServeHandle;
 use net_sdk::org::{
     CapabilityAuthorityId, DispatcherScope, GrantRights, GrantTargetScope, OrgAccess, OrgCaller,
-    OrgCapabilityGrant, OrgHandlerError,
+    OrgCapabilityGrant, OrgDispatcherGrant, OrgGrantRevocationBundle, OrgHandlerError,
+    RevocationMaterial, RevocationMaterialKind, RevokedGrant, RevokedGrantKind,
 };
 use net_serverless::scope::{CapabilityDoc, ScopeDoc, TargetDoc, Verb};
+use net_serverless::state::State;
 use parking_lot::Mutex;
 use serde_json::json;
 
@@ -345,6 +347,49 @@ async fn membership_alone_calls_nobody_and_a_dispatcher_grant_only_what_it_names
     assert_eq!(calls.runs(), before);
 }
 
+/// The provider's admission let the call in and then ended it, with the word that it
+/// has for a refusal. Whoever believes that pays twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_grant_is_revoked_while_it_runs_was_not_refused() {
+    #[derive(serde::Deserialize)]
+    struct File {
+        grant: OrgDispatcherGrant,
+    }
+    let org = Org::new();
+    let native = Native::start(&org, &[]).await;
+    let calls = Calls::default();
+    let _s = calls
+        .serve(&native, "fn.slow", OrgAccess::SameOrg, "slow")
+        .await;
+    let mut setup = Setup::new(&org);
+    setup.config.peers = vec![native.peer()];
+    let dir = setup.add(&org, "orders");
+    let f = setup.run(&org, 1).await;
+    until_connected(&f, "orders", &org, "fn.slow").await;
+
+    let File { grant } = State::read_json(&dir.join("dispatcher-any.json")).unwrap();
+    let revoked = RevokedGrant {
+        kind: RevokedGrantKind::Dispatcher,
+        grant_id: grant.revocation_id(),
+        not_after: grant.not_after,
+    };
+    let (told, ()) = tokio::join!(f.invoke("orders", &org, "fn.slow"), async {
+        until("it runs", || async { (calls.runs() == 1).then_some(()) }).await;
+        let bundle = OrgGrantRevocationBundle::try_issue(&org.key, [revoked]).unwrap();
+        native
+            .mesh
+            .apply_org_revocation_material(&RevocationMaterial {
+                kind: RevocationMaterialKind::Grants,
+                bytes: bundle.to_bytes(),
+            })
+            .unwrap();
+    });
+    assert_eq!(told, "unknown bad_reply");
+    // And one that did not get that far was.
+    assert_eq!(f.invoke("orders", &org, "fn.slow").await, "denied denied");
+    assert_eq!(calls.runs(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn narrower_tokens_add_nothing_to_what_their_parent_may_use() {
     let org = Org::new();
@@ -366,6 +411,7 @@ async fn narrower_tokens_add_nothing_to_what_their_parent_may_use() {
         .await
         .unwrap();
     let ready = ready.0.reveal();
+    let forward_started = f.started;
     for service in ["fn.a", "fn.slow"] {
         let query = json!({ "contract": 1, "organization": org.hex(), "capability": service });
         until(service, || async {
@@ -403,6 +449,13 @@ async fn narrower_tokens_add_nothing_to_what_their_parent_may_use() {
             children
         }
     };
+
+    // The minutes are counted from the start of the forward. All of what follows has to
+    // be in one of them.
+    let into = forward_started.elapsed().as_secs() % 60;
+    if into > 35 {
+        tokio::time::sleep(Duration::from_secs(62 - into)).await;
+    }
 
     // Delegating was four of the ten, so six are left for all children together.
     let children = family(10, 8).await;
