@@ -1,0 +1,21 @@
+docs/internal/plans/SERVERLESS_CAPABILITY_INTEGRATION_PLAN.md
+  s_818f958fbb6166::t_75b42479d6203d 22-26,517-524,973-976,1068-1074
+docs/internal/plans/SERVERLESS_CONTRACT_V1.md
+  s_818f958fbb6166::t_f92a924ad7f9b5 1-344
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5d376c7797b2f834c19a717988533b4f3f7f5f05",
+  "prompts": {},
+  "sessions": {
+    "s_818f958fbb6166": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ff370afb-801c-4edb-a4a3-5819b3253f85",
+        "model": "unknown"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
