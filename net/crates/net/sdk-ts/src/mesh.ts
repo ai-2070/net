@@ -289,9 +289,9 @@ export interface MeshNodeConfig {
    */
   capabilityGcIntervalMs?: number;
   /**
-   * Drop inbound `CapabilityAnnouncement` packets without a
-   * signature. Default: false. Signature *validity* is not yet
-   * enforced end-to-end — this is presence-only policy today.
+   * Drop capability announcements without a signature. Default: true.
+   * One whose signature does not verify is always dropped, whatever this
+   * is set to.
    */
   requireSignedCapabilities?: boolean;
   /**

@@ -4515,7 +4515,7 @@ struct DispatchCtx {
     /// Routed msg2 sent lately, said again to a resent msg1 (slice 8).
     msg2_copies: Arc<msg2_copies::Msg2Copies>,
     /// Whether inbound `CapabilityAnnouncement` packets without a
-    /// signature are dropped. Validity is not enforced yet.
+    /// signature are dropped. One that does not verify always is.
     require_signed_capabilities: bool,
     /// This node's subnet (copy of `config.subnet`).
     local_subnet: SubnetId,

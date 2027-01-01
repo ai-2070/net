@@ -1496,9 +1496,9 @@ mod mesh_bindings {
         /// `start()` so a restarted node never advertises itself before it
         /// can serve.
         pub peer_store: Option<String>,
-        /// Drop inbound `CapabilityAnnouncement` packets without a
-        /// signature. Default: false. Signature *validity* is not
-        /// yet enforced; this is presence-only policy today.
+        /// Drop capability announcements without a signature. Default:
+        /// true. One whose signature does not verify is always dropped,
+        /// whatever this is set to.
         pub require_signed_capabilities: Option<bool>,
         /// Announce this node's capabilities as signed entry parts
         /// (capability parts), so a set larger than one packet can be
