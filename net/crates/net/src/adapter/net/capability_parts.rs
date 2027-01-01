@@ -156,6 +156,35 @@ const ASK_AFTER: [Duration; 4] = [
     Duration::from_secs(5),
 ];
 
+/// The first parts that were asked for of nodes which are not known to use the
+/// peer that passed something of theirs on, by that peer and node.
+#[derive(Default)]
+struct FirstParts(parking_lot::Mutex<HashMap<(u64, u64), Instant>>);
+
+impl FirstParts {
+    /// One is asked for again after this long, if more of the node comes.
+    const AGAIN: Duration = Duration::from_secs(1);
+    /// So many are asked for in that time.
+    const MOST: usize = 1_024;
+
+    /// Whether to ask `peer` for that of `origin` now.
+    fn may_ask(&self, peer: u64, origin: u64, now: Instant) -> bool {
+        let is_recent = |at: &Instant| now.duration_since(*at) < Self::AGAIN;
+        let mut asked = self.0.lock();
+        if asked.get(&(peer, origin)).is_some_and(is_recent) {
+            return false;
+        }
+        if asked.len() >= Self::MOST {
+            asked.retain(|_, at| is_recent(at));
+        }
+        let has_room = asked.len() < Self::MOST;
+        if has_room {
+            asked.insert((peer, origin), now);
+        }
+        has_room
+    }
+}
+
 /// The peers that are owed beacons of one of this node's own streams.
 #[derive(Default)]
 struct OwedBeacons(parking_lot::Mutex<HashMap<u64, (Instant, usize)>>);
@@ -1156,6 +1185,7 @@ pub(crate) struct CapabilityParts {
     own_marks: parking_lot::Mutex<HashMap<u64, (u64, net_wire::cap_part::SentMark)>>,
     /// Who gets a beacon of the own era soon.
     beacons: OwedBeacons,
+    first_parts: FirstParts,
     /// Test seam: parts `(origin, revision, part_number)` not forwarded
     /// once each, to lose one on a link deterministically.
     #[cfg(any(test, feature = "fixtures"))]
@@ -1350,6 +1380,7 @@ impl CapabilityParts {
             org: org::OrgParts::new(),
             own_marks: parking_lot::Mutex::new(HashMap::new()),
             beacons: OwedBeacons::default(),
+            first_parts: FirstParts::default(),
             #[cfg(any(test, feature = "fixtures"))]
             forward_drops: parking_lot::Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "fixtures"))]
@@ -2664,6 +2695,23 @@ impl MeshNode {
             && !named.as_ref().is_some_and(|hubs| hubs.contains(&from_node))
         {
             parts.count(|s| s.parts_binding_refused += 1);
+            // Only the node entry says which hubs the origin uses, and it is in
+            // the first part of an era. It may have gone by before this node
+            // had a session with the peer.
+            let now = Instant::now();
+            if named.is_none() && parts.first_parts.may_ask(from_node, origin, now) {
+                let target = RevisionId {
+                    origin,
+                    scope: header.scope,
+                    era: header.era,
+                    revision: 0,
+                };
+                let want = Want::new(target, vec![PartRange::single(0)]).ok();
+                Self::send_pulls(
+                    ctx,
+                    want.map(|want| (from_node, want)).into_iter().collect(),
+                );
+            }
             return;
         }
         if !parts.in_bounds(&header) {
@@ -2881,7 +2929,7 @@ impl MeshNode {
             era: ANY_ERA,
             revision: 0,
         };
-        let Ok(want) = Want::new(target, vec![PartRange { first: 0, last: 0 }]) else {
+        let Ok(want) = Want::new(target, vec![PartRange::single(0)]) else {
             return;
         };
         let Ok(want) = RepairMessage::Want(want).encode() else {

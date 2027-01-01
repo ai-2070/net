@@ -1156,6 +1156,40 @@ async fn long_drop() {
     );
 }
 
+/// What a peer sends is as good a sign of life as a heartbeat, also if the
+/// timeout is short: none of B's heartbeats comes here, and while it calls A
+/// does not take it for failed, and keeps its route to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_keeps_calling_is_alive_without_heartbeats() {
+    let timeout = Duration::from_millis(200);
+    let a = |cfg: MeshNodeConfig| {
+        cfg.with_heartbeat_interval(Duration::from_millis(50))
+            .with_session_timeout(timeout)
+    };
+    let b = |cfg: MeshNodeConfig| cfg.with_heartbeat_interval(Duration::from_secs(600));
+    let a = build(&Ident::generate(), a).await;
+    let b = build(&Ident::generate(), b).await;
+    let link = Link::new(a.local_addr(), b.local_addr()).await;
+    pair(&a, &b, &link).await;
+    serve(&a, "echo").await;
+    let ready = time_to_call_service(&b, "echo", Duration::from_secs(5)).await;
+    assert!(ready.is_some());
+
+    let failed = || a.failure_detector().status(b.node_id()) == NodeStatus::Failed;
+    let routed = || a.router().routing_table().lookup(b.node_id()).is_some();
+    let until = Instant::now() + 10 * timeout;
+    while Instant::now() < until {
+        let body = Bytes::from_static(b"x");
+        let call = b.call_service("echo", body, opts(Duration::from_secs(1)));
+        call.await.expect("call");
+        assert!(!failed(), "b is calling");
+        assert!(routed(), "and can be called");
+        tokio::time::sleep(timeout / 10).await;
+    }
+    // And once it says nothing it is not.
+    assert!(time_until(20 * timeout, failed).await.is_some());
+}
+
 /// Only A takes the other for failed, as when B's computer is too busy to say a
 /// word, or its datagrams are lost. B hears A all the time, so it does not know
 /// that A has dropped its identity and what it serves.
