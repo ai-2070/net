@@ -1,0 +1,56 @@
+net/crates/net/sdk/src/org/tests_call.rs
+  s_818f958fbb6166::t_eb1c86cb35a69a 365-421
+net/crates/net/sdk/src/org/call.rs
+  s_818f958fbb6166::t_eb1c86cb35a69a 141-151,536-553,1911,1958,1966-1971
+  s_818f958fbb6166::t_99d435ce3a9f5a 1972-1973
+net/crates/net/adapters/serverless/src/forward.rs
+  s_818f958fbb6166::t_aa1350a256b832 20,363-364,371,379-382,388,416-417,422-431,433-436,439,441-442,445-446,449-450,456-457,461-509,511
+  s_818f958fbb6166::t_c057c32e17509e 23-24,30
+net/crates/net/adapters/serverless/README.md
+  s_818f958fbb6166::t_095ff0a0d83ea4 38-42
+net/crates/net/sdk/src/org.rs
+  s_818f958fbb6166::t_eb1c86cb35a69a 86-87
+net/crates/net/adapters/serverless/src/lib.rs
+  s_818f958fbb6166::t_aa1350a256b832 19,31
+net/crates/net/adapters/serverless/Cargo.toml
+  s_818f958fbb6166::t_af325ff699a670 51
+net/crates/net/adapters/serverless/tests/common/mod.rs
+  s_818f958fbb6166::t_af325ff699a670 395-405,429-433,474-492,530-549
+  s_818f958fbb6166::t_b86174dac001c9 550
+net/crates/net/adapters/serverless/src/invoke.rs
+  s_818f958fbb6166::t_aa1350a256b832 1-9,12-32,37-93,99,116-193,195-197
+  s_818f958fbb6166::t_c057c32e17509e 10-11,33-36,94-98,100-115,194
+net/crates/net/adapters/serverless/src/server.rs
+  s_818f958fbb6166::t_aa1350a256b832 22,144,175
+net/crates/net/adapters/serverless/tests/npm.rs
+  s_818f958fbb6166::t_03fa31ab22d396 19-20,227-357
+  s_818f958fbb6166::t_1015351fa296fc 358-359
+docs/internal/plans/SERVERLESS_CAPABILITY_INTEGRATION_PLAN.md
+  s_818f958fbb6166::t_095ff0a0d83ea4 1100-1106
+net/crates/net/sdk/src/org/tests_live.rs
+  s_818f958fbb6166::t_095ff0a0d83ea4 1794-1860
+docs/internal/plans/SERVERLESS_CONTRACT_V1.md
+  s_818f958fbb6166::t_095ff0a0d83ea4 178-194
+net/crates/net/adapters/serverless/tests/invoke.rs
+  s_818f958fbb6166::t_af325ff699a670 1-405
+net/crates/net/sdk/src/org/client.rs
+  s_818f958fbb6166::t_eb1c86cb35a69a 874-876,955-968,1460
+net/crates/net/Cargo.lock
+  s_818f958fbb6166::t_504e52d6138fd5 3717
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7e4a9557363a0eb0cbf07dc09d711a864abce0f7",
+  "prompts": {},
+  "sessions": {
+    "s_818f958fbb6166": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ff370afb-801c-4edb-a4a3-5819b3253f85",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
