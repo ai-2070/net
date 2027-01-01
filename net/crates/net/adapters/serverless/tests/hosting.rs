@@ -10,6 +10,7 @@ use common::*;
 use net_sdk::org::DispatcherScope;
 use net_serverless::contract::{self, CONTRACT};
 use net_serverless::forward::{now_ms, Forward};
+use net_serverless::server::{self, MAX_READING};
 use net_serverless::state::State;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt as _;
@@ -420,7 +421,7 @@ async fn a_request_is_bounded_and_health_names_nobody() {
     // Somebody who names a deployment and never sends the bodies is in its way, and in
     // nobody else's.
     let mut slow = vec![];
-    for _ in 0..net_serverless::server::MAX_READING {
+    for _ in 0..MAX_READING {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let head = post("/v1/invoke", &orders, 1_000);
         stream
@@ -444,7 +445,11 @@ async fn a_request_is_bounded_and_health_names_nobody() {
     let file: Value = State::read_json(&f.forward.state().path("operator.json")).unwrap();
     let addr = file["addr"].as_str().unwrap();
     let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Connections are taken in their order, so once a later one has its answer, the
+    // silent one is being read.
+    server::ask(f.forward.state(), server::Ask::Status)
+        .await
+        .unwrap();
     let stopping = tokio::time::Instant::now();
     f.stop().await;
     assert!(stopping.elapsed() < Duration::from_secs(10));
