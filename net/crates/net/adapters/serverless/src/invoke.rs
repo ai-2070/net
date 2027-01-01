@@ -31,11 +31,6 @@ impl Hosted {
             .map(|(_, client)| client)
     }
 
-    /// Whether the organization signed that this identity may call `capability`.
-    pub fn may_call(&self, capability: &str) -> bool {
-        self.covering(capability).next().is_some()
-    }
-
     /// [`Self::covering`], each kept to the providers of `organization`.
     fn toward<'a>(
         &'a self,

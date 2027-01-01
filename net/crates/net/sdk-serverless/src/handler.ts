@@ -99,8 +99,8 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
     key ??= verifyingKey(forward!);
     const signed = await deliveryTranscript(forward!, options.deployment, timestamp, nonce, body);
     if (!(await verify(await key, signed, header(c.H_SIGNATURE)))) return "unauthenticated";
-    // One reading of the clock for all that follows. With a second one, a delivery could still be fresh by the first
-    // and its nonce forgotten by the other.
+    // One reading of the clock for this and for what may be forgotten. With a second one, a delivery could still be
+    // fresh by the first and its nonce forgotten by the other.
     const at = now();
     if (!c.isFresh(timestamp, at)) return "stale_request";
 
@@ -138,7 +138,7 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
     if (run === undefined) return "not_found";
     const payload = c.fromBase64(delivery.payload_b64, payloadBytes);
     if (typeof payload === "string") return payload;
-    if (delivery.deadline_at <= at) return "deadline_too_short";
+    if (delivery.deadline_at <= now()) return "deadline_too_short";
     // Last, and in one step with the decision to run.
     const known = remember(c.toHex(nonce), timestamp + c.MAX_AGE_MS, at);
     if (known !== "new") return known;

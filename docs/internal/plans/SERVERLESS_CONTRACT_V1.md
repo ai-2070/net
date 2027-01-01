@@ -227,7 +227,7 @@ net-serverless-delivery-v1
 ```
 
 `deadline_at` is 10 s after the deadline that the caller named, and at most 300 s from
-now. A deadline is a time of the calling node's clock, which the mesh allows to be 10 s
+now. If it named none, it is 30 s from now. A deadline is a time of the calling node's clock, which the mesh allows to be 10 s
 behind. Taken as it is, a short call from such a node would be refused or cut short
 here, after its admission. A caller that stops waiting earlier ends the request (below).
 

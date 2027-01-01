@@ -553,6 +553,7 @@ impl Ledger {
         let mut inner = self.0.lock();
         for token in tokens {
             let scope = token.scope.check()?;
+            let id = contract::key(&token.id)?;
             let parent = token.parent.as_deref().map(contract::key).transpose()?;
             if now >= scope.expires_at {
                 continue;
@@ -562,7 +563,7 @@ impl Ledger {
                 continue;
             }
             let credential = Credential {
-                id: contract::key(&token.id)?,
+                id,
                 parent,
                 issuer: inner.forward,
                 revoked: token.revoked,

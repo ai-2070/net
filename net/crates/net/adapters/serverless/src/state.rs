@@ -184,9 +184,15 @@ impl State {
     /// Remove what a process that was killed in the middle of a write has left. Only
     /// for whoever holds the lock.
     pub(crate) fn clean(&self) {
-        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().contains(STAGED) {
-                let _ = std::fs::remove_file(entry.path());
+        let mut all = vec![self.dir.clone(), self.identity_dir("", true)];
+        for label in self.labels().unwrap_or_default() {
+            all.push(self.identity_dir(&label, false));
+        }
+        for dir in all {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.file_name().to_string_lossy().contains(STAGED) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
             }
         }
     }
@@ -207,7 +213,9 @@ impl State {
         Self::put(path, bytes).map_err(|e| fail(path, e))
     }
 
-    fn put(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    /// Write `bytes` next to `path`, whole and on disk, for [`Self::put`] and
+    /// [`Self::claim`] to give it its name.
+    fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
         // Not the process id, which is the same at every start in a container.
         let mut random = [0u8; 8];
         getrandom::fill(&mut random).map_err(std::io::Error::other)?;
@@ -215,14 +223,40 @@ impl State {
         staged.push(format!("{STAGED}{}", hex::encode(random)));
         let staged = PathBuf::from(staged);
         let mut file = Self::create_new(&staged)?;
-        let written = file
-            .write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::rename(&staged, path));
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
         if written.is_err() {
             let _ = std::fs::remove_file(&staged);
         }
-        written?;
+        written.map(|()| staged)
+    }
+
+    fn put(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let staged = Self::stage(path, bytes)?;
+        std::fs::rename(&staged, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&staged);
+        })?;
+        Self::sync_parent(path)
+    }
+
+    /// [`Self::put`], unless there is such a file. A second name for a file is never
+    /// given in place of another, and the file is whole when it gets it.
+    fn claim(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let staged = Self::stage(path, bytes)?;
+        let claimed = std::fs::hard_link(&staged, path);
+        let _ = std::fs::remove_file(&staged);
+        match claimed {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            // Not every file system has second names. Without them a kill at this very
+            // moment leaves a file that is not whole, which is refused when it is read.
+            Err(_) => {
+                let mut file = Self::create_new(path)?;
+                let written = file.write_all(bytes).and_then(|()| file.sync_all());
+                written.inspect_err(|_| {
+                    let _ = std::fs::remove_file(path);
+                })?;
+            }
+        }
         Self::sync_parent(path)
     }
 
@@ -280,18 +314,12 @@ impl State {
     /// Write 32 secret bytes to a file that is not there yet. Of two that try this at
     /// once, one is refused.
     pub fn write_secret(path: &Path, secret: &[u8; 32]) -> Result<(), StateError> {
-        let mut file = Self::create_new(path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => fail(path, "already there"),
-            _ => fail(path, e),
-        })?;
-        let written = file
-            .write_all(format!("{}\n", hex::encode(secret)).as_bytes())
-            .and_then(|()| file.sync_all())
-            .and_then(|()| Self::sync_parent(path));
-        if written.is_err() {
-            let _ = std::fs::remove_file(path);
-        }
-        written.map_err(|e| fail(path, e))
+        Self::claim(path, format!("{}\n", hex::encode(secret)).as_bytes()).map_err(|e| {
+            match e.kind() {
+                std::io::ErrorKind::AlreadyExists => fail(path, "already there"),
+                _ => fail(path, e),
+            }
+        })
     }
 
     /// `forward.json`.
@@ -404,6 +432,7 @@ mod tests {
             all.into_iter().filter_map(|t| t.join().unwrap()).collect()
         });
         assert_eq!(wrote.len(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(State::read_secret(&path).unwrap(), [wrote[0]; 32]);
     }
 
@@ -411,16 +440,25 @@ mod tests {
     fn what_a_killed_process_left_is_removed_and_in_nobodys_way() {
         let dir = tempfile::tempdir().unwrap();
         let state = State::at(dir.path());
-        for name in ["seen.json.tmp.1.0", "seen.json.tmp.0011223344556677"] {
-            std::fs::write(state.path(name), "{").unwrap();
+        let orders = state.identity_dir("orders", false);
+        State::create_dir(&orders).unwrap();
+        for path in [
+            state.path("seen.json.tmp.1.0"),
+            state.path("seen.json.tmp.0011223344556677"),
+            orders.join("deployment.json.tmp.0011223344556677"),
+        ] {
+            std::fs::write(path, "{").unwrap();
         }
         State::write_json(&state.path("seen.json"), &1).unwrap();
         state.clean();
-        let left: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(left, ["seen.json"]);
+        let files = |dir: &Path| -> Vec<_> {
+            let all = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+            all.filter(|e| e.path().is_file())
+                .map(|e| e.file_name())
+                .collect()
+        };
+        assert_eq!(files(dir.path()), ["seen.json"]);
+        assert!(files(&orders).is_empty());
     }
 
     #[test]

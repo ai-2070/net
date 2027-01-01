@@ -127,6 +127,9 @@ pub struct Status {
     pub refused: BTreeMap<String, String>,
     /// Files that a hosted identity has to do without, and why.
     pub unusable: Vec<Unusable>,
+    /// Registrations that stand and could not be offered to the mesh, each as
+    /// `LABEL CAPABILITY`. The log has the reason.
+    pub not_served: Vec<String>,
     /// The forward's public key.
     pub forward: String,
     /// Its organization.
@@ -484,9 +487,8 @@ impl Forward {
                 // signed for it, although another identity makes the call.
                 if let Some(label) = inner.ledger.deployment(&permit.root) {
                     let from = inner.hosts.get(&label).ok_or(Code::Credentials)?;
-                    if !from.may_call(capability) {
-                        return Err(Code::Credentials.into());
-                    }
+                    // Of a grant that covers it and is good now.
+                    from.reach(organization, capability)?;
                 }
                 inner.shared.as_ref()
             }
@@ -562,7 +564,7 @@ impl Forward {
         let until = live.lease_until;
         let name = (hosted.label.clone(), capability.clone());
         let generation = self
-            .settle("registered", &permit, capability, hosted, true, move |r| {
+            .settle("registered", permit, capability, hosted, true, move |r| {
                 r.put(&name.0, &name.1, replaces, live)
             })
             .await?;
@@ -576,7 +578,7 @@ impl Forward {
         let (hosted, permit) = self.offering(sender, &capability, now)?;
         let until = self.0.lease_until(&permit.credential, now, lease);
         let name = (hosted.label.clone(), capability.clone());
-        self.settle("renewed", &permit, capability, hosted, false, move |r| {
+        self.settle("renewed", permit, capability, hosted, false, move |r| {
             r.renew(&name.0, &name.1, generation, until, now)
                 .map(|()| generation)
         })
@@ -589,7 +591,7 @@ impl Forward {
         let generation = contract::generation(ask.generation)?;
         let (hosted, permit) = self.offering(sender, &capability, now)?;
         let name = (hosted.label.clone(), capability.clone());
-        self.settle("withdrawn", &permit, capability, hosted, true, move |r| {
+        self.settle("withdrawn", permit, capability, hosted, true, move |r| {
             r.withdraw(&name.0, &name.1, generation, now)
                 .map(|()| generation)
         })
@@ -602,15 +604,18 @@ impl Forward {
     async fn settle(
         &self,
         what: &'static str,
-        permit: &Permit,
+        permit: Permit,
         capability: String,
         hosted: &Hosted,
         announce: bool,
         change: impl FnOnce(&mut Registry) -> Result<u64, Refused> + Send + 'static,
     ) -> Result<u64, Refused> {
-        let (credential, root) = (permit.credential, permit.root);
         let (forward, label) = (self.clone(), hosted.label.clone());
         let done = tokio::spawn(async move {
+            // It counts until it is done, and not until its client has gone.
+            let Permit {
+                credential, root, ..
+            } = &permit;
             let generation = forward.change(change).await?;
             tracing::info!(%credential, %root, %capability, generation, "{what}");
             if let Some(host) = forward.0.hosts.get(&label).filter(|_| announce) {
@@ -867,18 +872,31 @@ impl Forward {
         hosts.flat_map(|h| &h.unusable)
     }
 
+    fn not_served(&self, now: u64) -> Vec<String> {
+        let offers = self.0.offers.lock();
+        let all = offers.registry.list().into_iter();
+        all.filter(|r| r.live.as_ref().is_some_and(|l| now < l.lease_until))
+            .filter(|r| self.0.hosts.contains_key(&r.deployment))
+            .map(|r| (r.deployment, r.capability))
+            .filter(|key| !offers.serving.contains_key(key))
+            .map(|(label, capability)| format!("{label} {capability}"))
+            .collect()
+    }
+
     /// What monitoring may know. It names nobody, because it is not asked who wants
     /// to know.
     pub fn health(&self, now: u64) -> Value {
         let warnings = self.warnings(now);
-        let unusable = self.unusable().count();
-        let good = warnings.is_empty() && self.0.refused.is_empty() && unusable == 0;
+        let (unusable, not_served) = (self.unusable().count(), self.not_served(now).len());
+        let good =
+            warnings.is_empty() && self.0.refused.is_empty() && unusable == 0 && not_served == 0;
         json!({
             "status": if good { "ok" } else { "warning" },
             "warnings": warnings.len(),
             "first_expiry": warnings.first().map(|w| w.expires_at),
             "not_hosted": self.0.refused.len(),
             "unusable": unusable,
+            "not_served": not_served,
         })
     }
 
@@ -889,6 +907,7 @@ impl Forward {
             warnings: self.warnings(now),
             refused: inner.refused.clone(),
             unusable: self.unusable().cloned().collect(),
+            not_served: self.not_served(now),
             forward: hex::encode(inner.public),
             organization: hex::encode(inner.organization),
             roster_serial: inner.roster.serial(),

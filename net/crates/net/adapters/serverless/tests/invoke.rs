@@ -295,13 +295,17 @@ async fn membership_alone_calls_nobody_and_a_dispatcher_grant_only_what_it_names
     let mut setup = Setup::new(&org);
     setup.config.peers = vec![native.peer()];
     setup.add(&org, "full");
-    for label in ["member", "exact"] {
+    for label in ["member", "exact", "late"] {
         let dir = setup.add(&org, label);
         std::fs::remove_file(dir.join("dispatcher-any.json")).unwrap();
         if label == "exact" {
             let entity = setup.identities.last().unwrap().entity.clone();
             let only = CapabilityAuthorityId::for_tag("nrpc:fn.a");
             setup.grant_dispatcher(&org, &dir, &entity, "a", DispatcherScope::Exact(only), DAY);
+        } else if label == "late" {
+            // It is over before the first call.
+            let entity = setup.identities.last().unwrap().entity.clone();
+            setup.grant_dispatcher(&org, &dir, &entity, "over", DispatcherScope::Any, 1);
         }
     }
     setup.add_shared(&org);
@@ -312,7 +316,12 @@ async fn membership_alone_calls_nobody_and_a_dispatcher_grant_only_what_it_names
     assert_eq!(f.invoke("exact", &org, "fn.a").await, "ok a:hi");
     assert_eq!(f.invoke("full", &org, "fn.b").await, "ok b:hi");
     let before = calls.runs();
-    for (label, service) in [("exact", "fn.b"), ("member", "fn.a"), ("member", "fn.b")] {
+    for (label, service) in [
+        ("exact", "fn.b"),
+        ("member", "fn.a"),
+        ("member", "fn.b"),
+        ("late", "fn.a"),
+    ] {
         let got = f.invoke(label, &org, service).await;
         assert_eq!(got, "refused credentials", "{label} {service}");
     }
@@ -322,7 +331,7 @@ async fn membership_alone_calls_nobody_and_a_dispatcher_grant_only_what_it_names
     // acts as may call everything, and that is not theirs to use.
     let may = scope_on(&org, &[Verb::Call, Verb::Query]);
     let mut tokens = std::collections::BTreeMap::new();
-    for label in ["full", "exact", "member"] {
+    for label in ["full", "exact", "member", "late"] {
         let ask = json!({ "contract": 1, "scope": &may });
         let (_, r) = f.signed(label, "/v1/tokens/delegate", ask).await;
         tokens.insert(label, r["token"].as_str().expect("a token").to_string());
@@ -340,7 +349,12 @@ async fn membership_alone_calls_nobody_and_a_dispatcher_grant_only_what_it_names
     }
     assert_eq!(call("exact", "fn.a").await, "ok a:hi");
     let before = calls.runs();
-    for (label, service) in [("exact", "fn.b"), ("member", "fn.a"), ("member", "fn.b")] {
+    for (label, service) in [
+        ("exact", "fn.b"),
+        ("member", "fn.a"),
+        ("member", "fn.b"),
+        ("late", "fn.a"),
+    ] {
         let got = call(label, service).await;
         assert_eq!(got, "refused credentials", "{label} {service}");
     }
