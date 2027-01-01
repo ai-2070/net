@@ -1848,11 +1848,21 @@ async fn live_handler_learns_the_deadline_and_the_cancellation() {
             .call_bytes_deadline("calls.svc", bytes::Bytes::new(), 60_000, token)
             .await
     });
-    assert!(hears.recv().await.expect("it runs") > 30_000);
+    let runs = tokio::time::timeout(std::time::Duration::from_secs(30), hears.recv()).await;
+    assert!(runs.expect("it runs in time").expect("it runs") > 30_000);
     org.cancel(token);
     let heard = tokio::time::timeout(std::time::Duration::from_secs(10), hears.recv()).await;
     assert_eq!(heard.expect("heard in time"), Some(0));
-    assert!(call.await.expect("join").is_err());
+    let ended = call.await.expect("join");
+    assert!(
+        matches!(
+            ended,
+            Err(OrgSdkError::Rpc(
+                net::adapter::net::mesh_rpc::RpcError::Cancelled
+            ))
+        ),
+        "{ended:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&p_dir);
     let _ = std::fs::remove_dir_all(&c_dir);

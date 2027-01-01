@@ -57,16 +57,23 @@ makes: providers see that one, and the log here says which token it was.
 | What was left out at the start | `net-forward status`, `refused` (identities) and `unusable` (single grants) |
 | End one token, and all made from it | `net-forward revoke-token ID` |
 | End what one function may do | `net-forward disable LABEL` |
-| End everything | `net-mesh org kill-forward --bundle kill.json --verifier NODE …`, at every node of the organization |
+| End everything | `net-mesh org kill-forward --bundle kill.json --verifier NODE …`, at every node of the organization and at every partner's provider that the deployments can call |
 
 **Stopping the process is not a kill.** It holds the keys of every hosted identity, and
 so does any copy of the state directory. Only the kill bundle ends those, at each node
-that has applied it. The command lists the nodes that have not confirmed.
+that has applied it. The command lists the nodes that have not confirmed. A node that is
+left out, also a partner's, accepts the identities until the bundle reaches it or their
+certificates end.
+
+**A new roster needs the old kill bundle.** An identity that you take off the roster is
+still in every older copy of the state directory. Give the last bundle to
+`sign-forward-roster` with `--previous-kill`, and the new one ends that identity, too.
 
 ## Bounds
 
-- **No choice by speed.** Of several providers, a call goes to one with which its caller
-  has the fewest calls open; if that is level, always to the same one. How fast each of
+- **No choice by speed.** Of two providers, a call goes to the one with which its caller
+  has fewer calls open; of more, two are picked at random and compared. If all are level,
+  it always goes to the same one. How fast each of
   them is, or whether a function has to start first, is not known and not considered.
 - **One attempt.** Nothing is sent twice, whatever becomes of it. Only the caller knows
   whether repeating an `unknown` outcome does harm.

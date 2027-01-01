@@ -126,7 +126,8 @@ pub enum OrgCommand {
     /// that came with the forward's roster. Needs no org root key. Final: every
     /// identity on that roster needs a certificate of a higher generation to
     /// come back. Reported per node from its own signed attestation; nodes not
-    /// named are never assumed. Stop the forward itself, too.
+    /// named are never assumed. This does not stop the forward's process: do
+    /// that yourself, where it runs.
     KillForward(OrgKillForwardArgs),
     /// Leave this device's org: record it durably, then stop the running
     /// node; its next `up` runs on the mesh without the org. Local only —
@@ -188,6 +189,11 @@ pub struct OrgSignForwardRosterArgs {
     /// The identity that bearer tokens act as, `LABEL=ENTITY_HEX@GENERATION`.
     #[arg(long, value_name = "LABEL=ENTITY@GEN")]
     pub shared: Option<String>,
+    /// The kill bundle of this forward's last roster. The new bundle then also
+    /// revokes everybody that one does: an identity that is no longer on the
+    /// roster is still in every older copy of the forward's state.
+    #[arg(long = "previous-kill", value_name = "PATH")]
+    pub previous_kill: Option<PathBuf>,
     /// Where to write the roster, for the forward.
     #[arg(long, value_name = "PATH")]
     pub out: PathBuf,
@@ -209,6 +215,10 @@ pub struct OrgKillForwardArgs {
     /// `ENTITY_HEX@HOST:PORT#NOISE_PUBKEY_HEX`. Repeat for each node.
     #[arg(long = "verifier", value_name = "NODE", required = true)]
     pub verifiers: Vec<String>,
+    /// The forward's roster. Nothing is sent unless the bundle revokes
+    /// everybody on it.
+    #[arg(long, value_name = "PATH")]
+    pub roster: Option<PathBuf>,
     /// State directory of the operator's running node, which carries the
     /// requests (as given to `net-mesh up`).
     #[arg(long, value_name = "DIR")]
@@ -886,20 +896,50 @@ async fn run_sign_forward_roster(
     if identities.is_empty() {
         return Err(invalid_args("name at least one --deployment or --shared"));
     }
+    // The roster counts in seconds. Cut off, half of one would allow nothing.
+    let longest = args.max_certificate;
+    if longest.subsec_nanos() != 0 || longest.is_zero() {
+        return Err(invalid_args(
+            "--max-certificate is a number of whole seconds, and at least one",
+        ));
+    }
     refuse_aliased_paths(&[
         ("--org-key", &args.org_key),
         ("--out", &args.out),
         ("--kill-out", &args.kill_out),
     ])?;
-    refuse_existing(&args.out, false).await?;
-    refuse_existing(&args.kill_out, false).await?;
+    for path in [&args.out, &args.kill_out] {
+        // There is no `--force` to advise: an old kill bundle may be the only one
+        // that ends somebody.
+        match tokio::fs::try_exists(path).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(invalid_args(format!(
+                    "{} is there already, and this command replaces nothing: name another file",
+                    path.display()
+                )))
+            }
+            Err(e) => return Err(generic(format!("failed to stat {}: {e}", path.display()))),
+        }
+    }
+    let previous = match &args.previous_kill {
+        Some(path) => Some(read_kill_bundle(path).await?),
+        None => None,
+    };
+    if previous.is_none() && args.serial > 1 {
+        eprintln!(
+            "note: this is not the first roster, and no --previous-kill is given: whoever was \
+             taken off it is not in the new kill bundle. Keep the old one."
+        );
+    }
     let keypair = load_org_key(&args.org_key, args.insecure_permissions).await?;
     let (roster, kill) = ForwardRoster::issue(
         &keypair,
         forward,
         args.serial,
-        args.max_certificate.as_secs(),
+        longest.as_secs(),
         identities,
+        previous.as_ref(),
     )
     .map_err(|e| invalid_args(format!("roster: {e}")))?;
     drop(keypair);
@@ -925,27 +965,50 @@ async fn run_sign_forward_roster(
     .map_err(|e| generic(format!("write result: {e}")))
 }
 
+/// A kill bundle as `org sign-forward-roster` writes it, if its signature is good.
+async fn read_kill_bundle(path: &Path) -> Result<OrgRevocationBundle, CliError> {
+    let text = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|e| generic(format!("read {}: {e}", path.display())))?;
+    let bad = |e: String| invalid_args(format!("{}: {e}", path.display()));
+    let file: OrgFloorsFile = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    if file.version != ORG_FILE_VERSION {
+        return Err(bad(format!("unsupported version {}", file.version)));
+    }
+    file.bundle.verify().map_err(|e| bad(e.to_string()))?;
+    Ok(file.bundle)
+}
+
 async fn run_kill_forward(
     args: OrgKillForwardArgs,
     output: Option<OutputFormat>,
     profile_name: &str,
 ) -> Result<(), CliError> {
     use net_sdk::org::floors::OrgFloorOutcome;
-    let text = tokio::fs::read_to_string(&args.bundle)
-        .await
-        .map_err(|e| generic(format!("read {}: {e}", args.bundle.display())))?;
-    let file: OrgFloorsFile = serde_json::from_str(&text)
-        .map_err(|e| invalid_args(format!("{}: {e}", args.bundle.display())))?;
-    if file.version != ORG_FILE_VERSION {
-        return Err(invalid_args(format!(
-            "unsupported version {}",
-            file.version
-        )));
+    let bundle = read_kill_bundle(&args.bundle).await?;
+    if let Some(path) = &args.roster {
+        let text = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|e| generic(format!("read {}: {e}", path.display())))?;
+        let roster: net_sdk::org::roster::ForwardRoster = serde_json::from_str(&text)
+            .map_err(|e| invalid_args(format!("{}: {e}", path.display())))?;
+        roster
+            .verify()
+            .map_err(|e| invalid_args(format!("{}: {e}", path.display())))?;
+        let left: Vec<_> = roster
+            .not_ended_by(&bundle)
+            .iter()
+            .map(|i| i.label.clone())
+            .collect();
+        if !left.is_empty() {
+            return Err(invalid_args(format!(
+                "{} does not revoke {} of {}; nothing was sent",
+                args.bundle.display(),
+                left.join(", "),
+                path.display()
+            )));
+        }
     }
-    let bundle = file.bundle;
-    bundle
-        .verify()
-        .map_err(|e| invalid_args(format!("{}: {e}", args.bundle.display())))?;
     let floors: Vec<_> = bundle
         .floors()
         .iter()

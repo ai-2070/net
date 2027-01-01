@@ -560,14 +560,19 @@ A serverless forward hosts an identity for each deployed function. The organizat
 
 ```
 net-mesh org sign-forward-roster --org-key <PATH> --forward <HEX> --serial <N> \
-                                 --deployment <LABEL=ENTITY@GEN> [--deployment …] \
-                                 [--shared <LABEL=ENTITY@GEN>] [--max-certificate 30d] \
-                                 --out <PATH> --kill-out <PATH>
+                                 [--deployment <LABEL=ENTITY@GEN> …] \
+                                 [--shared <LABEL=ENTITY@GEN>] [--max-certificate <DURATION>] \
+                                 [--previous-kill <PATH>] \
+                                 --out <PATH> --kill-out <PATH> [--insecure-permissions]
 net-mesh org kill-forward --bundle <PATH> --verifier <NODE> [--verifier …] \
-                          [--state-dir <DIR>] [--wait <DURATION>] [--dry-run]
+                          [--roster <PATH>] [--state-dir <DIR>] [--wait <DURATION>] [--dry-run]
 ```
 
-The roster (`--out`) goes to the forward, which starts no identity that is not on it and none whose certificate is valid for longer than `--max-certificate`. Each new roster needs a higher `--serial`. The kill bundle (`--kill-out`) does not go there: keep it where whoever has to act finds it. `kill-forward` needs no org root key. Each named node revokes every identity on the roster and reports that with a signed attestation; a node that is not named is never assumed. It is final: an identity comes back only with a certificate of a higher generation. Stopping the forward is not a kill, because a copy of its state directory holds the same keys.
+At least one `--deployment` or `--shared` is needed. The roster (`--out`) goes to the forward, which starts no identity that is not on it and none whose certificate is valid for longer than `--max-certificate` (30 days unless you say otherwise). The forward refuses a roster with a lower `--serial` than it has seen, so give each new one a higher number: two with the same number are both accepted, in any order. The kill bundle (`--kill-out`) does not go there: keep it where whoever has to act finds it.
+
+An identity that is no longer on the roster is still in every older copy of the forward's state. Name the last bundle with `--previous-kill`, and the new one revokes everybody that it did, too.
+
+`kill-forward` needs no org root key. With `--roster` it first checks that the bundle revokes every identity on that roster, and sends nothing if it does not. Each named node revokes every identity on the roster and reports that with a signed attestation; a node that is not named is never assumed. It is final: an identity comes back only with a certificate of a higher generation. Stopping the forward is not a kill, because a copy of its state directory holds the same keys.
 
 ### `heartbeat`
 

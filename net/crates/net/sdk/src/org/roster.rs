@@ -61,6 +61,8 @@ pub enum ForwardRosterError {
     Label(String),
     /// A generation that no floor can be above.
     Generation(String),
+    /// No certificate could be short enough.
+    Lifetime,
     /// Another format version.
     Version(u32),
     /// The organization did not sign this.
@@ -76,6 +78,7 @@ impl std::fmt::Display for ForwardRosterError {
             Self::TooMany => write!(f, "more than {MAX_FORWARD_IDENTITIES} identities"),
             Self::Label(label) => write!(f, "'{label}' is not a label (1 to 63 of a-z 0-9 -)"),
             Self::Generation(label) => write!(f, "the generation of '{label}' cannot be revoked"),
+            Self::Lifetime => write!(f, "a certificate has to be allowed a second at least"),
             Self::Version(version) => write!(f, "unsupported roster version {version}"),
             Self::Signature => write!(f, "the organization did not sign this roster"),
             Self::Bundle(why) => write!(f, "kill bundle: {why}"),
@@ -150,13 +153,21 @@ impl ForwardRoster {
     /// Sign a roster for the forward with the delivery key `forward`, together with
     /// the bundle that revokes everybody on it. A forward takes a `serial` only if it
     /// has not seen a higher one.
+    ///
+    /// `previous` is the bundle of the last roster. The new one revokes everybody that
+    /// it does, too: who is not on the roster any more is still in every older copy of
+    /// the forward's state.
     pub fn issue(
         org: &OrgKeypair,
         forward: [u8; 32],
         serial: u64,
         max_certificate_seconds: u64,
         mut identities: Vec<ForwardIdentity>,
+        previous: Option<&OrgRevocationBundle>,
     ) -> Result<(Self, OrgRevocationBundle), ForwardRosterError> {
+        if max_certificate_seconds == 0 {
+            return Err(ForwardRosterError::Lifetime);
+        }
         identities.sort_by(|a, b| a.entity.as_bytes().cmp(b.entity.as_bytes()));
         let mut roster = Self {
             version: VERSION,
@@ -169,12 +180,23 @@ impl ForwardRoster {
         };
         roster.check_entries()?;
         let mut floors = BTreeMap::new();
+        if let Some(previous) = previous {
+            previous
+                .verify()
+                .map_err(|e| ForwardRosterError::Bundle(format!("the previous one: {e}")))?;
+            if previous.org_id != org.org_id() {
+                let why = "the previous one is from another organization";
+                return Err(ForwardRosterError::Bundle(why.into()));
+            }
+            floors.extend(previous.floors().iter().cloned());
+        }
         for identity in &roster.identities {
             let floor = identity
                 .generation
                 .checked_add(1)
                 .ok_or_else(|| ForwardRosterError::Generation(identity.label.clone()))?;
-            floors.insert(identity.entity.clone(), floor);
+            let highest = floors.entry(identity.entity.clone()).or_insert(floor);
+            *highest = floor.max(*highest);
         }
         let kill = OrgRevocationBundle::try_issue(org, &floors)
             .map_err(|e| ForwardRosterError::Bundle(e.to_string()))?;
@@ -263,6 +285,19 @@ impl ForwardRoster {
     /// Everybody on it.
     pub fn identities(&self) -> &[ForwardIdentity] {
         &self.identities
+    }
+
+    /// Who on it is not revoked by `bundle`: nobody, if that is its kill bundle or a
+    /// later one.
+    pub fn not_ended_by(&self, bundle: &OrgRevocationBundle) -> Vec<&ForwardIdentity> {
+        let ended = |identity: &ForwardIdentity| {
+            bundle.org_id == self.organization
+                && bundle
+                    .floors()
+                    .iter()
+                    .any(|(who, floor)| *who == identity.entity && *floor > identity.generation)
+        };
+        self.identities.iter().filter(|i| !ended(i)).collect()
     }
 
     /// Whether the holder of `certificate` may be hosted. Whether the certificate is
@@ -366,7 +401,43 @@ mod tests {
     fn issue(
         identities: Vec<ForwardIdentity>,
     ) -> Result<(ForwardRoster, OrgRevocationBundle), ForwardRosterError> {
-        ForwardRoster::issue(&org(), [7; 32], 3, 1000, identities)
+        ForwardRoster::issue(&org(), [7; 32], 3, 1000, identities, None)
+    }
+
+    #[test]
+    fn a_later_bundle_ends_those_who_were_taken_off_the_roster() {
+        use ForwardRole::Deployment;
+        let (old, kept) = (
+            identity(1, "old", Deployment),
+            identity(2, "kept", Deployment),
+        );
+        let (first, kill) = issue(vec![old.clone(), kept.clone()]).unwrap();
+        let next = |previous| {
+            let list = vec![kept.clone(), identity(3, "new", Deployment)];
+            ForwardRoster::issue(&org(), [7; 32], 4, 1000, list, previous)
+        };
+        let (_, forgets) = next(None).unwrap();
+        assert_eq!(first.not_ended_by(&forgets), [&old]);
+        let (second, later) = next(Some(&kill)).unwrap();
+        assert!(first.not_ended_by(&later).is_empty() && second.not_ended_by(&later).is_empty());
+        assert_eq!(second.not_ended_by(&kill).len(), 1);
+
+        // One that was revoked further than its certificate says stays so.
+        let far = BTreeMap::from([(kept.entity.clone(), 9)]);
+        let far = OrgRevocationBundle::try_issue(&org(), &far).unwrap();
+        let (_, later) = next(Some(&far)).unwrap();
+        let floor = later.floors().iter().find(|(who, _)| *who == kept.entity);
+        assert_eq!(floor.unwrap().1, 9);
+
+        let other = OrgKeypair::from_bytes([8; 32]);
+        let foreign = OrgRevocationBundle::try_issue(&other, &BTreeMap::new()).unwrap();
+        assert!(matches!(
+            next(Some(&foreign)),
+            Err(ForwardRosterError::Bundle(_))
+        ));
+        assert_eq!(second.not_ended_by(&foreign).len(), 2);
+        let none = ForwardRoster::issue(&org(), [7; 32], 3, 0, vec![], None);
+        assert_eq!(none.unwrap_err(), ForwardRosterError::Lifetime);
     }
 
     #[test]

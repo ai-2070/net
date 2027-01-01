@@ -376,6 +376,15 @@ lower serial than it has seen.
 identity on the roster to one above its generation. The command that signs a roster
 writes the bundle next to it, so neither exists without the other.
 
+Identities that are taken off the roster are in an older copy of the state directory all
+the same. The bundle has them too if the previous one is given to the command
+(`--previous-kill`), which carries every floor of it forward.
+
+**How long a kill takes.** A node of the organization that has applied the bundle refuses
+at once. So does a provider of a **partner** that has: it checks our certificates against
+the floors that it has of ours. Any other node accepts the identities until the bundle
+reaches it or their certificates end, which is at most what the roster allows.
+
 **Renewal warnings** are as the plan's §7 says: from two thirds of the lifetime, first
 in the status, in the health report, and in the reply to every lease renewal
 (`warnings`).

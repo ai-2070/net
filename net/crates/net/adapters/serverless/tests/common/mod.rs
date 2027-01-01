@@ -344,6 +344,7 @@ impl Setup {
             serial,
             self.max_cert,
             self.identities.clone(),
+            None,
         )
         .unwrap();
         State::write_json(&self.state.path("roster.json"), &roster).unwrap();

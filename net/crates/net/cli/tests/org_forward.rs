@@ -69,21 +69,87 @@ fn a_roster_and_its_kill_bundle_are_written_together() {
     assert_eq!(shown["floors"][0]["minimum_generation"], 5);
     assert_eq!(shown["floors"][1]["minimum_generation"], 2);
 
-    // Neither is overwritten.
-    sign(dir.path(), &["--deployment", &orders])
-        .assert()
-        .failure();
+    // Neither is overwritten, and nobody is told to force it.
+    let files = ["roster.json", "kill.json"].map(|f| dir.path().join(f));
+    let before = files.clone().map(|f| std::fs::read(f).unwrap());
+    let out = sign(dir.path(), &["--deployment", &orders])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        why.contains("is there already") && !why.contains("--force"),
+        "{why}"
+    );
+    assert_eq!(files.map(|f| std::fs::read(f).unwrap()), before);
+}
+
+#[test]
+fn a_later_roster_keeps_the_end_of_those_who_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (
+        format!("old={}@4", "01".repeat(32)),
+        format!("new={}@1", "02".repeat(32)),
+    );
+    sign(dir.path(), &["--deployment", &old]).assert().code(0);
+    let path = |name: &str| dir.path().join(name);
+    for (from, to) in [
+        ("roster.json", "roster-1.json"),
+        ("kill.json", "kill-1.json"),
+    ] {
+        std::fs::rename(path(from), path(to)).unwrap();
+    }
+    let kill = |bundle: &str, roster: &str| {
+        net()
+            .args([
+                "org",
+                "kill-forward",
+                "--dry-run",
+                "--verifier",
+                "self",
+                "--bundle",
+            ])
+            .arg(path(bundle))
+            .arg("--roster")
+            .arg(path(roster))
+            .output()
+            .unwrap()
+    };
+    let next = |extra: &[&str]| {
+        for name in ["roster.json", "kill.json"] {
+            let _ = std::fs::remove_file(path(name));
+        }
+        sign(dir.path(), &[&["--deployment", &new], extra].concat())
+            .assert()
+            .code(0);
+    };
+    next(&[]);
+    assert!(kill("kill.json", "roster.json").status.success());
+    let out = kill("kill.json", "roster-1.json");
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && why.contains("does not revoke old"),
+        "{why}"
+    );
+    let previous = path("kill-1.json");
+    next(&["--previous-kill", previous.to_str().unwrap()]);
+    for roster in ["roster.json", "roster-1.json"] {
+        assert!(kill("kill.json", roster).status.success(), "{roster}");
+    }
 }
 
 #[test]
 fn a_roster_that_could_not_be_enforced_is_not_signed() {
     let dir = tempfile::tempdir().unwrap();
     let one = format!("orders={}@1", "01".repeat(32));
-    let bad: [&[&str]; 4] = [
+    let bad: [&[&str]; 7] = [
         &[],
         &["--deployment", &one, "--deployment", &one],
         &["--deployment", "orders"],
         &["--deployment", &one, "--max-certificate", "soon"],
+        &["--deployment", &one, "--max-certificate", "0s"],
+        &["--deployment", &one, "--max-certificate", "500ms"],
+        &["--deployment", &one, "--max-certificate", "1500ms"],
     ];
     for extra in bad {
         sign(dir.path(), extra).assert().failure();

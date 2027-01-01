@@ -7,12 +7,16 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use common::*;
+use net_sdk::mesh_rpc::ServeHandle;
 use net_sdk::org::roster::ForwardRoster;
 use net_sdk::org::{OrgAccess, RevocationMaterial, RevocationMaterialKind};
 use net_serverless::host::Hosted;
 use net_serverless::state::{Deployment, State};
+
+const MINUTE: Duration = Duration::from_secs(60);
 
 async fn start_all(setup: &Setup, dir: &Path) -> BTreeMap<String, Hosted> {
     let roster: ForwardRoster = State::read_json(&dir.join("roster.json")).unwrap();
@@ -29,6 +33,21 @@ async fn start_all(setup: &Setup, dir: &Path) -> BTreeMap<String, Hosted> {
         all.insert(label.clone(), hosted);
     }
     all
+}
+
+/// Serve `fn.<label>` at each.
+async fn serve_all(hosted: &BTreeMap<String, Hosted>) -> Vec<ServeHandle> {
+    let mut serving = Vec::new();
+    for (label, host) in hosted {
+        let echo = |_, body| async move { Ok(body) };
+        let service = format!("fn.{label}");
+        let served = host
+            .mesh
+            .serve_org_bytes(&service, OrgAccess::SameOrg, echo);
+        serving.push(served.unwrap());
+        host.announce().await;
+    }
+    serving
 }
 
 fn copy(from: &Path, to: &Path) {
@@ -71,20 +90,7 @@ async fn a_kill_ends_every_identity_wherever_it_runs() {
     copy(setup.dir.path(), stolen.path());
 
     let hosted = start_all(&setup, setup.dir.path()).await;
-    let mut serving = Vec::new();
-    for (label, host) in &hosted {
-        let service = format!("fn.{label}");
-        serving.push(
-            host.mesh
-                .serve_org_bytes(
-                    &service,
-                    OrgAccess::SameOrg,
-                    |_, body| async move { Ok(body) },
-                )
-                .unwrap(),
-        );
-        host.announce().await;
-    }
+    let serving = serve_all(&hosted).await;
     // All of them call and are called, so what follows is the kill's doing.
     for (label, host) in &hosted {
         until_outcome(&host.clients[0].1, "native.echo", "ok").await;
@@ -110,10 +116,44 @@ async fn a_kill_ends_every_identity_wherever_it_runs() {
         host.mesh.shutdown().await.unwrap();
     }
     let again = start_all(&setup, stolen.path()).await;
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let _serving = serve_all(&again).await;
+    // A node that has not heard of the kill. It is taken in by the copies, so they do
+    // run, offer and call, and what the others see below is not merely silence.
+    let unaware = Native::start(&org, &[]).await;
+    let _unaware_serving = unaware
+        .mesh
+        .serve_org_bytes("unaware.echo", OrgAccess::SameOrg, |_, body| async move {
+            Ok(body)
+        })
+        .unwrap();
+    for host in again.values() {
+        let addr = host.mesh.local_addr().to_string();
+        unaware
+            .mesh
+            .keep_attached_via(host.mesh.node_id(), &addr, host.mesh.public_key())
+            .unwrap();
+    }
+    unaware
+        .mesh
+        .announce_capabilities(net_sdk::CapabilitySet::new())
+        .await
+        .unwrap();
     for (label, host) in &again {
+        until_outcome(&unaware.client(&org), &format!("fn.{label}"), "ok").await;
+        until_outcome(&host.clients[0].1, "unaware.echo", "ok").await;
+    }
+    // The node that applied it has been dialed all that time, and then some.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for (label, host) in &again {
+        let heard = host.mesh.peer_heard_within(native.mesh.node_id(), MINUTE);
+        assert!(
+            !heard,
+            "{label} has a session with the node that revoked it"
+        );
         let calls = outcome(&host.clients[0].1, "native.echo").await;
         assert!(calls.starts_with("error"), "{label}: {calls}");
+        let called = outcome(&client, &format!("fn.{label}")).await;
+        assert!(called.starts_with("error"), "{label}: {called}");
     }
     // The node that applied it still works for everybody else.
     let other = Native::start(&org, &[]).await;
