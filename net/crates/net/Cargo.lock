@@ -3706,6 +3706,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "net-mesh-serverless"
+version = "0.52.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "clap",
+ "ed25519-dalek 3.0.0",
+ "futures",
+ "getrandom 0.4.4",
+ "hex",
+ "http-body-util",
+ "net-mesh-sdk",
+ "parking_lot 0.13.0",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "webpki-root-certs",
+]
+
+[[package]]
 name = "net-mesh-wire"
 version = "0.52.0"
 dependencies = [

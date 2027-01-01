@@ -83,14 +83,15 @@ pub use client::{OrgClient, OrgProvider};
 mod call;
 #[cfg(feature = "cortex")]
 pub use call::{
-    OrgClientStreamCall, OrgDuplexCall, OrgDuplexSink, OrgDuplexStream, OrgStream, OrgStreamRaw,
+    OrgClientStreamCall, OrgDuplexCall, OrgDuplexSink, OrgDuplexStream, OrgReach, OrgStream,
+    OrgStreamRaw,
 };
 #[cfg(feature = "cortex")]
 mod serve;
 #[cfg(feature = "cortex")]
 pub use serve::{
     serve_org_bytes_node, serve_org_client_stream_bytes_node, serve_org_duplex_bytes_node,
-    serve_org_streaming_bytes_node, OrgAccess, OrgCaller, OrgHandlerError,
+    serve_org_streaming_bytes_node, OrgAccess, OrgCall, OrgCaller, OrgHandlerError,
 };
 // The two shared serve internals the subnet-exported seam reuses
 // (SUBNET_AUTH_SDK_PLAN.md §3.5): channel-defaults registration and the
@@ -100,8 +101,10 @@ pub(crate) use serve::{auto_register_org_channels, org_bytes_handler};
 // Removing members at running enforcement points: attested floor application.
 pub mod floors;
 pub mod grant_revocation;
+// Which identities a serverless forward may host, and how all of them end.
 #[cfg(feature = "cortex")]
 mod provision;
+pub mod roster;
 #[cfg(feature = "cortex")]
 pub use provision::{
     install_org_authority_node, install_provider_grant_audience_node, OrgProvisionError,

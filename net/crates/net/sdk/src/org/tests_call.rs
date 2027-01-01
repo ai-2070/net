@@ -362,6 +362,63 @@ async fn a_discover_only_grant_resolves_but_cannot_invoke() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A client with a partner's grant reaches both organizations, and `toward` keeps
+/// it to the one that is named, also where that leaves nobody.
+#[tokio::test]
+async fn toward_keeps_a_call_to_the_named_organization() {
+    let (a, b) = (org_a(), org_b());
+    let (mesh, identity, dir) = mesh_with_authority("plan-toward", Some(&a)).await;
+    let (ours, theirs) = (EntityKeypair::generate(), EntityKeypair::generate());
+    let (grant, secret) = OrgCapabilityGrant::try_issue(
+        &b,
+        a.org_id(),
+        cap("nrpc:customer.read"),
+        GrantRights::DISCOVER.union(GrantRights::INVOKE),
+        GrantTargetScope::AnyNodeOwnedBy(b.org_id()),
+        3600,
+    )
+    .expect("grant");
+    let secret = secret.expect("discover mints a secret");
+    let copy = copy_secret(&secret);
+    let client = bind(&mesh, &a, &identity, vec![(grant.clone(), Some(secret))]);
+    let (to_a, to_b) = (client.toward(a.org_id()), client.toward(b.org_id()));
+    let reach = |client: &OrgClient| {
+        let r = client.reach("customer.read").expect("reach");
+        (r.found, r.callable, r.connected)
+    };
+
+    inject_owner_envelope(&mesh, &a, &ours, &["nrpc:customer.read"]);
+    make_direct(&mesh, ours.entity_id());
+    assert_eq!((reach(&to_a), reach(&to_b)), ((1, 1, 1), (0, 0, 0)));
+    // Ours is ready, and still no answer to a call for theirs.
+    let nobody = to_b.plan("customer.read", 0).expect_err("nobody there");
+    assert!(
+        matches!(
+            nobody,
+            OrgSdkError::Discovery(OrgDiscoveryError::NoAuthorizedProvider { considered: 0, .. })
+        ),
+        "got {nobody:?}"
+    );
+
+    inject_granted_envelope(&mesh, &b, &theirs, &grant, &copy, "nrpc:customer.read");
+    assert_eq!(reach(&to_b), (1, 1, 0), "found, and not connected");
+    make_direct(&mesh, theirs.entity_id());
+    assert_eq!(
+        (reach(&client), reach(&to_a), reach(&to_b)),
+        ((2, 2, 2), (1, 1, 1), (1, 1, 1))
+    );
+    for _ in 0..8 {
+        let planned = |client: &OrgClient| client.plan("customer.read", 0).expect("plan");
+        let (own, granted) = (planned(&to_a), planned(&to_b));
+        assert_eq!(&own.provider, ours.entity_id());
+        assert!(own.capability_grant.is_none());
+        assert_eq!(&granted.provider, theirs.entity_id());
+        assert_eq!(granted.provider_owner_org, b.org_id());
+        assert!(granted.capability_grant.is_some());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two grants that both satisfy the relation are an error, never a silent pick.
 #[tokio::test]
 async fn overlapping_grants_are_an_ambiguity_error() {
@@ -2003,6 +2060,38 @@ async fn sensed_order_fallbacks_are_counted_once_by_reason() {
         "a converged call applied the sensed order and is not a fallback"
     );
     assert_eq!(counters().fallback_contended, 0, "no caller ever contended");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// All clones of a client share what is sensed. One that is kept to a partner has
+/// none of our providers among its candidates, and that is not their departure.
+#[tokio::test]
+async fn a_call_for_a_partner_leaves_what_is_sensed_of_ours_alone() {
+    let (a, b) = (org_a(), org_b());
+    let (mesh, identity, dir) =
+        super::tests::mesh_with_authority_sensing("plan-toward-sensed", Some(&a), true).await;
+    let tag = "nrpc:internal.reindex";
+    for _ in 0..2 {
+        let provider = EntityKeypair::generate();
+        inject_owner_envelope(&mesh, &a, &provider, &[tag]);
+        make_direct(&mesh, provider.entity_id());
+    }
+    let client = bind(&mesh, &a, &identity, vec![]);
+    let (ours, partner) = (client.toward(a.org_id()), client.toward(b.org_id()));
+    let capability = cap(tag);
+    let sensed = super::call::SensedSelection::new(tag, 0);
+    let attempt = |client: &OrgClient| {
+        let capture = client.capture_private(&capability).expect("capture");
+        let _ = client.plan_attempt(&capability, &capture, &sensed);
+    };
+    let demand = || {
+        let acquisition = client._sensing.acquisition().expect("sensing is on");
+        acquisition.family().demand(&capability).is_some()
+    };
+    attempt(&ours);
+    assert!(demand(), "precondition: ours are sensed");
+    attempt(&partner);
+    assert!(demand(), "a call for a partner ended the demand for ours");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

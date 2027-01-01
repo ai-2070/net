@@ -1,0 +1,1197 @@
+{
+  "delivery": {
+    "body": "{\"contract\":1,\"call_shape\":\"unary\",\"deployment\":\"orders\",\"capability\":\"orders.read\",\"generation\":3,\"call_id\":\"55555555555555555555555555555555\",\"deadline_at\":1798761605000,\"caller\":{\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\"},\"payload_b64\":\"eyJpZCI6N30=\"}",
+    "headers": {
+      "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "x-net-nonce": "66666666666666666666666666666666",
+      "x-net-signature": "6d1654a3a9d6f57b9426c1a35873e3a955d149c2382c1073bdd0150132cd610f860ed57ee9fb670fc89e362a46e1979e3cd615bfc4829229217ed53ba72d7701",
+      "x-net-timestamp": "1798761600000"
+    },
+    "name": "a delivery",
+    "now": 1798761600000,
+    "transcript": "6e65742d7365727665726c6573732d64656c69766572792d763120000000d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737060000006f72646572730800000000d48bcea201000010000000666666666666666666666666666666662000000038e2da40e5702d8538a4ce8100fb1553197e76b2eec92347828793d3ce494d01"
+  },
+  "deployment": "orders",
+  "forward_key": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+  "forward_seed": "1111111111111111111111111111111111111111111111111111111111111111",
+  "refused_deliveries": [
+    {
+      "body": "{\"call_id\":\"55555555555555555555555555555555\",\"caller\":{\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\"},\"capability\":\"orders.read\",\"contract\":1,\"deadline_at\":1798761605000,\"deployment\":\"orders\",\"generation\":3,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unsupported_call_shape",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "ddb5549c10713792b0ef596abce7881ffbed8a73c0c1b96945d81414f8448d69690f3204a8e2f3862f7458fe718f2619194762d4dc9ab4d297503f2befaca609",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "shape missing",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"call_id\":\"55555555555555555555555555555555\",\"call_shape\":\"duplex\",\"caller\":{\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\"},\"capability\":\"orders.read\",\"contract\":1,\"deadline_at\":1798761605000,\"deployment\":\"orders\",\"generation\":3,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unsupported_call_shape",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "8ddec4c43754f62cc8a5f99d657efb28c559b6e93572f897c0b95e8fe5a8b0dccbcaf25ddfc3277ac232c4b331ab4b9790b4df297c86ec7648f1b4369b6a6c02",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "shape unknown",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"call_id\":\"55555555555555555555555555555555\",\"call_shape\":\"unary\",\"caller\":{\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\"},\"capability\":\"orders.read\",\"contract\":2,\"deadline_at\":1798761605000,\"deployment\":\"orders\",\"generation\":3,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unsupported_contract",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "7a4c2ea7591fb973a4bc4c31494e6cf2e333a4b07ef5ea11069e3c8b3fc9b649eb7b4ee2ade9a52f97e9dbbbdbd89709d02c727ba6b2c397d19b050683ff0200",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "contract unknown",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"call_id\":\"55555555555555555555555555555555\",\"call_shape\":\"unary\",\"caller\":{\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\"},\"capability\":\"orders.read\",\"contract\":1,\"deadline_at\":1798761605000,\"deployment\":\"orders\",\"generation\":3,\"payload_b64\":\"eyJpZCI6N30=\",\"x\":1}",
+      "code": "malformed",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "1db41be830dc0064a9949d82242cffea3b87925a72b12265dbcd83d5bc5e473fee69fb3062e338ea90188d30766c112efabe6234a62e9015d3634489ba525e0a",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "field unknown",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"call_id\":\"55555555555555555555555555555555\",\"call_shape\":\"unary\",\"caller\":{\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\",\"x\":1},\"capability\":\"orders.read\",\"contract\":1,\"deadline_at\":1798761605000,\"deployment\":\"orders\",\"generation\":3,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "malformed",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "c590fca81d8343c1e124b9069dcf137dcab327d8f26f0d2735a7bba4b6291cef5fa98c29d185199b3bd871cbdec4bd1ac78d859cd3832fbfd4217d5b3cb2750e",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "caller's field unknown",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"deployment\":\"orders\",\"capability\":\"orders.read\",\"generation\":3,\"generation\":3,\"call_id\":\"55555555555555555555555555555555\",\"deadline_at\":1798761605000,\"caller\":{\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\"},\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "malformed",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "f7489030bfd134818be95be85ba7251ebe06d7010ccdf0af98a5f87d0195baab3aaf529fd799c953c4b8e100707e1b719e6294aff5977cf20f36ec7b08782f03",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "field twice",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"call_id\":\"55555555555555555555555555555555\",\"call_shape\":\"unary\",\"caller\":{\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\"},\"capability\":\"orders.read\",\"contract\":1,\"deadline_at\":1798761605000,\"deployment\":\"orders\",\"generation\":3,\"payload_b64\":\"aGk\"}",
+      "code": "malformed",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "c73406bd3d39bd8668c7a4597660b38083052ce7d394085e3a82150430fe0b07d04753ecd87d7b1a2371f574e54beae3e093cb1f3e271f90b0242ad064eeee07",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "base64 without padding",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"call_id\":\"55555555555555555555555555555555\",\"call_shape\":\"unary\",\"caller\":{\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\"},\"capability\":\"orders.read\",\"contract\":1,\"deadline_at\":1798761605000,\"deployment\":\"orders\",\"generation\":3,\"payload_b64\":\"aGl=\"}",
+      "code": "malformed",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "e0f9cebba6099242af23c5b8f929eb011760cb4fdc1a39e48b82a9d347ac2c63762d7f19fde1167f0e65ea7efb5320e6315d4f12593f0ab03f4aa38beb2c800d",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "base64 with stray bits",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"call_id\":\"55555555555555555555555555555555\",\"call_shape\":\"unary\",\"caller\":{\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\"},\"capability\":\"orders.read\",\"contract\":1,\"deadline_at\":1798761605000,\"deployment\":\"billing\",\"generation\":3,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "malformed",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "324cae86f25eef5feb6656fc5d5df463846ee0d389ae6fb6bc4f27837bc00181328c89d71e0a7764d58cae7e21bd5ea7f1139463609b534e7ed7ff728c409b01",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "for another deployment, signed for this one",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"call_id\":\"55555555555555555555555555555555\",\"call_shape\":\"unary\",\"caller\":{\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\"},\"capability\":\"orders.drop\",\"contract\":1,\"deadline_at\":1798761605000,\"deployment\":\"orders\",\"generation\":3,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "not_found",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "a9bc9f7226afc6c4adb35f5068bca500a280a3f58f7aa825db989cab72ca444a733ef4d887903d2a2f37ecc228b5b2fa099fafe62fdc2600606ffe68a2fb6c0e",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "capability without a handler",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"call_id\":\"55555555555555555555555555555555\",\"call_shape\":\"unary\",\"caller\":{\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\"},\"capability\":\"constructor\",\"contract\":1,\"deadline_at\":1798761605000,\"deployment\":\"orders\",\"generation\":3,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "not_found",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "b8b67962e0bf5055bc7979f3ac2d992b95c580a5cc635ace9827f01bb490a30a8a2914b8929f49d7183149a449d2adfe2b600c3878a8aa1a300306f5f2c9ec0e",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "capability that every object has",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"call_id\":\"55555555555555555555555555555555\",\"call_shape\":\"unary\",\"caller\":{\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\"},\"capability\":\"orders.read\",\"contract\":1,\"deadline_at\":1798761600000,\"deployment\":\"orders\",\"generation\":3,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "deadline_too_short",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "0ae0120984d6ac6820612a0b75378a11e3c0d376ed8b65e0b0fbd6c644e999e17dc7b7cb2fd03706775b8f7b125fcab44348309d5fd8bb0f90a5ef237f09ab02",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "deadline passed",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"deployment\":\"orders\",\"capability\":\"orders.read\",\"generation\":3,\"call_id\":\"55555555555555555555555555555555\",\"deadline_at\":1798761605000,\"caller\":{\"entity\":\"0303030303030303030303030303030303030303030303030303030303030303\",\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\"},\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "6d1654a3a9d6f57b9426c1a35873e3a955d149c2382c1073bdd0150132cd610f860ed57ee9fb670fc89e362a46e1979e3cd615bfc4829229217ed53ba72d7701",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "caller changed",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"deployment\":\"orders\",\"capability\":\"orders.read\",\"generation\":3,\"call_id\":\"55555555555555555555555555555555\",\"deadline_at\":1798761605000,\"caller\":{\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\"},\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "wrong_forward",
+      "headers": {
+        "x-net-forward": "4444444444444444444444444444444444444444444444444444444444444444",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "6d1654a3a9d6f57b9426c1a35873e3a955d149c2382c1073bdd0150132cd610f860ed57ee9fb670fc89e362a46e1979e3cd615bfc4829229217ed53ba72d7701",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "another forward",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"deployment\":\"orders\",\"capability\":\"orders.read\",\"generation\":3,\"call_id\":\"55555555555555555555555555555555\",\"deadline_at\":1798761605000,\"caller\":{\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\"},\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "2a1c46383eeee304057a74e8b943014cf20ee2aa27ad3ac783823eee41390e7df3e9bdb0c9ab7991edff89a663e31de528c41f71debef93880c16cd31ff25509",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "another deployment's",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"deployment\":\"orders\",\"capability\":\"orders.read\",\"generation\":3,\"call_id\":\"55555555555555555555555555555555\",\"deadline_at\":1798761605000,\"caller\":{\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\"},\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "f4b734938faed41cba4891f509cbb6c06b937754f19a788fd8ce0fda44a4dda234261d8fc3c57fb5569c745849eb3cb8a7376eb9f0b341fc97a03b2a57503500",
+        "x-net-timestamp": "1798761600000"
+      },
+      "name": "another key's",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"deployment\":\"orders\",\"capability\":\"orders.read\",\"generation\":3,\"call_id\":\"55555555555555555555555555555555\",\"deadline_at\":1798761605000,\"caller\":{\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\"},\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "stale_request",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "2d1c7bf36d03d56cdd6db52035b1d5f9616cc845f0ac5161cd85cc7d4828b9bc9342e92bf60dc8093f5d132fe5b9f42a04aa6755e50591b08afa40e73485c706",
+        "x-net-timestamp": "1798761569000"
+      },
+      "name": "31 seconds old",
+      "now": 1798761600000
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"deployment\":\"orders\",\"capability\":\"orders.read\",\"generation\":3,\"call_id\":\"55555555555555555555555555555555\",\"deadline_at\":1798761605000,\"caller\":{\"entity\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"acting_org\":\"abababababababababababababababababababababababababababababababab\",\"provider_org\":\"abababababababababababababababababababababababababababababababab\",\"provider\":\"0202020202020202020202020202020202020202020202020202020202020202\"},\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "stale_request",
+      "headers": {
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "66666666666666666666666666666666",
+        "x-net-signature": "7eeb532bd4a9560409702b159d3cdeeedf4b6e87514974160840f8e61070d3d292cd5bb70cf12d066ddb142bba951c93db153b1787ff7e3f66527b41f8d2360f",
+        "x-net-timestamp": "1798761606000"
+      },
+      "name": "6 seconds ahead",
+      "now": 1798761600000
+    }
+  ],
+  "refused_requests": [
+    {
+      "body": "{\"capability\":\"orders.read\",\"contract\":1,\"deadline_ms\":5000,\"organization\":\"abababababababababababababababababababababababababababababababab\",\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unsupported_call_shape",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "5db9733f0c49f232e46ae2ba48de08cc509f2bde00da05c9bf22c7c166834ae6a633cc574f6f2fc58661f690e48bf1ac469423e2178746ae5c076b02bb0ff40b",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "shape missing",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"call_shape\":\"server_stream\",\"capability\":\"orders.read\",\"contract\":1,\"deadline_ms\":5000,\"organization\":\"abababababababababababababababababababababababababababababababab\",\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unsupported_call_shape",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "171929af2081d02108fc7d66033aa9bed639295ab231321fd35d3d38a079ad1852464f2408c8f3614e580064913cf966facf7c86cb093f321156216238e28001",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "shape unknown",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"server_stream\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "a544963945c82ad104f89c6c30cc8ddce52895b7f72bd2d56677659884e38b6a36fc1da77d7c61c6e2e1f5be5693c72e790f020509b4f238c1be438412eccf03",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "shape changed after signing",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"call_shape\":\"unary\",\"capability\":\"orders.read\",\"contract\":1,\"deadline_ms\":5000,\"organization\":\"abababababababababababababababababababababababababababababababab\",\"payload_b64\":\"eyJpZCI6N30=\",\"x\":1}",
+      "code": "malformed",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "b044c130da95ece3cc79220f30ab8adbbc1ea30c80248ad2654d72b747c9dad6e161fb4080e1fa979fffb119c51dc976698af33f0c46438d5f79b62eea69ae02",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "field unknown",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"deadline_ms\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "malformed",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "36247b9381b20fac13dd257448568baaadb540e6a655d00721645cc2a57bc965a16a63711011efae0c4f33daae7b379ab87ea899f0e4d096190d1f2cd36ceb01",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "field twice",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"call_shape\":\"unary\",\"contract\":1,\"deadline_ms\":5000,\"organization\":\"abababababababababababababababababababababababababababababababab\",\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "malformed",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "4836a5ca05e3f3cba601c584d3958013943553428196b107fd95829c127e8ce6a17266c42bee26a0c19dd1854696927c4430a091edf5fd98bc3aa3fe6d1a8301",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "field missing",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"call_shape\":\"unary\",\"capability\":\"orders.read\",\"contract\":2,\"deadline_ms\":5000,\"organization\":\"abababababababababababababababababababababababababababababababab\",\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unsupported_contract",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "95af03dde21214c27294681a33d3a89c8a937f67c067c0e9afe7ef99c0a84501ab3bd2b9defeeaa172048d02f186af55a528b2479cad540610ffea046d9a0f0d",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "contract unknown",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "malformed",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "1f1ca8b15437ff6617dc5415eaeb5d504fe2a4aa379effc9177684a7d2d2ac1df9ed70a07796c688825c5e2b7f7b4fa0edbf491ad5c1948104554a8dd48ba704",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "organization in upper case",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30\"}",
+      "code": "malformed",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "436a2d85deb0735b3b0c37e91ecada3192d72c7d97263f30b3ecf2053ce3151f30475fa3e337cacb6ad1155beaba1310e07ee25fe05446d294f2b05cdab4eb0d",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "base64 without padding",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "f53006cb6f430ac6a811992865c481ab116fbeadc8ef3fd70e16603b33ee3876f99e15680da5b352709492c4dfa423b106a49d47799b0d76bede003584cdc802",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "signed by another key",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "a544963945c82ad104f89c6c30cc8ddce52895b7f72bd2d56677659884e38b6a36fc1da77d7c61c6e2e1f5be5693c72e790f020509b4f238c1be438412eccf03",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "another path",
+      "now": 1798761600000,
+      "path": "/v1/query"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "a544963945c82ad104f89c6c30cc8ddce52895b7f72bd2d56677659884e38b6a36fc1da77d7c61c6e2e1f5be5693c72e790f020509b4f238c1be438412eccf03",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "PUT",
+      "name": "another method",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-deployment": "billing",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "a544963945c82ad104f89c6c30cc8ddce52895b7f72bd2d56677659884e38b6a36fc1da77d7c61c6e2e1f5be5693c72e790f020509b4f238c1be438412eccf03",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "another deployment",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "wrong_forward",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "4444444444444444444444444444444444444444444444444444444444444444",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "0720c2ec27f2a5ad7dc689f736019e702bc91bd3e48b4b470145ad62478daf7c6c66d149f608bf1dbd04554ae9a0adb6c38e9468bc2a46a1f00db42ebce2be03",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "for another forward",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "0720c2ec27f2a5ad7dc689f736019e702bc91bd3e48b4b470145ad62478daf7c6c66d149f608bf1dbd04554ae9a0adb6c38e9468bc2a46a1f00db42ebce2be03",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "signed for another forward",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"} ",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "a544963945c82ad104f89c6c30cc8ddce52895b7f72bd2d56677659884e38b6a36fc1da77d7c61c6e2e1f5be5693c72e790f020509b4f238c1be438412eccf03",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "another body",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "a544963945c82ad104f89c6c30cc8ddce52895b7f72bd2d56677659884e38b6a36fc1da77d7c61c6e2e1f5be5693c72e790f020509b4f238c1be438412eccf03",
+        "x-net-timestamp": "1798761600001"
+      },
+      "method": "POST",
+      "name": "another time",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "00000000000000000000000000000000",
+        "x-net-signature": "a544963945c82ad104f89c6c30cc8ddce52895b7f72bd2d56677659884e38b6a36fc1da77d7c61c6e2e1f5be5693c72e790f020509b4f238c1be438412eccf03",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "another nonce",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "malformed",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "a544963945c82ad104f89c6c30cc8ddce52895b7f72bd2d56677659884e38b6a36fc1da77d7c61c6e2e1f5be5693c72e790f020509b4f238c1be438412eccf03",
+        "x-net-timestamp": "+1798761600000"
+      },
+      "method": "POST",
+      "name": "a time with a sign",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "stale_request",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "bc16beec8fdc98006d1ce956ec2bd81969eb31916e2df5f07d251b395ba9e221ac442a5c7c7557bded59c880daf809384cdd45bc1d1a9e663657c55de394e001",
+        "x-net-timestamp": "1798761569000"
+      },
+      "method": "POST",
+      "name": "31 seconds old",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "stale_request",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "136b3c28c8b87696cc1cdaf03bf094bc86c3de39e907ad1b802bdfa4c635834f589ffe53b84b91de3cab38829ce5b32902d4f763a8c46ba1d80f2bf41e950103",
+        "x-net-timestamp": "1798761606000"
+      },
+      "method": "POST",
+      "name": "6 seconds ahead",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "restarting",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "fad202d8e57d52c196d679ae8dc1cef33e3a9d40b054126759c31b61e4cd2a1fac2d3c7ac703f92259d96087f4a0ac15a1d23f78ca05cc020035bf9283af530e",
+        "x-net-timestamp": "1798761545000"
+      },
+      "method": "POST",
+      "name": "from before the restart line",
+      "now": 1798761546000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "authorization": "Bearer x",
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-signature": "a544963945c82ad104f89c6c30cc8ddce52895b7f72bd2d56677659884e38b6a36fc1da77d7c61c6e2e1f5be5693c72e790f020509b4f238c1be438412eccf03",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "signed and with a token",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    },
+    {
+      "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+      "code": "unauthenticated",
+      "headers": {
+        "x-net-deployment": "orders",
+        "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "x-net-nonce": "33333333333333333333333333333333",
+        "x-net-timestamp": "1798761600000"
+      },
+      "method": "POST",
+      "name": "unsigned",
+      "now": 1798761600000,
+      "path": "/v1/invoke"
+    }
+  ],
+  "replies": [
+    {
+      "body": "{\"outcome\":\"ok\",\"payload_b64\":\"aGk=\"}",
+      "name": "ok",
+      "nonce": "33333333333333333333333333333333",
+      "signature": "26155e652a55f5282a639f629f36480fd47df3ae02fb36222031890c2077f0dd1c83ea483749c4b29964e34f923157b5de596449bebd73bc2bb471e40fe8ec01",
+      "status": 200,
+      "transcript": "6e65742d7365727665726c6573732d7265706c792d763120000000d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737100000003333333333333333333333333333333308000000c80000000000000020000000c7e73a4990c571b3c923fe29c45a2c24bd0f043f747754844cc7075f2afe2949"
+    },
+    {
+      "body": "{\"outcome\":\"refused\",\"code\":\"scope\"}",
+      "name": "refused",
+      "nonce": "33333333333333333333333333333333",
+      "signature": "92b18582d84db86a83f5c07c72f7a8e7749e0ec8391ed5c8ed058d243e375836f20b8673374e2276c236685781d0efaca6c276d442216e325ab8f3635609cd08",
+      "status": 403,
+      "transcript": "6e65742d7365727665726c6573732d7265706c792d763120000000d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737100000003333333333333333333333333333333308000000930100000000000020000000d505c8cd74827aa962dd9c2dc65eeba18615f459c3a98ef36eaaa9fb0b429e6e"
+    },
+    {
+      "body": "{\"outcome\":\"unknown\",\"reason\":\"timeout\"}",
+      "name": "unknown",
+      "nonce": "33333333333333333333333333333333",
+      "signature": "d5f2eec7b8203a7e2bd6a580cd029c402eec80423ab0354451be89353524d13e6990dd07d45a2a8164e9214dd9d3b4db77592334e427c1eb71304dbb1deec307",
+      "status": 504,
+      "transcript": "6e65742d7365727665726c6573732d7265706c792d763120000000d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737100000003333333333333333333333333333333308000000f80100000000000020000000ff0a605c33c0c84808f06135ea17dd8d82cef0d535fb6d1f602c0daaedbfe387"
+    }
+  ],
+  "request": {
+    "body": "{\"contract\":1,\"call_shape\":\"unary\",\"organization\":\"abababababababababababababababababababababababababababababababab\",\"capability\":\"orders.read\",\"deadline_ms\":5000,\"payload_b64\":\"eyJpZCI6N30=\"}",
+    "headers": {
+      "x-net-deployment": "orders",
+      "x-net-forward": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "x-net-nonce": "33333333333333333333333333333333",
+      "x-net-signature": "a544963945c82ad104f89c6c30cc8ddce52895b7f72bd2d56677659884e38b6a36fc1da77d7c61c6e2e1f5be5693c72e790f020509b4f238c1be438412eccf03",
+      "x-net-timestamp": "1798761600000"
+    },
+    "method": "POST",
+    "name": "an invocation",
+    "now": 1798761600000,
+    "path": "/v1/invoke",
+    "transcript": "6e65742d7365727665726c6573732d726571756573742d763120000000d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737060000006f726465727304000000504f53540a0000002f76312f696e766f6b650800000000d48bcea2010000100000003333333333333333333333333333333320000000757fa24609840c7089708b40096bc4ce2516b2165307387bfec3ae5c7978555d"
+  },
+  "scopes": [
+    {
+      "child": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "name": "the same",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": true
+    },
+    {
+      "child": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "exact": "orders.read"
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "name": "exact inside a prefix",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": true
+    },
+    {
+      "child": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders.r"
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "name": "longer prefix",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": true
+    },
+    {
+      "child": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "name": "fewer hosts",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": true
+    },
+    {
+      "child": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "query"
+        ]
+      },
+      "name": "another verb",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": false
+    },
+    {
+      "child": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "name": "another organization",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": false
+    },
+    {
+      "child": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders"
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "name": "shorter prefix",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": false
+    },
+    {
+      "child": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "exact": "billing"
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "name": "another name",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": false
+    },
+    {
+      "child": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "b.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "name": "another host",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": false
+    },
+    {
+      "child": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601001,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "name": "a later end",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": false
+    },
+    {
+      "child": {
+        "calls_per_minute": 11,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "name": "more in a minute",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": false
+    },
+    {
+      "child": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 3,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "name": "more at once",
+      "parent": {
+        "calls_per_minute": 10,
+        "expires_at": 1798761601000,
+        "hosts": [
+          "a.example.com"
+        ],
+        "max_active": 2,
+        "targets": [
+          {
+            "capability": {
+              "prefix": "orders."
+            },
+            "organization": "abababababababababababababababababababababababababababababababab"
+          }
+        ],
+        "verbs": [
+          "call",
+          "offer",
+          "delegate"
+        ]
+      },
+      "within": false
+    }
+  ],
+  "started": 1798761540000,
+  "token": {
+    "id": "83d7da7a99a405b2584e86d617800654efc7b56413bba882be06f3c5c328feb2",
+    "text": "nsb1.ERERERERERERERERERERERERERERERERERERERERERE.IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI"
+  },
+  "workload_key": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+  "workload_seed": "2222222222222222222222222222222222222222222222222222222222222222"
+}

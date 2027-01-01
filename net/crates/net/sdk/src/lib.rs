@@ -330,6 +330,11 @@ pub use crate::mesh::{
 #[cfg(feature = "net")]
 pub use ::net::adapter::net::MeshNode;
 
+// What `MeshBuilder::session_membership` takes, so its users have to be able to
+// name it.
+#[cfg(feature = "net")]
+pub use ::net::adapter::net::SessionMembership;
+
 // Compute surface — `MeshDaemon` trait + runtime. Gated by the
 // `compute` feature (which depends on `net`).
 #[cfg(feature = "compute")]

@@ -138,6 +138,17 @@ pub(crate) struct AuthorizedOrgCandidate {
     pub(crate) capability: CapabilityAuthorityId,
 }
 
+/// How many providers of a service there are for a client: [`OrgClient::reach`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrgReach {
+    /// That it can discover.
+    pub found: usize,
+    /// Of those, that its credentials let it call.
+    pub callable: usize,
+    /// Of those, that it has a session with.
+    pub connected: usize,
+}
+
 /// The outcome of one cold-plan derivation over one capture (OLB-2B.3d-pre).
 ///
 /// `Superseded` is not an error: nothing was sent, nothing was signed, and the
@@ -522,6 +533,24 @@ impl OrgClient {
         Ok(answers.iter().filter(|answer| answer.is_ok()).count())
     }
 
+    /// What [`Self::call`] has to choose from now, without asking any provider.
+    ///
+    /// As of this node's view: a provider that stopped counts until that is
+    /// noticed, and a connected one may still refuse the call.
+    pub fn reach(&self, service: &str) -> Result<OrgReach, OrgSdkError> {
+        let capability = CapabilityAuthorityId::for_tag(&nrpc_tag(service));
+        let capture = self
+            .capture_private(&capability)
+            .map_err(|refusal| cold_refusal_error(&capability, refusal, 0))?;
+        let (candidates, found) = self.derive_captured(&capability, &capture);
+        let candidates = candidates?;
+        Ok(OrgReach {
+            found,
+            callable: candidates.len(),
+            connected: candidates.iter().filter(|c| c.direct).count(),
+        })
+    }
+
     /// Discovers privately, selects one authorized provider, mints a canonical
     /// request-bound proof, and issues one exact-target call.
     ///
@@ -622,7 +651,7 @@ impl OrgClient {
             .node
             .call(provider.node_id(), service, request, opts)
             .await
-            .map_err(map_rpc_error)?;
+            .map_err(map_unary_error)?;
 
         Ok(reply.body)
     }
@@ -714,7 +743,7 @@ impl OrgClient {
             .node
             .call(provider.node_id(), service, request, opts)
             .await
-            .map_err(map_rpc_error)?;
+            .map_err(map_unary_error)?;
 
         Ok(reply.body)
     }
@@ -1368,6 +1397,10 @@ impl OrgClient {
         if grant.capability != *capability {
             return None;
         }
+        // See `owner_plane_projection`.
+        if self.toward.is_some_and(|only| only != grant.issuer_org) {
+            return None;
+        }
         let surfaced: std::collections::BTreeSet<&EntityId> = capture
             .granted_providers(&grant.grant_id)
             .iter()
@@ -1462,6 +1495,12 @@ impl OrgClient {
         let Some(acquisition) = self._sensing.acquisition() else {
             return None; // Inert: the deterministic unsensed order, no work at all.
         };
+        // All clones share this demand. One that is kept to another organization
+        // (`OrgClient::toward`) has none of these providers among its candidates,
+        // which would look as if they had all left, and end it for the others.
+        if self.toward.is_some_and(|only| only != self.acting_org) {
+            return None;
+        }
         let family = acquisition.family();
 
         // What this capability's demand SHOULD be retained over: the pinned
@@ -1879,7 +1918,7 @@ impl OrgClient {
             );
         }
 
-        let discovered = self.discover_private_captured(capability, capture);
+        let discovered = self.only_toward(self.discover_private_captured(capability, capture));
         let considered = discovered.len();
         (
             self.authorize_discovered(capability, discovered, capture.now_secs()),
@@ -1926,12 +1965,20 @@ impl OrgClient {
             );
         }
 
-        let discovered = self.discover_public_owned(service);
+        let discovered = self.only_toward(self.discover_public_owned(service));
         let considered = discovered.len();
         (
             self.authorize_discovered(capability, discovered, authority.now_secs()),
             considered,
         )
+    }
+
+    /// What [`OrgClient::toward`] leaves of the discovered providers, on either plane.
+    fn only_toward(&self, mut discovered: Vec<Candidate>) -> Vec<Candidate> {
+        if let Some(organization) = self.toward {
+            discovered.retain(|c| c.owner_org == organization);
+        }
+        discovered
     }
 
     /// Phases 1–3 of the authority pipeline, shared verbatim by the
@@ -2497,6 +2544,17 @@ fn map_rpc_error(e: RpcError) -> OrgSdkError {
     }
 }
 
+/// [`map_rpc_error`] for a UNARY call, whose caller has to know whether it may
+/// have run. An engine that ends a call which it had admitted also answers
+/// `0x0009`, and says with a header that the handler ran. That is no refusal,
+/// so it stays `Rpc`, where [`RpcError::handler_ran`] tells it apart.
+fn map_unary_error(e: RpcError) -> OrgSdkError {
+    if e.handler_ran() {
+        return OrgSdkError::Rpc(e);
+    }
+    map_rpc_error(e)
+}
+
 /// The coarse reason carried by a `0x0009` response, if it decodes.
 ///
 /// `emit_admission_denial` ships the reason as a one-byte BODY; the caller-side
@@ -2554,6 +2612,31 @@ mod tests {
                 other => panic!("expected AdmissionDenied, got {other:?}"),
             }
         }
+    }
+
+    /// A denial that comes after the handler ran is none: whoever takes it for
+    /// one calls again, and it runs again.
+    #[test]
+    fn a_denial_after_the_handler_ran_is_not_a_refusal() {
+        let RpcError::ServerError {
+            status, message, ..
+        } = denial(CoarseAdmissionReason::Denied)
+        else {
+            unreachable!()
+        };
+        let late = RpcError::ServerError {
+            status,
+            message,
+            headers: vec![("nrpc-handler-ran".to_string(), b"1".to_vec())],
+        };
+        match map_unary_error(late) {
+            OrgSdkError::Rpc(e) => assert!(e.handler_ran()),
+            other => panic!("expected Rpc, got {other:?}"),
+        }
+        assert!(matches!(
+            map_unary_error(denial(CoarseAdmissionReason::Denied)),
+            OrgSdkError::AdmissionDenied(CoarseAdmissionReason::Denied)
+        ));
     }
 
     /// An undecodable body still reports a denial — the least-informative

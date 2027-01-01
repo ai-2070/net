@@ -117,6 +117,18 @@ pub enum OrgCommand {
     /// it holds is too old; send one to the org's own nodes (they relay it on
     /// their calls) or to the providers directly, inside that age.
     Heartbeat(OrgHeartbeatArgs),
+    /// Sign the roster of a serverless forward: the only identities that it
+    /// may host, and how long their certificates may be valid. Also writes the
+    /// kill bundle that revokes all of them at once. Keep that one away from
+    /// the forward: `org kill-forward` applies it later without the org root.
+    SignForwardRoster(OrgSignForwardRosterArgs),
+    /// Kill a serverless forward: have each named node apply the kill bundle
+    /// that came with the forward's roster. Needs no org root key. Final: every
+    /// identity on that roster needs a certificate of a higher generation to
+    /// come back. Reported per node from its own signed attestation; nodes not
+    /// named are never assumed. This does not stop the forward's process: do
+    /// that yourself, where it runs.
+    KillForward(OrgKillForwardArgs),
     /// Leave this device's org: record it durably, then stop the running
     /// node; its next `up` runs on the mesh without the org. Local only —
     /// the org still accepts this device's certificate until `org remove`.
@@ -150,6 +162,73 @@ pub struct OrgMembersArgs {
     /// Accept a group/world-readable org key file (Unix).
     #[arg(long)]
     pub insecure_permissions: bool,
+}
+
+/// `org sign-forward-roster` arguments.
+#[derive(Args, Debug)]
+pub struct OrgSignForwardRosterArgs {
+    /// The org root key file (`org keygen`); stays on this machine.
+    #[arg(long = "org-key", value_name = "PATH")]
+    pub org_key: PathBuf,
+    /// The forward's public key (`net-forward init` prints it).
+    #[arg(long, value_name = "HEX")]
+    pub forward: String,
+    /// Higher than that of the last roster of this forward, which refuses a
+    /// lower one.
+    #[arg(long, value_name = "N")]
+    pub serial: u64,
+    /// The longest that the certificate of a hosted identity may be valid. A
+    /// stolen copy of the forward's state is useful for as long as this at a
+    /// node that never applied the kill bundle.
+    #[arg(long, value_name = "DURATION", default_value = "30d", value_parser = crate::humantime::parse_duration)]
+    pub max_certificate: std::time::Duration,
+    /// A deployment, `LABEL=ENTITY_HEX@GENERATION`, with the generation of its
+    /// certificate. Repeat for each.
+    #[arg(long = "deployment", value_name = "LABEL=ENTITY@GEN")]
+    pub deployments: Vec<String>,
+    /// The identity that bearer tokens act as, `LABEL=ENTITY_HEX@GENERATION`.
+    #[arg(long, value_name = "LABEL=ENTITY@GEN")]
+    pub shared: Option<String>,
+    /// The kill bundle of this forward's last roster. The new bundle then also
+    /// revokes everybody that one does: an identity that is no longer on the
+    /// roster is still in every older copy of the forward's state.
+    #[arg(long = "previous-kill", value_name = "PATH")]
+    pub previous_kill: Option<PathBuf>,
+    /// Where to write the roster, for the forward.
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+    /// Where to write the kill bundle, for you to keep.
+    #[arg(long = "kill-out", value_name = "PATH")]
+    pub kill_out: PathBuf,
+    /// Accept a group/world-readable org key file (Unix).
+    #[arg(long)]
+    pub insecure_permissions: bool,
+}
+
+/// `org kill-forward` arguments.
+#[derive(Args, Debug)]
+pub struct OrgKillForwardArgs {
+    /// The kill bundle that `org sign-forward-roster` wrote.
+    #[arg(long, value_name = "PATH")]
+    pub bundle: PathBuf,
+    /// A node to apply it at: `self` (the node of `--state-dir`) or
+    /// `ENTITY_HEX@HOST:PORT#NOISE_PUBKEY_HEX`. Repeat for each node.
+    #[arg(long = "verifier", value_name = "NODE", required = true)]
+    pub verifiers: Vec<String>,
+    /// The forward's roster. Nothing is sent unless the bundle revokes
+    /// everybody on it.
+    #[arg(long, value_name = "PATH")]
+    pub roster: Option<PathBuf>,
+    /// State directory of the operator's running node, which carries the
+    /// requests (as given to `net-mesh up`).
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// How long to wait for each node's answer.
+    #[arg(long, value_name = "DURATION", default_value = "10s", value_parser = crate::humantime::parse_duration)]
+    pub wait: std::time::Duration,
+    /// Show what would be revoked and where, without sending.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// `org leave` arguments.
@@ -676,6 +755,8 @@ pub async fn run(
         }
         OrgCommand::Join(args) => run_org_join(args, output, profile_name).await,
         OrgCommand::Remove(args) => run_remove(args, output, profile_name).await,
+        OrgCommand::SignForwardRoster(args) => run_sign_forward_roster(args, output).await,
+        OrgCommand::KillForward(args) => run_kill_forward(args, output, profile_name).await,
         OrgCommand::RevokeGrant(args) => run_revoke_grant(args, output, profile_name).await,
         OrgCommand::Heartbeat(args) => run_heartbeat(args, output, profile_name).await,
         OrgCommand::Members(args) => {
@@ -775,6 +856,203 @@ async fn run_remove(
             "complete": applied == targets.len(),
             // What removal does not do, stated rather than implied.
             "scope": "membership only: the member's transport (the mesh PSK) and any independently granted access are unaffected; nodes not named here were not asked",
+        }),
+    )
+    .map_err(|e| generic(format!("write result: {e}")))
+}
+
+/// `LABEL=ENTITY_HEX@GENERATION`.
+fn parse_forward_identity(
+    raw: &str,
+    role: net_sdk::org::roster::ForwardRole,
+) -> Result<net_sdk::org::roster::ForwardIdentity, CliError> {
+    let bad = || invalid_args(format!("'{raw}' must be LABEL=ENTITY_HEX@GENERATION"));
+    let (label, rest) = raw.split_once('=').ok_or_else(bad)?;
+    let (entity, generation) = rest.split_once('@').ok_or_else(bad)?;
+    Ok(net_sdk::org::roster::ForwardIdentity {
+        label: label.to_string(),
+        entity: parse_entity_hex(entity)?,
+        generation: generation.parse().map_err(|_| bad())?,
+        role,
+    })
+}
+
+async fn run_sign_forward_roster(
+    args: OrgSignForwardRosterArgs,
+    output: Option<OutputFormat>,
+) -> Result<(), CliError> {
+    use net_sdk::org::roster::{ForwardRole, ForwardRoster};
+    let forward: [u8; 32] = hex::decode(&args.forward)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| invalid_args("--forward must be 64 hex digits"))?;
+    let mut identities = Vec::new();
+    for raw in &args.deployments {
+        identities.push(parse_forward_identity(raw, ForwardRole::Deployment)?);
+    }
+    if let Some(raw) = &args.shared {
+        identities.push(parse_forward_identity(raw, ForwardRole::Shared)?);
+    }
+    if identities.is_empty() {
+        return Err(invalid_args("name at least one --deployment or --shared"));
+    }
+    // The roster counts in seconds. Cut off, half of one would allow nothing.
+    let longest = args.max_certificate;
+    if longest.subsec_nanos() != 0 || longest.is_zero() {
+        return Err(invalid_args(
+            "--max-certificate is a number of whole seconds, and at least one",
+        ));
+    }
+    refuse_aliased_paths(&[
+        ("--org-key", &args.org_key),
+        ("--out", &args.out),
+        ("--kill-out", &args.kill_out),
+    ])?;
+    for path in [&args.out, &args.kill_out] {
+        // There is no `--force` to advise: an old kill bundle may be the only one
+        // that ends somebody.
+        match tokio::fs::try_exists(path).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(invalid_args(format!(
+                    "{} is there already, and this command replaces nothing: name another file",
+                    path.display()
+                )))
+            }
+            Err(e) => return Err(generic(format!("failed to stat {}: {e}", path.display()))),
+        }
+    }
+    let previous = match &args.previous_kill {
+        Some(path) => Some(read_kill_bundle(path).await?),
+        None => None,
+    };
+    if previous.is_none() && args.serial > 1 {
+        eprintln!(
+            "note: this is not the first roster, and no --previous-kill is given: whoever was \
+             taken off it is not in the new kill bundle. Keep the old one."
+        );
+    }
+    let keypair = load_org_key(&args.org_key, args.insecure_permissions).await?;
+    let (roster, kill) = ForwardRoster::issue(
+        &keypair,
+        forward,
+        args.serial,
+        longest.as_secs(),
+        identities,
+        previous.as_ref(),
+    )
+    .map_err(|e| invalid_args(format!("roster: {e}")))?;
+    drop(keypair);
+
+    // The kill bundle first: there is never a roster without one.
+    let kill = serialize_json(&OrgFloorsFile {
+        version: ORG_FILE_VERSION,
+        bundle: kill,
+    })?;
+    publish_json_artifact(&args.kill_out, &kill, false).await?;
+    publish_json_artifact(&args.out, &serialize_json(&roster)?, false).await?;
+    emit_value(
+        OutputFormat::resolve_oneshot(output),
+        &serde_json::json!({
+            "roster": args.out.display().to_string(),
+            "kill_bundle": args.kill_out.display().to_string(),
+            "org": hex::encode(roster.organization().as_bytes()),
+            "serial": roster.serial(),
+            "max_certificate_seconds": roster.max_certificate_seconds(),
+            "identities": roster.identities(),
+        }),
+    )
+    .map_err(|e| generic(format!("write result: {e}")))
+}
+
+/// A kill bundle as `org sign-forward-roster` writes it, if its signature is good.
+async fn read_kill_bundle(path: &Path) -> Result<OrgRevocationBundle, CliError> {
+    let text = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|e| generic(format!("read {}: {e}", path.display())))?;
+    let bad = |e: String| invalid_args(format!("{}: {e}", path.display()));
+    let file: OrgFloorsFile = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    if file.version != ORG_FILE_VERSION {
+        return Err(bad(format!("unsupported version {}", file.version)));
+    }
+    file.bundle.verify().map_err(|e| bad(e.to_string()))?;
+    Ok(file.bundle)
+}
+
+async fn run_kill_forward(
+    args: OrgKillForwardArgs,
+    output: Option<OutputFormat>,
+    profile_name: &str,
+) -> Result<(), CliError> {
+    use net_sdk::org::floors::OrgFloorOutcome;
+    let bundle = read_kill_bundle(&args.bundle).await?;
+    if let Some(path) = &args.roster {
+        let text = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|e| generic(format!("read {}: {e}", path.display())))?;
+        let roster: net_sdk::org::roster::ForwardRoster = serde_json::from_str(&text)
+            .map_err(|e| invalid_args(format!("{}: {e}", path.display())))?;
+        roster
+            .verify()
+            .map_err(|e| invalid_args(format!("{}: {e}", path.display())))?;
+        let left: Vec<_> = roster
+            .not_ended_by(&bundle)
+            .iter()
+            .map(|i| i.label.clone())
+            .collect();
+        if !left.is_empty() {
+            return Err(invalid_args(format!(
+                "{} does not revoke {} of {}; nothing was sent",
+                args.bundle.display(),
+                left.join(", "),
+                path.display()
+            )));
+        }
+    }
+    let floors: Vec<_> = bundle
+        .floors()
+        .iter()
+        .map(|(member, floor)| {
+            serde_json::json!({ "member": hex::encode(member.as_bytes()), "minimum_generation": floor })
+        })
+        .collect();
+    let org = hex::encode(bundle.org_id.as_bytes());
+    let fmt = OutputFormat::resolve_oneshot(output);
+    if args.dry_run {
+        return emit_value(
+            fmt,
+            &serde_json::json!({
+                "dry_run": true, "org": org, "floors": floors, "verifiers": args.verifiers,
+                "effect": "none: nothing was sent",
+            }),
+        )
+        .map_err(|e| generic(format!("write result: {e}")));
+    }
+    let node_dir = super::lifecycle::state_dir(args.state_dir.clone(), profile_name)?
+        .join(super::lifecycle::NODE_SUBDIR);
+    let targets = resolve_verifier_targets(&args.verifiers, &node_dir).await?;
+    let (rows, applied) = push_floor_bundle(&bundle, &targets, &node_dir, args.wait, |a| {
+        // All of them, or the forward is not dead there.
+        let missing: Vec<_> = bundle
+            .floors()
+            .iter()
+            .filter(|(member, floor)| a.floor_of(member).is_none_or(|f| f < *floor))
+            .map(|(member, _)| hex::encode(member.as_bytes()))
+            .collect();
+        let done = a.outcome == OrgFloorOutcome::Applied && missing.is_empty();
+        (done, serde_json::json!({ "still_accepted": missing }))
+    })
+    .await?;
+    emit_value(
+        fmt,
+        &serde_json::json!({
+            "org": org,
+            "floors": floors,
+            "verifiers": rows,
+            "applied": applied,
+            "pending": targets.len() - applied,
+            "complete": applied == targets.len(),
+            "scope": "a node that is not named here was not asked, and accepts these identities until it learns of this or their certificates run out; the forward itself has to be stopped separately",
         }),
     )
     .map_err(|e| generic(format!("write result: {e}")))

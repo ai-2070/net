@@ -1298,8 +1298,9 @@ pub const HEADER_NRPC_STREAMING_CONTINUE: &[u8] = b"continue";
 pub const HEADER_NRPC_STREAMING_END: &[u8] = b"end";
 
 /// Response header on an error that stands in for a reply that could not be
-/// delivered: the handler ran, so calling again would run it again. A caller
-/// that does not know the header sees the status alone.
+/// delivered, or that was withheld because the authority of a unary call ended
+/// while it ran: the handler ran, so calling again would run it again. A
+/// caller that does not know the header sees the status alone.
 pub const HEADER_NRPC_HANDLER_RAN: &str = "nrpc-handler-ran";
 
 /// Header on a streaming REQUEST that opts into flow control with
@@ -2349,7 +2350,16 @@ impl RpcServerFold {
                             .as_ref()
                             .and_then(|c| c.call_ref.registry.terminal_reason(&c.call_ref.key))
                             .unwrap_or(StreamTerminalReason::Cancelled);
-                        stream_terminal_payload(&reason)
+                        let mut ended = stream_terminal_payload(&reason);
+                        if ended.status == RpcStatus::AdmissionDenied {
+                            // The status alone says that admission refused
+                            // the call, so nothing ran. It was admitted,
+                            // and the handler did run.
+                            ended
+                                .headers
+                                .push((HEADER_NRPC_HANDLER_RAN.to_string(), b"1".to_vec()));
+                        }
+                        ended
                     } else {
                         match outcome {
                             Ok(Ok(payload)) => payload,

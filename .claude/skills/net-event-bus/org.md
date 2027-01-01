@@ -34,6 +34,8 @@ One bind (`mesh.org(credentials)`), **four call shapes**, and **one provider ver
 
 The shape verbs, exactly. Caller side, all on `OrgClient`: `call`, `call_streaming`, `call_streaming_bytes`, `call_client_stream`, `call_duplex`. Provider side, all on `Mesh`: `serve_org`, `serve_org_streaming`, `serve_org_client_stream`, `serve_org_duplex` — each of the form `(service: &str, access: OrgAccess, handler: F) -> Result<ServeHandle, ServeError>`.
 
+Rust only: `org.toward(organization)` keeps every call of the returned client to providers that this organization owns. Use it when you hold a partner's grant for a service that your own nodes serve too, because a call may go to either otherwise. `org.reach(service)` counts providers without calling one. `mesh.serve_org_calls(service, access, handler)` is the byte handler that also gets the caller's deadline and its cancellation.
+
 1. **`OrgCredentials`** — a validated wallet: one membership cert, one dispatcher grant, zero or more capability grants, plus the audience secrets for any grant that carries DISCOVER. Not `Clone`, not `Serialize` — deliberately.
 2. **`OrgClient`** — credentials bound to a live mesh node. Holds an audience lease; **close it** — or, in Rust, drop the last clone (see § Teardown).
 3. **`OrgAccess`** — `SameOrg` or `Granted`. Selects who may call **and** how the service is announced. There is no third variant and no separate visibility knob.

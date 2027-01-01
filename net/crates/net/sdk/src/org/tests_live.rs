@@ -1791,6 +1791,83 @@ async fn live_raw_and_typed_seams_interoperate() {
     let _ = std::fs::remove_dir_all(&c_dir);
 }
 
+/// A `serve_org_calls` handler knows how long its caller waits, and hears when the
+/// caller has stopped. A handler without that works on for nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_handler_learns_the_deadline_and_the_cancellation() {
+    let a = org_a();
+    let (provider, _p_identity, p_dir) = fast_mesh("live-calls-provider", &a, None).await;
+    let shared = OwnerAudienceCredential::decode_config(
+        &provider
+            .node()
+            .node_authority()
+            .expect("authority")
+            .audience
+            .encode_config(),
+    )
+    .expect("copy owner audience");
+    let (caller, c_identity, c_dir) = fast_mesh("live-calls-caller", &a, Some(&shared)).await;
+    bring_up(&caller, &provider).await;
+
+    let (told, mut hears) = tokio::sync::mpsc::unbounded_channel();
+    let _serving = provider
+        .serve_org_calls("calls.svc", OrgAccess::SameOrg, move |call| {
+            let told = told.clone();
+            async move {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_millis();
+                let deadline = call.deadline_unix_ms.expect("a deadline");
+                told.send(u128::from(deadline).saturating_sub(now))
+                    .expect("send");
+                if call.body.is_empty() {
+                    call.cancelled().await;
+                    told.send(0).expect("send");
+                }
+                Ok(call.body)
+            }
+        })
+        .expect("serve");
+    let (cert, dg) = belonging(&a, c_identity.entity_id());
+    let org = caller
+        .org(OrgCredentials::new(cert, dg, vec![], vec![]).expect("credentials"))
+        .expect("bind");
+    assert!(converge_discovery(&provider, &org, &cap("nrpc:calls.svc")).await);
+
+    let body = bytes::Bytes::from_static(b"hi");
+    let answer = org.call_bytes_deadline("calls.svc", body.clone(), 9_000, 0);
+    assert_eq!(answer.await.expect("answer"), body);
+    let left = hears.recv().await.expect("deadline");
+    assert!((4_000..=9_000).contains(&left), "{left} ms");
+
+    let token = org.reserve_cancel_token();
+    let waiting = org.clone();
+    let call = tokio::spawn(async move {
+        waiting
+            .call_bytes_deadline("calls.svc", bytes::Bytes::new(), 60_000, token)
+            .await
+    });
+    let runs = tokio::time::timeout(std::time::Duration::from_secs(30), hears.recv()).await;
+    assert!(runs.expect("it runs in time").expect("it runs") > 30_000);
+    org.cancel(token);
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), hears.recv()).await;
+    assert_eq!(heard.expect("heard in time"), Some(0));
+    let ended = call.await.expect("join");
+    assert!(
+        matches!(
+            ended,
+            Err(OrgSdkError::Rpc(
+                net::adapter::net::mesh_rpc::RpcError::Cancelled
+            ))
+        ),
+        "{ended:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&p_dir);
+    let _ = std::fs::remove_dir_all(&c_dir);
+}
+
 /// **Workstream R's acceptance witness — the binding rehearsal.**
 ///
 /// Drives the entire facade the way a language binding will, and only that way:

@@ -19,8 +19,12 @@ HTTP/authentication dependencies are gated below, not silently selected here.
 
 ## Status
 
-**Draft — G1 approved by the owner on 2026-12-30 (§3), together with the
-decisions in the next section. Not implementation-ready: G2–G5 remain open.**
+**In implementation since 2027-01-01, on the owner's instruction. Stages 1 to 5 are
+implemented and tested locally; Stage 6 lacks everything hosted. Stage 0 is closed:
+[Serverless Contract v1](SERVERLESS_CONTRACT_V1.md) freezes the encodings, bounds and
+new API. G1 was approved on 2026-12-30 (§3); G2, G3 and G4 are closed by that contract,
+which marks the choices the owner has not reviewed separately. G5 is open: no cloud
+account is used without separate approval.**
 
 **Baseline: `master` at `a49b58e3a70e1d42f1412c3ac009857f9a160f9a`
 (re-checked 2026-12-17).** The plan was first refreshed on 2026-12-16 to
@@ -511,12 +515,14 @@ first, then orders candidates deterministically by lowest provider `EntityId`
 (`sdk/src/org/call.rs:13`). When sensing is active it applies an advisory
 sensed order, and a call deadline becomes a `ConsumerLatencyBudget` selection
 input (`:526–544`); that deadline path, `call_bytes_deadline`, is
-`#[doc(hidden)]` binding plumbing, not an application API. Among candidates
-with a live direct session, the first one wins (`:1482–1500`). The v1
-fallback should be stated honestly: with two healthy deployments and no
-sensing, every call goes to the deployment with the lower `EntityId`. That is
-stable but does not spread load. Whether the adapter feeds serverless start
-estimates (cold start included) into sensing is G4.
+`#[doc(hidden)]` binding plumbing, not an application API.
+
+**Changed since (read at `c7b40eb61`).** Without readiness evidence, selection now
+compares the caller's own open calls to each connected provider and keeps the lowest
+`EntityId` only when they are level (`sdk/src/org/call.rs:1653`, `select_spread`). So
+with two healthy deployments and no sensing, calls made one at a time all go to one
+of them, and calls made together spread. That is the v1 fallback, and G4 is closed
+with it: start estimates are not fed into sensing.
 
 ### 6. Bounded unary protocol and honest outcomes
 
@@ -525,6 +531,14 @@ org-scoped invocation and provider delivery. Proposed operation roles are not
 existing route names. Specify required/optional fields, unknown-field handling,
 identifier encodings, body/schema versions, request correlation, authentication
 binding, and limits before publishing SDK types.
+
+Every invocation and provider-delivery request carries an explicit **call-shape
+field**. In v1 `unary` is the only accepted value. A missing or any other value is a
+typed refusal before dispatch, never treated as unary. A deployment's request
+signature and the adapter's delivery envelope both cover the field; a bearer-token
+request has no signature to cover it. This lets a later streaming slice add a shape
+without breaking the contract; it reserves no streaming shape and authorizes no
+streaming work.
 
 All input/output, registration population, in-flight calls, queued bytes,
 credential caches and telemetry retention have explicit bounds. Enforce limits
@@ -641,7 +655,7 @@ child is first used, which is what charging all of them relies on, and revoking 
 token reaches everything derived from it. The price is that nobody can delegate
 while the forward is down.
 
-**Theorems**, in `net/crates/net/proofs/token`, next to `delegation_never_escalates`:
+**Theorems**, in `net/crates/net/proofs/bearer`, a package of its own next to `proofs/token`:
 
 | Theorem (proposed name) | Says |
 |---|---|
@@ -661,8 +675,8 @@ Conditions for that proof to mean something:
   back twice, a child has an extra host, and a child outlives its parent.
 - The proof's README says what is **not** covered: theft of tokens, that a hash
   identifies a token, the clock, and usage across a restart. The theorem holds for
-  one run of the forward. Whether rate counters survive a restart is a G3 decision;
-  if they do not, a restart refills them, and the docs must say so.
+  one run of the forward. Rate counters do not survive a restart, which refills them
+  (G3, closed by the contract), and the docs say so.
 
 **Until these proofs pass in CI, no release note, README or guide may say that the
 bearer token is proved, or that its scopes or quotas cannot be exceeded.** The
@@ -726,11 +740,11 @@ factoring while retaining the dependency boundaries and acceptance outcomes.
 
 | Surface | Proposed path / existing integration |
 |---|---|
-| Portable npm package | New `net/crates/net/sdk-serverless/` with `src/`, `test/`, `examples/`, manifest and lockfile |
+| Portable npm package | New `net/crates/net/sdk-serverless/` with `src/`, `test/`, `examples/` and manifest. No lockfile: it has no dependencies, and those it is built with are not pinned, as in the other npm packages here |
 | Rust HTTPS adapter | New `net/crates/net/adapters/serverless/`, depending on public `net-mesh-sdk` only, with a dependency-boundary test modelled on `adapters/mcp/tests/dependency_boundary.rs`. Hosts one mesh node per registered deployment identity (G1 proposal). HTTP crates at the versions already locked (axum 0.8, hyper 1, rustls 0.23), taken directly rather than through the SDK's `rtc-bootstrap` feature |
-| Narrow org SDK seams | None required by the G1 proposal for v1. Phase 2 (non-custodial callers, end-to-end re-verification) would need core admission changes and a raw-proof pass-through; separately gated |
+| Narrow org SDK seams | Four, listed in §8 of the contract: `toward`, `reach`, `serve_org_calls` and the roster. The G1 proposal expected none for v1. Phase 2 (non-custodial callers, end-to-end re-verification) would need core admission changes and a raw-proof pass-through; separately gated |
 | Bearer token and quota ledger | New files of their own in `net/crates/net/adapters/serverless/src/`, compiled by the proof package as well |
-| Proofs | Existing `net/crates/net/proofs/token/`, with new theorems and mutants; path filter in `.github/workflows/proofs-core.yml` |
+| Proofs | `net/crates/net/proofs/bearer/`, with its theorems and mutants; path filter in `.github/workflows/proofs-core.yml` |
 | Contract fixtures | New `net/crates/net/adapters/serverless/tests/fixtures/`, consumed by Rust and TS tests |
 | Integration/packaging CI | Existing `.github/workflows/ci.yml` plus a scoped hosted acceptance job if credentialed execution needs separation |
 | Release documentation | Existing `net/crates/net/docs/releases/RELEASE_STEPS.md` and release-note/mirror conventions; new package publication job only after release approval |
@@ -769,6 +783,10 @@ must sit inside the platform's synchronous payload limit.
 **Added 2026-12-30.** Stage 0 also freezes the scope grammar, the bearer token
 type (§8), the lease lengths (§2), and the formats of the roster (with the
 certificate maximum) and of the kill bundle (§7).
+
+**Added 2027-01-01.** Stage 0 also freezes the call-shape field (§6): its name and
+encoding, `unary` as its only value, and the typed refusal. The negative schedules
+cover a missing shape, an unknown shape, and a shape altered after signing.
 
 ### Stage 1 — Portable contract and npm client
 
@@ -953,6 +971,10 @@ per probe; docs-only planning requires no Cargo build.
 
 ## Open decisions and dispatch gates
 
+**As of 2027-01-01** G1 to G4 are closed, the last three by
+[Serverless Contract v1](SERVERLESS_CONTRACT_V1.md) §1. Only G5 is open. The table
+records what each gate asked.
+
 | Gate | Required decision | Blocks |
 |---|---|---|
 | G1 | Caller authority, provider identity/representation, signed or delegated HTTP-to-mesh binding. **Approved 2026-12-30 (§3): custodial per-deployment identities hosted by the adapter, with a shared identity for simple callers only** | Any production bridge or security claim |
@@ -1039,3 +1061,60 @@ bounded; do not convert every optional follow-on into a prerequisite.
   warning starts at day 20 of 30 and comes first in status. Proposed here: the
   maximum is stored in the signed roster, the warning scales to two thirds of any
   lifetime, and it covers grants too. Documentation only.
+- 2027-01-01: considered adding WebSockets and decided against it for v1. They stay a
+  non-goal and, for a named streaming consumer, an option to evaluate. Added an
+  explicit call-shape field to the HTTP contract (§6, Stage 0), with `unary` as its
+  only v1 value, so that streaming can be added later without breaking the contract.
+  Documentation only.
+- 2027-01-01 Stage 0 closed, on the owner's instruction to start. Wrote
+  [Serverless Contract v1](SERVERLESS_CONTRACT_V1.md): encodings, bounds, outcomes,
+  signing transcripts, token and roster formats, the SDK additions and the negative
+  schedules. Read the SDK again at `c7b40eb61`. Two findings changed the plan: unsensed
+  selection spreads by open calls now (§5), and nothing in `OrgClient` can hold a call to
+  a named organization, so one narrow addition is needed. One departure from §8: no
+  subnet targets in v1, because the facade cannot enforce one. Documentation only.
+- 2027-01-01 Stage 1: the contract's codecs, the request gate, the credential ledger and
+  the quota meters (`adapters/serverless`), the npm client and handler
+  (`sdk-serverless`), and one fixture that both reproduce. The four theorems are proved
+  and 51 broken versions are refused, on a local machine and since then in CI (run
+  53104660992, jobs `Core proofs (bearer, …)`, at `0475a84e3`). They are in `proofs/bearer` and not in `proofs/token`, which is about
+  another token and another crate. The meters follow the order of the calls that the
+  ledger makes under its lock; the ledger itself is tested and not proved. Nothing
+  listens on a port yet.
+- 2027-01-01 Stage 2: the signed roster (`net_sdk::org::roster`), the commands
+  `org sign-forward-roster` and `org kill-forward`, and the forward itself
+  (`net-forward`): state directory, one node per identity, leased registrations, both
+  listeners. Tested over HTTP against native nodes: restart, late renewal, refused
+  hosts, two providers of one capability, a partner with and without a grant, and the
+  kill, also of a copy of the state. Ceiling: 32 deployments. The measurement first
+  failed from 24 up: nodes that all dialed each other at once lost handshake replies,
+  and a peer with half a session refuses a new one until that times out. The forward now
+  connects them one by one. Two choices made here: the forward takes no TLS itself, and
+  the operator has a port of their own. Handlers answer `0xF501` until Stage 3.
+- 2027-01-01 Stage 3, locally: a native node calls a function through the forward over
+  real HTTPS. Tested against a scripted endpoint that misbehaves (every uncertain end is
+  reported as unknown and nothing is sent twice) and against the packed npm package in a
+  project of its own. One more SDK addition, `Mesh::serve_org_calls`, because a handler
+  did not learn the deadline or a cancellation. IAM on the function URL is left out of v1:
+  it cannot be shown to work without an account. **Hosted execution is not shown**, so
+  this stage's exit stays open on that point, with G5.
+- 2027-01-01 Stage 4, locally: functions call native nodes, other functions and a
+  partner's provider, with a workload key or a bearer token, also through the packed npm
+  package. `OrgClient::toward` keeps a call to the organization it names and
+  `OrgClient::reach` answers a query without contacting anyone. Tested as refused:
+  membership without a dispatcher grant, DISCOVER without INVOKE, no grant, another
+  organization, a repeated request, and children that together ask for more than their
+  parent has.
+- 2027-01-01 Stage 5: latency ranking is **deferred**, as G4 was closed. v1 ships the
+  fallback and says so: of two providers, picked at random if there are more, a call goes
+  to the one with which this caller has fewer calls open, and if all are level to the
+  lowest identity. Tested in both directions with two functions, one of
+  them slow: calls made meanwhile go to the other, and no failure of the first is
+  followed by a second attempt anywhere.
+- 2027-01-01 Stage 6, the part that needs no account: `tests/npm.rs` packs the npm
+  package, installs the tarball without a registry in a project outside the repository,
+  and runs registration and every invocation direction with it against live nodes; CI
+  runs it too. The organization docs and the CLI reference have the additions. **Not
+  done, and open with G5:** anything on a real cloud platform. That is hosted
+  invocation, scale-to-zero, cold and warm observations, and the clean-up of resources.
+  Nothing is published, and no release workflow includes the new crate or package.
