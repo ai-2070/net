@@ -100,15 +100,33 @@ impl Hosted {
         if listed.label != label {
             return Err(format!("the roster calls this identity '{}'", listed.label));
         }
+        // A function is told these, too, and has no business to know where we keep
+        // things. So they name what is in the state directory, and not where that is.
+        let place = match listed.role {
+            ForwardRole::Deployment => format!("deployments/{label}"),
+            ForwardRole::Shared => "shared".into(),
+        };
         let mut windows = vec![Window {
             what: "certificate".into(),
             renew_with: format!(
-                "net-mesh org issue-cert, then net-mesh node adopt --authority-dir {}",
-                authority.display()
+                "net-mesh org issue-cert, then net-mesh node adopt --authority-dir {place}/authority"
             ),
             from: certificate.not_before,
             until: certificate.not_after,
         }];
+        if let Some(scope) = &deployment.scope {
+            // It does not say since when it is good. Whoever renews it writes the file.
+            let written = std::fs::metadata(dir.join("deployment.json"))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            windows.push(Window {
+                what: "scope".into(),
+                renew_with: format!("a later `expires_at` in {place}/deployment.json"),
+                from: written.map_or(0, |t| t.as_secs()),
+                until: scope.expires_at / 1000,
+            });
+        }
 
         let partners = config
             .partners

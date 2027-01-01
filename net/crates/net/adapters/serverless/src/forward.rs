@@ -112,6 +112,8 @@ pub struct DeploymentStatus {
     pub noise_key: String,
     /// When its certificate ends.
     pub certificate_expires_at: u64,
+    /// When what its function may do ends. None for the shared identity.
+    pub scope_expires_at: Option<u64>,
     /// Nodes it has a session with.
     pub peers: usize,
 }
@@ -343,7 +345,6 @@ impl Forward {
                         offers
                             .registry
                             .withdraw(&r.deployment, &r.capability, r.generation, now);
-                    continue;
                 }
             }
             // What cannot be served is found out, and logged, one by one.
@@ -880,6 +881,10 @@ impl Forward {
                     addr: h.mesh.local_addr().to_string(),
                     noise_key: hex::encode(h.mesh.public_key()),
                     certificate_expires_at: h.certificate_expires_at(),
+                    scope_expires_at: inner
+                        .workloads
+                        .get(&h.label)
+                        .and_then(|id| inner.ledger.expires_at(id)),
                     peers: h.mesh.peer_count(),
                 })
                 .collect(),

@@ -18,7 +18,7 @@ net-forward --state DIR add orders --scope scope.json   # prints its identity an
 For every identity the organization signs, on the machine that has its root key:
 
 ```bash
-net-mesh org issue-cert …             # at most as long as the roster allows, 30 days by default
+net-mesh org issue-cert … --ttl-secs 2592000   # 30 days, which a roster allows by default; the default here is a year
 net-mesh node adopt … --audience … --authority-dir DIR/deployments/orders/authority
 net-mesh org grant-dispatcher …       # only to call; save as deployments/orders/dispatcher-NAME.json
 net-mesh org sign-forward-roster --deployment orders=ENTITY@GENERATION \
@@ -45,7 +45,10 @@ makes: providers see that one, and the log here says which token it was.
 | | |
 |---|---|
 | What has to be renewed | `net-forward status`, first item; `GET /v1/health` has the number and the first date |
-| Renew a certificate or a grant | Replace the file, then restart the forward |
+| Renew a grant | Replace the file, then restart the forward |
+| Renew a certificate | `net-mesh org issue-cert … --ttl-secs …`, then `net-mesh node adopt --cert … --authority-dir DIR/deployments/LABEL/authority`, then restart the forward |
+| Renew what a function may do | A later `expires_at` in `deployments/LABEL/deployment.json`, then restart the forward. When it passes, everything that the deployment offers ends |
+| What was left out at the start | `net-forward status`, `refused` (identities) and `unusable` (single grants) |
 | End one token, and all made from it | `net-forward revoke-token ID` |
 | End what one function may do | `net-forward disable LABEL` |
 | End everything | `net-mesh org kill-forward --bundle kill.json --verifier NODE …`, at every node of the organization |

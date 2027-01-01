@@ -72,7 +72,8 @@ async fn warnings_come_at_two_thirds_of_whatever_the_lifetime_is() {
         let org = Org::new();
         let mut setup = Setup::new(&org);
         setup.max_cert = max * DAY;
-        let scope = setup.scope(&org);
+        let mut scope = setup.scope(&org);
+        scope.expires_at = now_ms() + 2 * max * DAY * 1000;
         setup.add_with(&org, "orders", Some(scope), 1, secs);
         std::fs::remove_file(
             setup
@@ -89,6 +90,15 @@ async fn warnings_come_at_two_thirds_of_whatever_the_lifetime_is() {
         assert_eq!(late.len(), 1, "{late:?}");
         assert_eq!(late[0].what, "certificate");
         assert!(late[0].renew_with.contains("net-mesh org issue-cert"));
+        // What the function may do ends, too, and with it everything that it offers.
+        let later = forward.warnings(at(max * 4 / 3) + 60_000);
+        let what: Vec<_> = later.iter().map(|w| &w.what[..]).collect();
+        assert_eq!(what, ["certificate", "scope"]);
+        let ends = forward.status(now_ms()).deployments[0].scope_expires_at;
+        assert_eq!(Some(later[1].expires_at / 1000), ends.map(|e| e / 1000));
+        // A function is told these. Where we keep our files is not for it.
+        let here = setup.dir.path().to_str().unwrap();
+        assert!(!later.iter().any(|w| w.renew_with.contains(here)));
         // First in the status, as it is printed.
         let status = serde_json::to_string(&forward.status(at(max))).unwrap();
         assert!(
