@@ -28,6 +28,9 @@ use crate::scope_rules::{check_chain, narrow, Credential};
 pub const MAX_TOKEN_MS: u64 = 24 * 60 * 60 * 1000;
 /// The most live tokens.
 pub const MAX_TOKENS: usize = 10_000;
+/// The most live tokens made from one root, so that no holder of one that may
+/// delegate takes the room of all others.
+pub const MAX_TOKENS_OF_ONE: usize = 2_500;
 const TOKEN_PREFIX: &str = "nsb1.";
 
 /// Hash of a credential: the only form in which one is stored or logged.
@@ -205,15 +208,41 @@ impl Inner {
         Ok(())
     }
 
-    /// Forget tokens that have run out and have nothing below them or running.
+    /// The root of `id`, and whether everything from `id` up to it is good.
+    fn standing(&self, id: &[u8; 32], now: u64) -> Option<([u8; 32], bool)> {
+        let (mut at, mut good) = (*id, true);
+        loop {
+            let credential = &self.entries.get(&at)?.credential;
+            good &= !credential.revoked && now < credential.scope.expires_at;
+            match credential.parent {
+                Some(parent) => at = parent,
+                None => return Some((at, good)),
+            }
+        }
+    }
+
+    /// How many tokens were made from `root`.
+    fn made_from(&self, root: &[u8; 32], now: u64) -> usize {
+        self.entries
+            .keys()
+            .filter(|id| *id != root)
+            .filter(|id| self.standing(id, now).is_some_and(|(r, _)| r == *root))
+            .count()
+    }
+
+    /// Forget tokens that are good for nothing any more, as they have run out or were
+    /// revoked, or one above them was. One that still has something below it or
+    /// running stays until that is gone.
     fn prune(&mut self, now: u64) {
-        self.waiting.retain(|t| now < t.scope.expires_at);
+        self.waiting
+            .retain(|t| !t.revoked && now < t.scope.expires_at);
         loop {
             let over: Vec<[u8; 32]> = self
                 .entries
                 .values()
-                .filter(|e| e.acts_as == ActsAs::Shared && now >= e.credential.scope.expires_at)
+                .filter(|e| e.acts_as == ActsAs::Shared)
                 .map(|e| e.credential.id)
+                .filter(|id| self.standing(id, now).is_none_or(|(_, good)| !good))
                 .collect();
             let before = self.entries.len();
             for id in over {
@@ -252,10 +281,15 @@ impl Inner {
         Ok(())
     }
 
-    fn new_token(&mut self, now: u64) -> Result<(Secret, [u8; 32]), Code> {
-        if self.tokens() >= MAX_TOKENS {
+    /// A new token, made from `root` if it is not one itself.
+    fn new_token(&mut self, root: Option<&[u8; 32]>, now: u64) -> Result<(Secret, [u8; 32]), Code> {
+        let full = |inner: &Self| {
+            inner.tokens() >= MAX_TOKENS
+                || root.is_some_and(|r| inner.made_from(r, now) >= MAX_TOKENS_OF_ONE)
+        };
+        if full(self) {
             self.prune(now);
-            if self.tokens() >= MAX_TOKENS {
+            if full(self) {
                 return Err(Code::TooMany);
             }
         }
@@ -329,7 +363,7 @@ impl Ledger {
     pub fn issue(&self, scope: Scope, now: u64) -> Result<(Secret, CredentialId), Code> {
         let mut inner = self.0.lock();
         inner.check_bearer(&scope, now)?;
-        let (secret, id) = inner.new_token(now)?;
+        let (secret, id) = inner.new_token(None, now)?;
         let credential = Credential {
             id,
             parent: None,
@@ -356,7 +390,7 @@ impl Ledger {
             return Err(Code::TooMany);
         }
         inner.check_bearer(&scope, now)?;
-        let (secret, id) = inner.new_token(now)?;
+        let (secret, id) = inner.new_token(chain.first().map(|root| &root.id), now)?;
         let above = chain.last().ok_or(Code::Unauthenticated)?;
         let credential = narrow(above, id, scope).map_err(|_| Code::Scope)?;
         inner.insert(credential, ActsAs::Shared)?;
@@ -378,6 +412,14 @@ impl Ledger {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Whose workload credential `id` is, if it is one.
+    pub fn deployment(&self, id: &CredentialId) -> Option<String> {
+        match &self.0.lock().entries.get(&id.0)?.acts_as {
+            ActsAs::Deployment(label) => Some(label.clone()),
+            ActsAs::Shared => None,
         }
     }
 
@@ -750,6 +792,41 @@ mod tests {
         // Not for longer than they live.
         without.0.lock().prune(doc().expires_at);
         assert!(without.tokens().is_empty());
+    }
+
+    #[test]
+    fn revoked_tokens_make_room_with_everything_made_from_them() {
+        let ledger = ledger();
+        let (_, root) = ledger.issue(scope(|_| {}), NOW).unwrap();
+        let (_, child) = ledger.delegate(&root, scope(|_| {}), NOW).unwrap();
+        let (_, other) = ledger.issue(scope(|_| {}), NOW).unwrap();
+        ledger.revoke(&root);
+        ledger.0.lock().prune(NOW);
+        let inner = ledger.0.lock();
+        assert!(!inner.entries.contains_key(&root.0) && !inner.entries.contains_key(&child.0));
+        assert!(inner.entries.contains_key(&other.0));
+    }
+
+    #[test]
+    fn nobody_takes_the_room_of_all_others() {
+        let ledger = ledger();
+        let workload = ledger
+            .add_deployment("orders", &[5; 32], scope(|_| {}))
+            .unwrap();
+        let (_, first) = ledger.delegate(&workload, scope(|_| {}), NOW).unwrap();
+        // Also not by way of another that it made.
+        for i in 1..MAX_TOKENS_OF_ONE {
+            let parent = if i % 2 == 0 { &workload } else { &first };
+            ledger.delegate(parent, scope(|_| {}), NOW).unwrap();
+        }
+        for parent in [&workload, &first] {
+            let got = ledger.delegate(parent, scope(|_| {}), NOW);
+            assert_eq!(got.unwrap_err(), Code::TooMany);
+        }
+        let (_, other) = ledger.issue(scope(|_| {}), NOW).unwrap();
+        ledger.delegate(&other, scope(|_| {}), NOW).unwrap();
+        ledger.revoke(&first);
+        ledger.delegate(&workload, scope(|_| {}), NOW).unwrap();
     }
 
     #[test]

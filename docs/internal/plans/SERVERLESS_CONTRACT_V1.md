@@ -57,9 +57,10 @@ where it did not. Those marked **(chosen)** were not separately reviewed by the 
 | Targets per scope | 32 | |
 | Hosts per scope | 16 | |
 | Registrations per deployment | 64, ended ones included | An ended one keeps its generation |
-| Live tokens per forward | 10,000 | Oldest expired ones go first; a live one is never evicted |
+| Live tokens per forward | 10,000 | Expired and revoked ones make room; a live one is never evicted |
+| Live tokens made from one root | 2,500 | One deployment or token that may delegate does not take the room of all others |
 | Token chain length | 8 | |
-| Token lifetime | 1 h default, 24 h most | |
+| Token lifetime | 24 h most | `expires_at` is required, so there is no default |
 | Lease | 24 h default, 60 s to 7 days | |
 
 ## 3. Requests to the forward
