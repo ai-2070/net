@@ -19,7 +19,8 @@ HTTP/authentication dependencies are gated below, not silently selected here.
 
 ## Status
 
-**In implementation since 2027-01-01, on the owner's instruction. Stage 0 is closed:
+**In implementation since 2027-01-01, on the owner's instruction. Stages 1 to 5 are
+implemented and tested locally; Stage 6 lacks everything hosted. Stage 0 is closed:
 [Serverless Contract v1](SERVERLESS_CONTRACT_V1.md) freezes the encodings, bounds and
 new API. G1 was approved on 2026-12-30 (§3); G2, G3 and G4 are closed by that contract,
 which marks the choices the owner has not reviewed separately. G5 is open: no cloud
@@ -1109,3 +1110,10 @@ bounded; do not convert every optional follow-on into a prerequisite.
   otherwise to the lowest identity. Tested in both directions with two functions, one of
   them slow: calls made meanwhile go to the other, and no failure of the first is
   followed by a second attempt anywhere.
+- 2027-01-01 Stage 6, the part that needs no account: `tests/npm.rs` packs the npm
+  package, installs the tarball without a registry in a project outside the repository,
+  and runs registration and every invocation direction with it against live nodes; CI
+  runs it too. The organization docs and the CLI reference have the additions. **Not
+  done, and open with G5:** anything on a real cloud platform. That is hosted
+  invocation, scale-to-zero, cold and warm observations, and the clean-up of resources.
+  Nothing is published, and no release workflow includes the new crate or package.

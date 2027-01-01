@@ -357,6 +357,23 @@ mesh.serve_org_client_stream(service, access, handler)?;                    // c
 mesh.serve_org_duplex(service, access, handler)?;                           // duplex
 ```
 
+**One named organization (Rust).** A client with a partner's grant considers its own
+organization's providers too, and prefers them. `org.toward(organization)` is the same
+client kept to the providers that `organization` owns; the others are gone before
+grants are matched. It authorizes nothing. `org.reach(service)` counts the providers
+that are found, that the credentials allow, and that are connected, without asking any.
+
+**A handler that waits for something else (Rust, unary).**
+`mesh.serve_org_calls(service, access, handler)` hands over an `OrgCall`: besides the
+caller and the bytes, the caller's deadline and a future that is ready once the caller
+has cancelled. The engine stops no unary handler by itself.
+
+**Serverless functions.** A function cannot hold a session, so a forward
+(`adapters/serverless`) holds one for it, under an identity of its own. The
+organization signs a roster of the identities that a forward may host, and with it gets
+the bundle that revokes them all (`net-mesh org sign-forward-roster`, `kill-forward`).
+To every other node such a provider or caller is a member like any other.
+
 **Callers from named subnets (Rust, unary).** `serve_org` does not look at which
 subnet a caller is in: any member with the grant is answered. `serve_org_from`
 also asks that the caller is attached, at this provider, to one of the named

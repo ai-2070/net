@@ -444,7 +444,7 @@ Described services in the two snapshots are compared the same way, by service na
 
 ## `net-mesh org`
 
-Offline authoring of organization capability-auth credentials against an org root key, plus the link, removal and standing verbs. The authoring ceremonies — `keygen`, `issue-cert`, `issue-floors`, `grant-dispatcher`, `grant-capability`, `audience-keygen` — need no live node and do not connect to the mesh. The link/standing verbs — `approve`, `invite`, `join`, `remove`, `leave`, `members` — talk to a running node through its control endpoint (`--state-dir`). The conceptual model is in [Organizations](/docs/concepts/organizations); the end-to-end flow is in [Private capabilities](/docs/guides/private-capabilities).
+Offline authoring of organization capability-auth credentials against an org root key, plus the link, removal and standing verbs. The authoring ceremonies — `keygen`, `issue-cert`, `issue-floors`, `grant-dispatcher`, `grant-capability`, `audience-keygen`, `sign-forward-roster` — need no live node and do not connect to the mesh. The link/standing verbs — `approve`, `invite`, `join`, `remove`, `leave`, `members`, `kill-forward` — talk to a running node through its control endpoint (`--state-dir`). The conceptual model is in [Organizations](/docs/concepts/organizations); the end-to-end flow is in [Private capabilities](/docs/guides/private-capabilities).
 
 ### `keygen`
 
@@ -553,6 +553,21 @@ net-mesh org revoke-grant --org-key <PATH> [--grant <PATH> …] [--dispatcher-gr
 ```
 
 Withdraws grants this org issued before they expire: capability grants (`--grant`, files from `grant-capability`) and dispatcher grants (`--dispatcher-grant`, files from `grant-dispatcher`). Every named grant must verify and must have been issued by the `--org-key` org; anything else is refused before signing. One grant-revocation bundle is signed here with the org root. `--out` writes it for nodes reached another way, and each `--verifier` applies it and answers with a signed attestation giving every grant's state there (`revoked`, `not_revoked`, or `expired`). A capability grant is enforced by the providers of the org that issued it, so name those providers. At a verifier, new calls under a revoked grant are refused, and a call or stream still running under it is retired immediately. `complete` holds only when every named verifier reports every grant revoked or already expired.
+
+### `sign-forward-roster` / `kill-forward`
+
+A serverless forward hosts an identity for each deployed function. The organization signs which ones it may host, and gets the means to end all of them in the same step.
+
+```
+net-mesh org sign-forward-roster --org-key <PATH> --forward <HEX> --serial <N> \
+                                 --deployment <LABEL=ENTITY@GEN> [--deployment …] \
+                                 [--shared <LABEL=ENTITY@GEN>] [--max-certificate 30d] \
+                                 --out <PATH> --kill-out <PATH>
+net-mesh org kill-forward --bundle <PATH> --verifier <NODE> [--verifier …] \
+                          [--state-dir <DIR>] [--wait <DURATION>] [--dry-run]
+```
+
+The roster (`--out`) goes to the forward, which starts no identity that is not on it and none whose certificate is valid for longer than `--max-certificate`. Each new roster needs a higher `--serial`. The kill bundle (`--kill-out`) does not go there: keep it where whoever has to act finds it. `kill-forward` needs no org root key. Each named node revokes every identity on the roster and reports that with a signed attestation; a node that is not named is never assumed. It is final: an identity comes back only with a certificate of a higher generation. Stopping the forward is not a kill, because a copy of its state directory holds the same keys.
 
 ### `heartbeat`
 
