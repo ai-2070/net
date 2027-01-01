@@ -1,0 +1,19 @@
+docs/internal/plans/SERVERLESS_CAPABILITY_INTEGRATION_PLAN.md
+  s_818f958fbb6166::t_1bddba9544abed 529-536,781-784,1054-1058
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c7b40eb61ec4b303d02a01e252edfe24968967f4",
+  "prompts": {},
+  "sessions": {
+    "s_818f958fbb6166": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ff370afb-801c-4edb-a4a3-5819b3253f85",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
