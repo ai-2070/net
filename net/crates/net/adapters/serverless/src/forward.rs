@@ -26,7 +26,7 @@ use crate::contract::{
 use crate::deliver::{Courier, Delivered, Parcel};
 use crate::endpoint::Endpoint;
 use crate::gate::{Gate, Headers, Sender};
-use crate::host::{Hosted, Warning};
+use crate::host::{Hosted, Unusable, Warning};
 use crate::ledger::{ActsAs, CredentialId, Ledger, Need, Permit, Secret, TokenRecord};
 use crate::registry::{Live, Refused, Registration, Registry};
 use crate::scope::{ScopeDoc, Verb};
@@ -117,6 +117,8 @@ pub struct Status {
     pub warnings: Vec<Warning>,
     /// Identities that are not hosted, and why.
     pub refused: BTreeMap<String, String>,
+    /// Files that a hosted identity has to do without, and why.
+    pub unusable: Vec<Unusable>,
     /// The forward's public key.
     pub forward: String,
     /// Its organization.
@@ -803,16 +805,23 @@ impl Forward {
         warnings
     }
 
+    fn unusable(&self) -> impl Iterator<Item = &Unusable> {
+        let hosts = self.0.hosts.values().chain(&self.0.shared);
+        hosts.flat_map(|h| &h.unusable)
+    }
+
     /// What monitoring may know. It names nobody, because it is not asked who wants
     /// to know.
     pub fn health(&self, now: u64) -> Value {
         let warnings = self.warnings(now);
-        let good = warnings.is_empty() && self.0.refused.is_empty();
+        let unusable = self.unusable().count();
+        let good = warnings.is_empty() && self.0.refused.is_empty() && unusable == 0;
         json!({
             "status": if good { "ok" } else { "warning" },
             "warnings": warnings.len(),
             "first_expiry": warnings.first().map(|w| w.expires_at),
             "not_hosted": self.0.refused.len(),
+            "unusable": unusable,
         })
     }
 
@@ -822,6 +831,7 @@ impl Forward {
         Status {
             warnings: self.warnings(now),
             refused: inner.refused.clone(),
+            unusable: self.unusable().cloned().collect(),
             forward: hex::encode(inner.public),
             organization: hex::encode(inner.organization),
             roster_serial: inner.roster.serial(),

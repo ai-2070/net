@@ -4,7 +4,7 @@
 //! that signed it.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use net_sdk::identity::{EntityId, Identity};
 use net_sdk::mesh_rpc::ServeHandle;
@@ -32,6 +32,18 @@ pub struct Warning {
     pub renew_with: String,
 }
 
+/// A file of a hosted identity that was left out when it started. The identity does
+/// without it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Unusable {
+    /// Whose it is.
+    pub deployment: String,
+    /// Which file.
+    pub file: String,
+    /// What is wrong with it.
+    pub why: String,
+}
+
 struct Window {
     what: String,
     renew_with: String,
@@ -49,6 +61,8 @@ pub struct Hosted {
     pub mesh: Mesh,
     /// One for each dispatcher grant it holds, exact ones first.
     pub clients: Vec<(DispatcherScope, OrgClient)>,
+    /// What it has to do without.
+    pub unusable: Vec<Unusable>,
     windows: Vec<Window>,
     _marker: Option<ServeHandle>,
 }
@@ -112,53 +126,111 @@ impl Hosted {
             .map_err(text)?;
         mesh.install_org_authority(&authority).map_err(text)?;
 
+        // One grant that has run out, or that cannot be read, ends what it was for and
+        // nothing else. So each is left out by itself, and said to be.
+        let mut unusable = Vec::new();
+        let mut leave_out = |file: &str, why: String| {
+            tracing::error!(deployment = %label, %file, %why, "left out");
+            unusable.push(Unusable {
+                deployment: label.to_string(),
+                file: file.to_string(),
+                why,
+            });
+        };
+
         // A grant that we issued lets a partner find us. One that we were given is
         // for our own calls.
-        let (mut held, mut secrets) = (Vec::new(), Vec::new());
+        let mut held: Vec<Held> = Vec::new();
         for path in State::files(dir, "grant-", ".json").map_err(text)? {
-            let grant: OrgCapabilityGrant = read_grant(&path)?;
+            let name = file_name(&path);
+            let grant: OrgCapabilityGrant = match read_grant(&path) {
+                Ok(grant) => grant,
+                Err(why) => {
+                    leave_out(&name, why);
+                    continue;
+                }
+            };
             windows.push(Window {
-                what: format!("capability grant {}", file_name(&path)),
+                what: format!("capability grant {name}"),
                 renew_with: "net-mesh org grant-capability".into(),
                 from: grant.not_before,
                 until: grant.not_after,
             });
-            let name = file_name(&path);
-            let stem = name.trim_start_matches("grant-").trim_end_matches(".json");
-            let audience = dir.join(format!("audience-{stem}.key"));
-            let has_audience = audience.exists();
-            if grant.issuer_org == certificate.org_id {
-                if has_audience {
-                    mesh.install_provider_grant_audience(&grant.to_bytes(), &audience)
-                        .map_err(|e| format!("{name}: {e}"))?;
-                }
-            } else {
-                held.push(grant.to_bytes());
-                if has_audience {
-                    secrets.push(audience);
+            let stem = name
+                .strip_prefix("grant-")
+                .and_then(|n| n.strip_suffix(".json"))
+                .unwrap_or(&name);
+            let audience = format!("audience-{stem}.key");
+            let secret = Some(dir.join(&audience)).filter(|path| path.exists());
+            if secret.is_none() && grant.permits_discover() {
+                // Without it nobody finds anybody by this grant.
+                leave_out(&name, format!("there is no {audience}"));
+            }
+            if grant.issuer_org != certificate.org_id {
+                held.push(Held {
+                    name,
+                    grant: grant.to_bytes(),
+                    secret,
+                });
+            } else if let Some(secret) = secret {
+                if let Err(e) = mesh.install_provider_grant_audience(&grant.to_bytes(), &secret) {
+                    leave_out(&name, e.to_string());
                 }
             }
         }
 
+        let bind = |dispatcher: &OrgDispatcherGrant, held: &[&Held]| -> Result<_, String> {
+            let grants: Vec<_> = held.iter().map(|h| h.grant.clone()).collect();
+            let secrets: Vec<_> = held.iter().filter_map(|h| h.secret.clone()).collect();
+            let credentials = OrgCredentials::from_parts(
+                &certificate.to_bytes(),
+                &dispatcher.to_bytes(),
+                &grants,
+                &secrets,
+            )
+            .map_err(text)?;
+            mesh.org(credentials).map_err(text)
+        };
         let mut clients = Vec::new();
         for path in State::files(dir, "dispatcher-", ".json").map_err(text)? {
-            let grant: OrgDispatcherGrant = read_grant(&path)?;
             let name = file_name(&path);
+            let grant: OrgDispatcherGrant = match read_grant(&path) {
+                Ok(grant) => grant,
+                Err(why) => {
+                    leave_out(&name, why);
+                    continue;
+                }
+            };
             windows.push(Window {
                 what: format!("dispatcher grant {name}"),
                 renew_with: "net-mesh org grant-dispatcher".into(),
                 from: grant.not_before,
                 until: grant.not_after,
             });
-            let credentials = OrgCredentials::from_parts(
-                &certificate.to_bytes(),
-                &grant.to_bytes(),
-                &held,
-                &secrets,
-            )
-            .map_err(|e| format!("{name}: {e}"))?;
-            let client = mesh.org(credentials).map_err(|e| format!("{name}: {e}"))?;
-            clients.push((grant.capability_scope, client));
+            let mut bound = bind(&grant, &held.iter().collect::<Vec<_>>());
+            if bound.is_err() {
+                // Either this grant is bad, or one of those that go with it is.
+                bound = bind(&grant, &[]);
+                if bound.is_ok() {
+                    held.retain(|h| match bind(&grant, &[h]) {
+                        Ok(_) => true,
+                        Err(why) => {
+                            leave_out(&h.name, why);
+                            false
+                        }
+                    });
+                    match bind(&grant, &held.iter().collect::<Vec<_>>()) {
+                        Ok(client) => bound = Ok(client),
+                        Err(why) => {
+                            leave_out(&name, format!("only without partners' grants: {why}"));
+                        }
+                    }
+                }
+            }
+            match bound {
+                Ok(client) => clients.push((grant.capability_scope, client)),
+                Err(why) => leave_out(&name, why),
+            }
         }
         clients.sort_by_key(|(scope, _)| matches!(scope, DispatcherScope::Any));
 
@@ -188,6 +260,7 @@ impl Hosted {
             entity: hex::encode(identity.entity_id().as_bytes()),
             mesh,
             clients,
+            unusable,
             windows,
             _marker: marker,
         })
@@ -240,6 +313,13 @@ impl Hosted {
             .first()
             .map_or(0, |w| w.until.saturating_mul(1000))
     }
+}
+
+/// A grant that another organization gave us, as it is on disk.
+struct Held {
+    name: String,
+    grant: Vec<u8>,
+    secret: Option<PathBuf>,
 }
 
 /// Whether two thirds of the time from `from` until `until` are over.

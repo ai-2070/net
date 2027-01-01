@@ -117,6 +117,56 @@ async fn a_deployment_hears_of_it_when_it_renews_its_lease() {
     assert!(what.contains("dispatcher-short.json"), "{reply}");
 }
 
+/// A partner that is late with one grant does not stop what has nothing to do with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_that_is_no_good_is_left_out_and_everything_else_goes_on() {
+    let (org, partner) = (Org::new(), Org::new());
+    let mut setup = Setup::new(&org);
+    let dir = setup.add(&org, "orders");
+    let entity = setup.identities[0].entity.clone();
+    let grants = [
+        ("held-good", partner.grant(&org, "fn.a")),
+        ("held-over", partner.grant_for(&org, "fn.b", 1)),
+        ("given-over", org.grant_for(&partner, "fn.c", 1)),
+        ("keyless", partner.grant(&org, "fn.d")),
+        // With a name that starts as all do.
+        ("grant-x", org.grant(&partner, "fn.e")),
+    ];
+    for (name, (grant, secret)) in &grants {
+        write_grant(&dir.join(format!("grant-{name}.json")), grant);
+        if *name != "keyless" {
+            write_owned(&dir.join(format!("audience-{name}.key")), secret);
+        }
+    }
+    write_owned(&dir.join("grant-torn.json"), b"{");
+    setup.grant_dispatcher(&org, &dir, &entity, "over", DispatcherScope::Any, 1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let f = setup.run(&org, 1).await;
+    let status = f.forward.status(now_ms());
+    assert!(status.refused.is_empty(), "{:?}", status.refused);
+    let mut files: Vec<_> = status.unusable.iter().map(|u| &u.file[..]).collect();
+    files.sort_unstable();
+    assert_eq!(
+        files,
+        [
+            "grant-given-over.json",
+            "grant-held-over.json",
+            "grant-keyless.json",
+            "grant-torn.json",
+        ],
+        "{:?}",
+        status.unusable
+    );
+    assert_eq!(f.forward.health(now_ms())["unusable"], 4);
+    // It offers, and it calls with the dispatcher grant that is not over.
+    assert_eq!(f.put("orders", "fn.a", 0).await.0, 200);
+    assert_eq!(
+        f.invoke("orders", &org, "fn.nobody").await,
+        "refused no_provider"
+    );
+}
+
 fn cli(setup: &Setup, args: &[&str]) -> Result<Value, String> {
     let out = Command::new(env!("CARGO_BIN_EXE_net-forward"))
         .arg("--state")

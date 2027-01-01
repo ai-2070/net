@@ -86,13 +86,22 @@ impl Org {
     /// A grant for `grantee` to find and call `service` at any node of ours, and its
     /// audience secret.
     pub fn grant(&self, grantee: &Org, service: &str) -> (OrgCapabilityGrant, Vec<u8>) {
+        self.grant_for(grantee, service, DAY)
+    }
+
+    pub fn grant_for(
+        &self,
+        grantee: &Org,
+        service: &str,
+        secs: u64,
+    ) -> (OrgCapabilityGrant, Vec<u8>) {
         let (grant, secret) = OrgCapabilityGrant::try_issue(
             &self.key,
             grantee.id(),
             CapabilityAuthorityId::for_tag(&format!("nrpc:{service}")),
             GrantRights::DISCOVER.union(GrantRights::INVOKE),
             GrantTargetScope::AnyNodeOwnedBy(self.id()),
-            DAY,
+            secs,
         )
         .unwrap();
         (grant, secret.unwrap().encode_config().to_vec())
