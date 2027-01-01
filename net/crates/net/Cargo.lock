@@ -3719,16 +3719,21 @@ dependencies = [
  "http-body-util",
  "net-mesh-sdk",
  "parking_lot 0.13.0",
+ "rcgen",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
  "tracing-subscriber",
  "url",
+ "webpki-root-certs",
 ]
 
 [[package]]

@@ -1090,3 +1090,10 @@ bounded; do not convert every optional follow-on into a prerequisite.
   and a peer with half a session refuses a new one until that times out. The forward now
   connects them one by one. Two choices made here: the forward takes no TLS itself, and
   the operator has a port of their own. Handlers answer `0xF501` until Stage 3.
+- 2027-01-01 Stage 3, locally: a native node calls a function through the forward over
+  real HTTPS. Tested against a scripted endpoint that misbehaves (every uncertain end is
+  reported as unknown and nothing is sent twice) and against the packed npm package in a
+  project of its own. One more SDK addition, `Mesh::serve_org_calls`, because a handler
+  did not learn the deadline or a cancellation. IAM on the function URL is left out of v1:
+  it cannot be shown to work without an account. **Hosted execution is not shown**, so
+  this stage's exit stays open on that point, with G5.

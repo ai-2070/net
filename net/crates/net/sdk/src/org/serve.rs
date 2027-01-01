@@ -47,8 +47,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use net::adapter::net::behavior::org_admission::Admitted;
 use net::adapter::net::cortex::{
-    RequestStream, RpcClientStreamingHandler, RpcDuplexHandler, RpcResponseSink,
-    RpcStreamingContext, RpcStreamingHandler,
+    RequestStream, RpcCancellationToken, RpcClientStreamingHandler, RpcDuplexHandler,
+    RpcResponseSink, RpcStreamingContext, RpcStreamingHandler,
 };
 use net::adapter::net::identity::EntityId;
 use net::adapter::net::MeshNode;
@@ -138,6 +138,31 @@ impl OrgCaller {
     /// Whether this call came from THIS provider's own organization.
     pub fn is_same_org(&self) -> bool {
         self.acting_org == self.provider_org
+    }
+}
+
+/// An admitted call as a whole, for a handler that hands it on to somewhere else and
+/// so has to know how long the caller waits, and whether it still does
+/// ([`Mesh::serve_org_calls`]).
+pub struct OrgCall {
+    /// The verified caller.
+    pub caller: OrgCaller,
+    /// The request.
+    pub body: Bytes,
+    /// When the caller stops waiting, by its own clock, Unix milliseconds. `None` if it
+    /// named no deadline. Nothing stops the handler then.
+    pub deadline_unix_ms: Option<u64>,
+    cancellation: RpcCancellationToken,
+}
+
+impl OrgCall {
+    /// Resolves once the caller has cancelled. What the handler returns after that is
+    /// not sent.
+    ///
+    /// Takes nothing from the call, so that it can wait while the handler uses it.
+    pub fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
+        let token = self.cancellation.clone();
+        async move { token.cancelled().await }
     }
 }
 
@@ -276,7 +301,7 @@ impl Mesh {
             service,
             access,
             subnets,
-            move |caller, body: Bytes| {
+            org_bytes_handler(move |caller, body: Bytes| {
                 let inner = inner.clone();
                 async move {
                     let req: Req =
@@ -297,7 +322,7 @@ impl Mesh {
                     })?;
                     Ok(Bytes::from(out))
                 }
-            },
+            }),
         )
     }
 
@@ -323,6 +348,22 @@ impl Mesh {
         Fut: Future<Output = Result<Bytes, OrgHandlerError>> + Send + 'static,
     {
         serve_org_bytes_node(self.node().clone(), service, access, handler)
+    }
+
+    /// [`serve_org_bytes`](Self::serve_org_bytes) with the caller's deadline and its
+    /// cancellation: an [`OrgCall`]. For a handler that delivers the call elsewhere.
+    pub fn serve_org_calls<F, Fut>(
+        &self,
+        service: &str,
+        access: OrgAccess,
+        handler: F,
+    ) -> Result<ServeHandle, ServeError>
+    where
+        F: Fn(OrgCall) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Bytes, OrgHandlerError>> + Send + 'static,
+    {
+        let node = self.node().clone();
+        serve_org_unary_node(node, service, access, None, org_call_handler(handler))
     }
 
     /// Serve a protected, privately-discoverable service whose response is a
@@ -521,23 +562,16 @@ where
     F: Fn(OrgCaller, Bytes) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Bytes, OrgHandlerError>> + Send + 'static,
 {
-    serve_org_unary_node(node, service, access, None, handler)
+    serve_org_unary_node(node, service, access, None, org_bytes_handler(handler))
 }
 
-fn serve_org_unary_node<F, Fut>(
+fn serve_org_unary_node(
     node: Arc<MeshNode>,
     service: &str,
     access: OrgAccess,
     subnets: Option<Vec<SubnetRef>>,
-    handler: F,
-) -> Result<ServeHandle, ServeError>
-where
-    F: Fn(OrgCaller, Bytes) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<Bytes, OrgHandlerError>> + Send + 'static,
-{
-    let raw = Arc::new(OrgBytesHandler {
-        inner: Arc::new(handler),
-    });
+    raw: Arc<impl RpcHandler>,
+) -> Result<ServeHandle, ServeError> {
     auto_register_org_channels(&node, service);
     // The trivial proof policy: v1 decides in the handler, with the verified
     // facts in hand. The low-level API keeps the step-11 seam for providers
@@ -597,38 +631,50 @@ pub(crate) fn auto_register_org_channels(_node: &MeshNode, _service: &str) {
 /// `pub(crate)` so the subnet-exported serve seam projects `OrgCaller`
 /// and classifies handler failures through the SAME implementation
 /// rather than a second copy.
-pub(crate) fn org_bytes_handler<F, Fut>(handler: F) -> Arc<OrgBytesHandler<F>>
+pub(crate) fn org_bytes_handler<F, Fut>(handler: F) -> Arc<impl RpcHandler>
 where
     F: Fn(OrgCaller, Bytes) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Bytes, OrgHandlerError>> + Send + 'static,
 {
-    Arc::new(OrgBytesHandler {
-        inner: Arc::new(handler),
-    })
+    org_call_handler(move |call: OrgCall| handler(call.caller, call.body))
 }
 
-/// Bridges the facade's `Fn(OrgCaller, Bytes) -> Future` closure to the raw
-/// `RpcHandler` trait, forwarding the verified admission facts the existing
-/// typed wrapper discards.
+fn org_call_handler<F, Fut>(handler: F) -> Arc<OrgCallHandler<F>>
+where
+    F: Fn(OrgCall) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Bytes, OrgHandlerError>> + Send + 'static,
+{
+    Arc::new(OrgCallHandler { inner: handler })
+}
+
+/// Bridges the facade's closure to the raw `RpcHandler` trait, forwarding the
+/// verified admission facts the existing typed wrapper discards.
 ///
-/// This is the ONLY `RpcHandler` impl in the org facade: the typed verb wraps a
-/// codec around a closure and registers through here, so there is exactly one
-/// place where admission facts are projected and one place where a handler
-/// failure is classified.
-pub(crate) struct OrgBytesHandler<F> {
-    inner: Arc<F>,
+/// This is the ONLY unary `RpcHandler` impl in the org facade: the typed verb wraps
+/// a codec around a closure and the byte verb drops the deadline, and both register
+/// through here, so there is exactly one place where admission facts are projected
+/// and one place where a handler failure is classified.
+struct OrgCallHandler<F> {
+    inner: F,
 }
 
 #[async_trait]
-impl<F, Fut> RpcHandler for OrgBytesHandler<F>
+impl<F, Fut> RpcHandler for OrgCallHandler<F>
 where
-    F: Fn(OrgCaller, Bytes) -> Fut + Send + Sync + 'static,
+    F: Fn(OrgCall) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Bytes, OrgHandlerError>> + Send + 'static,
 {
     async fn call(&self, ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
-        let caller = project_caller(ctx.org_admission.as_ref())?;
-
-        let body = (self.inner)(caller, ctx.payload.body.clone()).await?;
+        let body = (self.inner)(OrgCall {
+            caller: project_caller(ctx.org_admission.as_ref())?,
+            body: ctx.payload.body.clone(),
+            deadline_unix_ms: match ctx.payload.deadline_ns {
+                0 => None,
+                ns => Some(ns / 1_000_000),
+            },
+            cancellation: ctx.cancellation.clone(),
+        })
+        .await?;
         Ok(RpcResponsePayload {
             status: RpcStatus::Ok,
             headers: vec![],

@@ -18,7 +18,7 @@ where it did not. Those marked **(chosen)** were not separately reviewed by the 
 |---|---|
 | G2 platform | AWS Lambda, Node 22 or later, synchronous invocation through a function URL. The handler core takes a web `Request`, so only the event adapter is Lambda-specific. **(chosen: the plan's candidate)** |
 | G2 workload authentication | Ed25519 workload key per deployment. Platform-native identity is a follow-on. |
-| G2 endpoint authentication | Delivery envelope signed by the forward (§5). IAM on the function URL is a second, independent lock that the operator turns on per deployment (Stage 3). |
+| G2 endpoint authentication | Delivery envelope signed by the forward (§5). IAM on the function URL would be a second, independent lock. **Not in v1**: the forward would have to sign with AWS credentials, and without an account (G5) nothing shows that it does so correctly. |
 | G3 target organization | New `OrgClient::toward(org)`. It removes every provider of another organization from the pool before grants are matched (§8). |
 | G3 dispatcher scope | One `OrgClient` per dispatcher grant the deployment holds; the one whose scope covers the capability is used, `Exact` before `Any`. A deployment may hold several `Exact` grants. |
 | G3 replay across a restart | No persisted nonces. After a start the forward refuses requests signed before it could have forgotten them (§3). |
@@ -235,7 +235,14 @@ address. The host has to be in the deployment's `offer` scope and allowed by the
 operator. Redirects are not followed and proxies from the environment are not used.
 The name is resolved by the forward; if **any** address is not a public one the
 delivery is refused, and the connection goes to an address that was checked. The
-operator may list hosts that may be private, and only there another port.
+operator may list hosts that may be private, and only there another port. For such a
+host the operator can name the one certificate to trust instead of the public ones.
+
+Host, scope, lease and generation are checked again for every delivery. At most 256
+deliveries run at once, and 64 for one deployment; one more is `0xF501`.
+
+**When the caller cancels or its deadline passes**, the forward closes the request. The
+function may run on.
 
 ## 6. Scopes and bearer tokens
 
@@ -338,6 +345,7 @@ in the status, in the health report, and in the reply to every lease renewal
 |---|---|
 | `OrgClient::toward(org)` | The pool is private to the facade. With credentials for a partner, `call` also considers our own providers, so the named organization would only be a label |
 | `OrgClient::reach(service)` | `query` needs the number of providers found, callable and connected without calling one. `prepare` contacts them |
+| `Mesh::serve_org_calls` and `OrgCall` | A byte handler learns neither the caller's deadline, which the delivery has to name, nor that the caller has cancelled, which ends the request (added in Stage 3) |
 | `org::ForwardRoster` | An object signed by the organization root, which the CLI signs and the forward checks |
 
 Nothing in the core, in admission, on the wire or in the leaf changes.

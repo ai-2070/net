@@ -90,7 +90,7 @@ mod serve;
 #[cfg(feature = "cortex")]
 pub use serve::{
     serve_org_bytes_node, serve_org_client_stream_bytes_node, serve_org_duplex_bytes_node,
-    serve_org_streaming_bytes_node, OrgAccess, OrgCaller, OrgHandlerError,
+    serve_org_streaming_bytes_node, OrgAccess, OrgCall, OrgCaller, OrgHandlerError,
 };
 // The two shared serve internals the subnet-exported seam reuses
 // (SUBNET_AUTH_SDK_PLAN.md §3.5): channel-defaults registration and the

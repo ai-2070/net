@@ -16,11 +16,13 @@
 //! - [`state`]: what is on disk.
 //! - [`host`]: the identities, each with its node.
 //! - [`endpoint`]: where a function may be.
+//! - [`deliver`]: bringing a call to it, once.
 //! - [`registry`]: what the deployments offer, and until when.
 //! - [`forward`]: all of it together, one request at a time.
 //! - [`server`]: the two HTTP listeners.
 
 pub mod contract;
+pub mod deliver;
 pub mod endpoint;
 pub mod forward;
 pub mod gate;

@@ -6973,6 +6973,12 @@ jobs:
           npm run build
           npm test
 
+      # The packed package in a project of its own, against a real forward and
+      # native nodes. Ignored by default because it needs the build above.
+      - name: Run the packed npm package against the forward
+        if: ${{ !cancelled() }}
+        run: cargo test -p net-mesh-serverless --test npm -- --ignored
+
   windows-security-tests:
     # The ONLY job on a Windows runner.
     #

@@ -12,14 +12,17 @@ use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use net_sdk::mesh_rpc::ServeHandle;
 use net_sdk::org::roster::{ForwardRole, ForwardRoster};
-use net_sdk::org::{OrgAccess, OrgCaller, OrgHandlerError};
+use net_sdk::org::{OrgAccess, OrgCall, OrgHandlerError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 use crate::contract::{
-    self, Access, Code, Delegate, Put, Renew, Withdraw, STATUS_ENDED, STATUS_PLATFORM_REJECTED,
+    self, Access, Caller, Code, Delegate, Put, Renew, Withdraw, STATUS_ENDED,
+    STATUS_PLATFORM_REJECTED, STATUS_UNKNOWN,
 };
+use crate::deliver::{Courier, Delivered, Parcel};
 use crate::endpoint::Endpoint;
 use crate::gate::{Gate, Headers, Sender};
 use crate::host::{Hosted, Warning};
@@ -30,6 +33,9 @@ use crate::state::{Config, Deployment, State};
 
 /// The most requests of one deployment at once, whatever its scope says.
 pub const MAX_ACTIVE_PER_DEPLOYMENT: u32 = 64;
+
+/// The most deliveries at once, whoever calls whom.
+pub const MAX_DELIVERIES: usize = 256;
 
 /// The time, Unix milliseconds.
 pub fn now_ms() -> u64 {
@@ -76,6 +82,9 @@ struct Inner {
     refused: BTreeMap<String, String>,
     workloads: HashMap<String, CredentialId>,
     offers: Mutex<Offers>,
+    courier: Courier,
+    deliveries: Semaphore,
+    deliveries_of: HashMap<String, Semaphore>,
     /// Held while the tokens are written, so that an older list does not overwrite
     /// a newer one.
     tokens: Mutex<()>,
@@ -234,7 +243,12 @@ impl Forward {
             .map_err(|e| format!("tokens.json: {e}"))?;
         let list: Option<Vec<Registration>> =
             State::read_json_if_there(&state.path("registrations.json")).map_err(text)?;
+        let courier = Courier::new(key.clone(), &config.hosts, config.max_payload_bytes)?;
+        let room = || Semaphore::new(MAX_ACTIVE_PER_DEPLOYMENT as usize);
         let forward = Self(Arc::new(Inner {
+            courier,
+            deliveries: Semaphore::new(MAX_DELIVERIES),
+            deliveries_of: hosts.keys().map(|l| (l.clone(), room())).collect(),
             state,
             config,
             key,
@@ -306,6 +320,13 @@ impl Forward {
                     .endpoint(&r.deployment, &r.capability, &live, now)
                     .is_err()
                 {
+                    // The operator or the scope has changed. Written down with the next
+                    // change, and found out again until then.
+                    tracing::warn!(deployment = %r.deployment, capability = %r.capability, "its host is not allowed any more");
+                    let _ =
+                        offers
+                            .registry
+                            .withdraw(&r.deployment, &r.capability, r.generation, now);
                     continue;
                 }
                 match self.serve(&r.deployment, &r.capability, r.generation, live.access) {
@@ -605,15 +626,8 @@ impl Forward {
         let (label, name) = (deployment.to_string(), capability.to_string());
         hosted
             .mesh
-            .serve_org_bytes(capability, access, move |caller, request| {
-                deliver(
-                    inner.clone(),
-                    label.clone(),
-                    name.clone(),
-                    generation,
-                    caller,
-                    request,
-                )
+            .serve_org_calls(capability, access, move |call| {
+                deliver(inner.clone(), label.clone(), name.clone(), generation, call)
             })
             .map_err(text)
     }
@@ -826,15 +840,22 @@ async fn deliver(
     deployment: String,
     capability: String,
     generation: u64,
-    _caller: OrgCaller,
-    _request: Bytes,
+    call: OrgCall,
 ) -> Result<Bytes, OrgHandlerError> {
-    let status = |code: u16, message: &str| OrgHandlerError::Application {
-        code,
-        message: message.to_string(),
-    };
-    let ended = || status(STATUS_ENDED, "the registration has ended");
+    let status = |code: u16, message: String| OrgHandlerError::Application { code, message };
+    let not_run = |why: &str| status(STATUS_PLATFORM_REJECTED, why.into());
+    let ended = || status(STATUS_ENDED, "the registration has ended".into());
     let inner = inner.upgrade().ok_or_else(ended)?;
+    let (Ok(_one), Ok(_one_of_these)) = (
+        inner.deliveries.try_acquire(),
+        inner.deliveries_of[&deployment].try_acquire(),
+    ) else {
+        return Err(not_run("busy"));
+    };
+    if call.body.len() > inner.config.max_payload_bytes {
+        return Err(not_run("too_large"));
+    }
+    // After the waiting, so that what ended meanwhile is not delivered.
     let now = now_ms();
     let live = inner
         .offers
@@ -843,13 +864,40 @@ async fn deliver(
         .live(&deployment, &capability, generation, now)
         .cloned()
         .ok_or_else(ended)?;
-    inner
+    let endpoint = inner
         .endpoint(&deployment, &capability, &live, now)
         .map_err(|_| ended())?;
-    Err(status(
-        STATUS_PLATFORM_REJECTED,
-        "delivery is not implemented",
-    ))
+    let latest = now + contract::MAX_DEADLINE_MS;
+    let parcel = Parcel {
+        deployment: &deployment,
+        capability: &capability,
+        generation,
+        deadline_at: call
+            .deadline_unix_ms
+            .unwrap_or(now + contract::DEFAULT_DEADLINE_MS)
+            .min(latest),
+        caller: Caller {
+            entity: hex::encode(call.caller.entity.as_bytes()),
+            acting_org: hex::encode(call.caller.acting_org.as_bytes()),
+            provider_org: hex::encode(call.caller.provider_org.as_bytes()),
+            provider: hex::encode(call.caller.provider.as_bytes()),
+        },
+        payload: &call.body,
+    };
+    let caller = parcel.caller.entity.clone();
+    let delivered = tokio::select! {
+        delivered = inner.courier.deliver(&endpoint, parcel, now) => delivered,
+        // The request ends with its connection. The function may still run.
+        () = call.cancelled() => Delivered::Unknown("the caller cancelled".into()),
+    };
+    let (outcome, result) = match delivered {
+        Delivered::Ok(body) => ("ok", Ok(body)),
+        Delivered::AppError { code, message } => ("app_error", Err(status(code, message))),
+        Delivered::NotRun(why) => ("not_run", Err(not_run(&why))),
+        Delivered::Unknown(why) => ("unknown", Err(status(STATUS_UNKNOWN, why))),
+    };
+    tracing::info!(%deployment, %capability, generation, %caller, outcome, "delivered");
+    result
 }
 
 fn registered(generation: u64, lease_until: u64, warnings: Vec<Warning>) -> Value {
