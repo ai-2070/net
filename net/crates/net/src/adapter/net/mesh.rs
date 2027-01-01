@@ -163,11 +163,13 @@ const SHUTDOWN_TASK_JOIN: Duration = Duration::from_secs(2);
 
 /// How often authenticated traffic from a peer may refresh its
 /// failure-detector record and its direct route
-/// (`note_authenticated_liveness`). Far below the 30 s default
-/// `session_timeout`, so a peer that is talking is never close to
-/// expiring; high enough that a busy peer costs a read per packet
-/// rather than a write.
-const LIVENESS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+/// (`note_authenticated_liveness`). Far below the `session_timeout`, so a
+/// peer that is talking is never close to expiring, even if its heartbeats
+/// are lost; high enough that a busy peer costs a read per packet rather
+/// than a write.
+fn liveness_refresh(session_timeout: Duration) -> Duration {
+    (session_timeout / 4).min(Duration::from_secs(1))
+}
 
 /// Max fixed-size control events packed into one batched control
 /// packet, per message type (STREAM_ACK_BATCHING B-2/B-3):
@@ -4517,6 +4519,8 @@ struct DispatchCtx {
     /// Whether inbound `CapabilityAnnouncement` packets without a
     /// signature are dropped. One that does not verify always is.
     require_signed_capabilities: bool,
+    /// See [`liveness_refresh`].
+    liveness_refresh: Duration,
     /// This node's subnet (copy of `config.subnet`).
     local_subnet: SubnetId,
     /// Policy applied to each inbound `CapabilityAnnouncement` to
@@ -35142,6 +35146,7 @@ impl MeshNode {
             first_inbound_push: self.first_inbound_push.clone(),
             msg2_copies: self.msg2_copies.clone(),
             require_signed_capabilities: self.config.require_signed_capabilities,
+            liveness_refresh: liveness_refresh(self.config.session_timeout),
             local_subnet: self.local_subnet,
             local_subnet_policy: self.local_subnet_policy.clone(),
             peer_subnets: self.peer_subnets.clone(),
@@ -37761,7 +37766,7 @@ impl MeshNode {
                 ctx.router.routing_table().refresh_ordinary_neighbour(
                     peer_node_id,
                     source,
-                    LIVENESS_REFRESH_INTERVAL,
+                    ctx.liveness_refresh,
                 );
             }
             if moved {
@@ -39435,7 +39440,7 @@ impl MeshNode {
     ///
     /// Callers pass only packets [`Self::process_local_packet`]
     /// reported as authenticated. Both refreshes are rate-limited to
-    /// one write per [`LIVENESS_REFRESH_INTERVAL`] per peer, so busy
+    /// one write per [`liveness_refresh`] per peer, so busy
     /// traffic costs a read each.
     fn note_authenticated_liveness(
         peer: u64,
@@ -39447,11 +39452,11 @@ impl MeshNode {
             peer,
             source,
             session.session_id(),
-            LIVENESS_REFRESH_INTERVAL,
+            ctx.liveness_refresh,
         );
         ctx.router
             .routing_table()
-            .refresh_authenticated_adjacency(peer, LIVENESS_REFRESH_INTERVAL);
+            .refresh_authenticated_adjacency(peer, ctx.liveness_refresh);
         Self::pay_owed_push(peer, session.session_id(), ctx);
     }
 
@@ -42770,7 +42775,15 @@ impl MeshNode {
 
                         // Drop routes whose `updated_at` is past the age
                         // limit. Small scan of the routing table; cheap.
-                        router.routing_table().sweep_stale(max_route_age);
+                        let alive = peers
+                            .iter()
+                            .filter(|peer| !has_failed(&failure_detector, *peer.key()))
+                            .filter_map(|peer| {
+                                let own = carriage::ends_at(peer.value())?;
+                                Some((*peer.key(), own))
+                            })
+                            .collect();
+                        router.routing_table().sweep_stale(max_route_age, &alive);
 
                         // Age out proximity graph edges in lockstep
                         // with the routing table. If the peer that

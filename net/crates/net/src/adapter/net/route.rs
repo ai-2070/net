@@ -18,6 +18,7 @@ pub use net_wire::route_codec::_MAX_TTL;
 
 use super::transport::PeerAddr;
 use dashmap::DashMap;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -1294,20 +1295,30 @@ impl RoutingTable {
     /// Called periodically from the heartbeat loop to keep dead routes
     /// out of the table.
     ///
+    /// The route to a neighbour that is taken for alive stays, if it sends to
+    /// the address in `alive`. It is not used while it is stale. But what the
+    /// neighbour sends only renews its route and cannot make one, so that one
+    /// which was quiet for just that long had none any more, for good.
+    ///
     /// A destination emptied here leaves the table with its last
     /// candidate: absence means "no current evidence". A conditional
     /// writer whose observation predates the sweep declines — the
     /// observation no longer resolves — and can never be wrongly
     /// admitted, because a destination re-created by fresh evidence
     /// draws a fresh never-reused token.
-    pub fn sweep_stale(&self, max_age: std::time::Duration) -> usize {
+    pub fn sweep_stale(
+        &self,
+        max_age: std::time::Duration,
+        alive: &HashMap<u64, PeerAddr>,
+    ) -> usize {
         let mut emptied = 0usize;
-        self.routes.retain(|_, dest| {
+        self.routes.retain(|id, dest| {
+            let own = alive.get(id);
             let mut dropped_here = false;
             for slot in [&mut dest.ordinary, &mut dest.protected] {
                 if slot
                     .as_ref()
-                    .is_some_and(|e| e.updated_at.elapsed() > max_age)
+                    .is_some_and(|e| e.updated_at.elapsed() > max_age && own != Some(&e.next_hop))
                 {
                     *slot = None;
                     dropped_here = true;
@@ -1820,7 +1831,7 @@ mod tests {
 
         // Sweep every route (ZERO max-age makes all stale) and clean up every
         // idle stream (idle_nanos = 0) — both counters must return to 0.
-        table.sweep_stale(std::time::Duration::ZERO);
+        table.sweep_stale(std::time::Duration::ZERO, &HashMap::new());
         assert_eq!(table.route_count(), 0);
         table.cleanup_idle_streams(0);
         assert_eq!(table.stream_count(), 0);
@@ -2127,6 +2138,37 @@ mod tests {
 
         // Rate-limited: a fresh entry is not rewritten.
         assert!(!table.refresh_ordinary_neighbour(PEER, via, Duration::from_secs(60)));
+    }
+
+    /// A neighbour that was quiet for a while, but not for so long that it is
+    /// taken for failed, has its route again with its next word.
+    #[test]
+    fn the_route_to_a_live_neighbour_outlives_the_sweep() {
+        use std::time::Duration;
+        let at = |port: u16| PeerAddr::Udp(SocketAddr::from(([127, 0, 0, 1], port)));
+        const ALIVE: u64 = 1;
+        const FAILED: u64 = 2;
+        const BEYOND: u64 = 3;
+        let table = RoutingTable::new(0x1111);
+        table.set_max_route_age(Duration::from_millis(50));
+        table.add_route(ALIVE, at(4001));
+        table.add_route(FAILED, at(4002));
+        // Another way to it, which only the nodes there can renew.
+        table.add_route(BEYOND, at(4001));
+        for id in [ALIVE, FAILED, BEYOND] {
+            table.backdate(id, Duration::from_millis(200));
+        }
+
+        let alive = HashMap::from([(ALIVE, at(4001)), (BEYOND, at(4003))]);
+        table.sweep_stale(Duration::from_millis(50), &alive);
+        assert!(table.observe(FAILED).is_none() && table.observe(BEYOND).is_none());
+        assert_eq!(
+            table.lookup(ALIVE),
+            None,
+            "it is not used while it is stale"
+        );
+        table.refresh_ordinary_neighbour(ALIVE, at(4001), Duration::ZERO);
+        assert_eq!(table.lookup(ALIVE), Some(at(4001)));
     }
 
     /// Only a frame from where the route sends renews it, and only while the
@@ -2502,7 +2544,7 @@ mod tests {
         // Sweep drops the stale CANDIDATE, and the emptied destination
         // leaves the table with it — absence means "no current
         // evidence", and nothing needs its token afterwards.
-        let emptied = table.sweep_stale(Duration::from_millis(50));
+        let emptied = table.sweep_stale(Duration::from_millis(50), &HashMap::new());
         assert_eq!(emptied, 1);
         assert_eq!(table.route_count(), 1, "only the fresh destination counts");
         assert_eq!(table.lookup(0x2222), None);
@@ -2515,7 +2557,7 @@ mod tests {
         assert!(table.routes.get(&0x3333).is_some());
 
         // A second sweep finds nothing new to empty.
-        let emptied_again = table.sweep_stale(Duration::from_millis(50));
+        let emptied_again = table.sweep_stale(Duration::from_millis(50), &HashMap::new());
         assert_eq!(emptied_again, 0);
     }
 
