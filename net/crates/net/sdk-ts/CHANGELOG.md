@@ -92,15 +92,11 @@ install time.
   a peer whose entry has not arrived. `snapshotMatches` / `filterSnapshots`
   admit only `'true'` and never a peer with no snapshot (the eligibility
   floor). Pinned by `tests/cross_lang_capability/predicate_eval_partial.json`.
-- **`capabilityParts`** on `MeshNodeConfig`: announce as signed entry parts,
-  so a set larger than one packet can be published (on by default; see
-  above).
 
 ### Changed
 
 - **A refused announce throws the typed refusal.** `announceCapabilities`
-  on a set over a budget (the tag caps, one packet with capability parts
-  off, or an entry / the per-origin budget with them on) now throws an
+  on a set over a budget (the tag caps, an entry, or the per-origin budget) now throws an
   `Error` whose message is `announce_refused:<kind>: <message>` instead of
   `capability: connection error: …`; `announceRefusalKind(err)` returns the
   kind (`too_many_tags`, `tag_too_long`, `too_many_blob_heat_tags`,
