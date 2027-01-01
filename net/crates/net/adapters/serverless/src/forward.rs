@@ -1024,20 +1024,11 @@ async fn deliver(
     let endpoint = inner
         .endpoint(&deployment, &capability, &live, now)
         .map_err(|_| ended())?;
-    // The caller's clock may be behind ours, and then its deadline looks as if it were
-    // sooner, or over. The mesh has let the call in, so it is not for us to refuse it.
-    // A caller that stops waiting says so, and that ends the request in time.
-    let deadline = call
-        .deadline_unix_ms
-        .map_or(now + contract::DEFAULT_DEADLINE_MS, |at| {
-            at.saturating_add(contract::CLOCK_TOLERANCE_MS)
-        });
-    let latest = now + contract::MAX_DEADLINE_MS;
     let parcel = Parcel {
         deployment: &deployment,
         capability: &capability,
         generation,
-        deadline_at: deadline.min(latest),
+        deadline_at: wait_until(call.deadline_unix_ms, now),
         caller: Caller {
             entity: hex::encode(call.caller.entity.as_bytes()),
             acting_org: hex::encode(call.caller.acting_org.as_bytes()),
@@ -1060,6 +1051,19 @@ async fn deliver(
     };
     tracing::info!(%deployment, %capability, generation, %caller, outcome, "delivered");
     result
+}
+
+/// How long to wait for the function, for a caller that waits until `deadline`.
+///
+/// That is a time of the caller's clock, which may be behind ours, and then it looks as
+/// if it were sooner, or over. The mesh has let the call in, so it is not for us to
+/// refuse it. A caller that stops waiting says so, and that ends the request in time.
+fn wait_until(deadline: Option<u64>, now: u64) -> u64 {
+    deadline
+        .map_or(now + contract::DEFAULT_DEADLINE_MS, |at| {
+            at.saturating_add(contract::CLOCK_TOLERANCE_MS)
+        })
+        .min(now + contract::MAX_DEADLINE_MS)
 }
 
 fn registered(generation: u64, lease_until: u64, warnings: Vec<Warning>) -> Value {
@@ -1091,4 +1095,23 @@ fn read_headers(headers: &HeaderMap) -> Result<Headers<'_>, Code> {
         signature: one(contract::H_SIGNATURE)?,
         authorization: one("authorization")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_caller_whose_clock_is_behind_gets_the_time_it_asked_for() {
+        const NOW: u64 = 1_000_000_000;
+        // It asked for 5 s, by a clock that is this much behind.
+        for behind in [0, 3_000, 6_000, 10_000] {
+            let left = wait_until(Some(NOW - behind + 5_000), NOW) - NOW;
+            assert!((5_000..=15_000).contains(&left), "{behind}: {left}");
+        }
+        assert_eq!(wait_until(None, NOW), NOW + 30_000);
+        // One that is ahead, or that asks for too much, does not get more than anybody.
+        assert_eq!(wait_until(Some(NOW + 999_999), NOW), NOW + 300_000);
+        assert_eq!(wait_until(Some(u64::MAX), NOW), NOW + 300_000);
+    }
 }

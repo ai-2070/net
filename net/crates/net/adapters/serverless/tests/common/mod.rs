@@ -418,6 +418,39 @@ impl Running {
         body: Value,
     ) -> Vec<(u16, Value)> {
         let body = body.to_string().into_bytes();
+        let (nonce, headers) = self.sign(label, path, &body);
+        let mut replies = Vec::new();
+        for _ in 0..times {
+            replies.push(self.send(path, &nonce, &headers, &body).await);
+        }
+        replies
+    }
+
+    /// Ask as `label`, and be gone as soon as the forward has begun with it.
+    pub async fn signed_and_gone(&self, label: &str, path: &str, body: Value) {
+        let body = body.to_string().into_bytes();
+        let (nonce, signed) = self.sign(label, path, &body);
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in signed {
+            headers.insert(name, value.parse().unwrap());
+        }
+        let forward = hex::encode(self.public);
+        headers.insert(contract::H_FORWARD, forward.parse().unwrap());
+        headers.insert(contract::H_NONCE, hex::encode(nonce).parse().unwrap());
+        let now = tokio::time::Instant::now();
+        let answer = self
+            .forward
+            .answer("POST", path, &headers, Ok(body.into()), now);
+        let mut answer = std::pin::pin!(answer);
+        assert!(futures::poll!(&mut answer).is_pending());
+    }
+
+    fn sign(
+        &self,
+        label: &str,
+        path: &str,
+        body: &[u8],
+    ) -> ([u8; 16], [(&'static str, String); 3]) {
         let timestamp = now_ms();
         let nonce: [u8; 16] = Identity::generate().entity_id().as_bytes()[..16]
             .try_into()
@@ -431,7 +464,7 @@ impl Running {
                 path,
                 timestamp,
                 nonce: &nonce,
-                body: &body,
+                body,
             }
             .transcript(),
         );
@@ -440,11 +473,7 @@ impl Running {
             (contract::H_TIMESTAMP, timestamp.to_string()),
             (contract::H_SIGNATURE, signature),
         ];
-        let mut replies = Vec::new();
-        for _ in 0..times {
-            replies.push(self.send(path, &nonce, &headers, &body).await);
-        }
-        replies
+        (nonce, headers)
     }
 
     pub async fn bearer(&self, token: &str, path: &str, body: Value) -> (u16, Value) {

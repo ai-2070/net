@@ -439,4 +439,13 @@ async fn a_request_is_bounded_and_health_names_nobody() {
         (f.query_code("orders", &org).await != "busy").then_some(())
     })
     .await;
+
+    // An operator who never says anything does not keep it from stopping.
+    let file: Value = State::read_json(&f.forward.state().path("operator.json")).unwrap();
+    let addr = file["addr"].as_str().unwrap();
+    let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let stopping = tokio::time::Instant::now();
+    f.stop().await;
+    assert!(stopping.elapsed() < Duration::from_secs(10));
 }

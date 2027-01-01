@@ -46,9 +46,11 @@ export const handler = createLambdaHandler({
 
 Put it behind a function URL with response streaming off and `AuthType` `NONE`. The forward does not sign requests with
 AWS credentials, so a URL with IAM in front refuses every delivery. What protects your code is the forward's own
-signature, which the handler checks before it runs anything. It does not keep others from reaching the URL: each such
-request starts the function, is refused, and costs you a little. Limit the function's concurrency, or put a rate limit
-in front, if that matters.
+signature, which the handler checks before it runs anything: nobody can forge a delivery. (Repeating a real one is
+another matter, see below.) It does not keep others from reaching the URL: each such
+request starts the function, is refused, and costs you a little. If that matters, put a rate limit in front. Limiting
+the function's concurrency bounds the cost, too, but turns real deliveries away once it is used up: their callers are
+told `refused`, and nothing is sent again.
 `createHandler` gives the same as a web handler, from
 `Request` to `Response`. [`examples`](examples) has a whole provider, a caller, and the registration.
 

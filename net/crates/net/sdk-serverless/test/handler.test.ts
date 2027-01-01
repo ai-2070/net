@@ -58,6 +58,15 @@ describe("a delivery", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it("does not run if its deadline passes while it is read", async () => {
+    const run = vi.fn<Capability>((payload) => payload);
+    // Good when it is looked at first, and over when it would run.
+    const times = [delivery.now, delivery.now + 5_000];
+    const handle = handler(run, { now: () => (times.length > 1 ? times.shift()! : times[0]!) });
+    expect(await (await handle(request(delivery))).json()).toMatchObject({ outcome: "refused", code: "deadline_too_short" });
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("has a generation that there can be", async () => {
     const run = vi.fn<Capability>((payload) => payload);
     const body = JSON.stringify({ ...(JSON.parse(delivery.body) as object), generation: -1 });

@@ -261,7 +261,7 @@ with `code`.
 
 | Reply | Outcome |
 |---|---|
-| The wrapper's, for this `call_id` | As it says. A `refused` may have an empty `call_id`, and has one from the npm handler: what it refuses it may not have been able to read |
+| The wrapper's, for this `call_id` | As it says. In a `refused`, the `call_id` may also be the empty string, because the wrapper may not have been able to read the delivery. The npm handler always leaves it empty there |
 | 403, 404, 413 or 429 without the wrapper's header | `platform_rejected`: the platform answered before the function ran |
 | The connection could not be opened | `platform_rejected` |
 | Anything else, or none in time | `unknown` |
@@ -389,8 +389,10 @@ the same. The bundle has them too if the previous one is given to the command
 
 **How long a kill takes.** A node of the organization that has applied the bundle refuses
 at once. So does a provider of a **partner** that has: it checks our certificates against
-the floors that it has of ours. Any other node accepts the identities until the bundle
-reaches it or their certificates end, which is at most what the roster allows.
+the floors that it has of ours. Any other node accepts an identity until the bundle
+reaches it or the identity's certificate ends. The forward hosts none that is valid for
+longer than the roster allows, which bounds this for what was stolen from it, and for no
+longer certificate that the organization issued to the same identity.
 
 **Renewal warnings** are as the plan's §7 says: from two thirds of the lifetime, first
 in the status, in the health report, and in the reply to every lease renewal

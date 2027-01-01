@@ -844,6 +844,11 @@ mod tests {
         }
         assert!(after.admit(&other, call("orders.a"), NOW).is_err());
 
+        // One that could not be read when it is needed is not kept until then.
+        let mut bad = saved.clone();
+        bad.last_mut().unwrap().id.pop();
+        assert_eq!(ledger().restore(&bad, NOW), Err(Code::Malformed));
+
         // Not for longer than they live.
         without.0.lock().prune(doc().expires_at);
         assert!(without.tokens().is_empty());

@@ -358,8 +358,10 @@ mesh.serve_org_duplex(service, access, handler)?;                           // d
 ```
 
 **One named organization (Rust).** A client with a partner's grant considers its own
-organization's providers too, and a call may go to either: to the one with fewer calls
-open, then to the lowest identity, and with sensing to our own ready ones first.
+organization's providers too, and a call may go to either. With sensing, our own ready
+providers come first. Without it, two connected providers are picked at random and the
+call goes to the one to which this client's node has fewer calls open; only if it has the
+same number open to all does the lowest identity decide.
 `org.toward(organization)` is the same
 client kept to the providers that `organization` owns; the others are gone before
 grants are matched. It authorizes nothing. `org.reach(service)` counts the providers

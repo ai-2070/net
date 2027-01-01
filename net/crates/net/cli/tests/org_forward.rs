@@ -13,6 +13,10 @@ fn net() -> Command {
 }
 
 fn sign(dir: &Path, extra: &[&str]) -> Command {
+    sign_as(dir, "1", extra)
+}
+
+fn sign_as(dir: &Path, serial: &str, extra: &[&str]) -> Command {
     let key = dir.join("org.toml");
     if !key.exists() {
         net()
@@ -23,7 +27,13 @@ fn sign(dir: &Path, extra: &[&str]) -> Command {
     }
     let mut command = net();
     command
-        .args(["org", "sign-forward-roster", "--serial", "1", "--forward"])
+        .args([
+            "org",
+            "sign-forward-roster",
+            "--serial",
+            serial,
+            "--forward",
+        ])
         .arg("11".repeat(32))
         .arg("--org-key")
         .arg(&key)
@@ -119,11 +129,14 @@ fn a_later_roster_keeps_the_end_of_those_who_left() {
         for name in ["roster.json", "kill.json"] {
             let _ = std::fs::remove_file(path(name));
         }
-        sign(dir.path(), &[&["--deployment", &new], extra].concat())
-            .assert()
-            .code(0);
+        let out = sign_as(dir.path(), "2", &[&["--deployment", &new], extra].concat())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
     };
-    next(&[]);
+    // Whoever forgets the last bundle is told.
+    assert!(next(&[]).contains("no --previous-kill"));
     assert!(kill("kill.json", "roster.json").status.success());
     let out = kill("kill.json", "roster-1.json");
     let why = String::from_utf8_lossy(&out.stderr);
@@ -132,7 +145,8 @@ fn a_later_roster_keeps_the_end_of_those_who_left() {
         "{why}"
     );
     let previous = path("kill-1.json");
-    next(&["--previous-kill", previous.to_str().unwrap()]);
+    let said = next(&["--previous-kill", previous.to_str().unwrap()]);
+    assert!(!said.contains("note:"), "{said}");
     for roster in ["roster.json", "roster-1.json"] {
         assert!(kill("kill.json", roster).status.success(), "{roster}");
     }

@@ -4,9 +4,10 @@
 mod common;
 
 use common::*;
+use net_serverless::contract::Access;
 use net_serverless::forward::now_ms;
-use net_serverless::registry::Registration;
-use net_serverless::scope::Verb;
+use net_serverless::registry::{Live, Registration};
+use net_serverless::scope::{CapabilityDoc, Verb};
 use net_serverless::state::State;
 use serde_json::json;
 
@@ -55,6 +56,15 @@ async fn a_registration_is_callable_until_it_is_withdrawn() {
         assert_eq!(reply["code"], code, "{capability} {host}");
     }
 
+    // A number that JavaScript does not read as what it is.
+    for (_, reply) in [
+        f.put("orders", "fn.read", 1 << 53).await,
+        f.renew("orders", "fn.read", 1 << 53).await,
+        f.withdraw("orders", "fn.read", 1 << 53).await,
+    ] {
+        assert_eq!(reply["code"], "malformed", "{reply}");
+    }
+
     // One that cannot be written down does not happen, and what stood still does.
     let file = setup.state.path("registrations.json");
     std::fs::remove_file(&file).unwrap();
@@ -82,6 +92,51 @@ async fn a_registration_is_callable_until_it_is_withdrawn() {
     // Back, under a new generation.
     assert_eq!(f.put("orders", "fn.read", 2).await.1["generation"], 3);
     until_outcome(&client, "fn.read", REACHED).await;
+
+    // Whoever asks and does not wait for the answer gets all of it done.
+    let body = json!({ "contract": 1, "capability": "fn.read", "generation": 3 });
+    f.signed_and_gone("orders", "/v1/registrations/withdraw", body)
+        .await;
+    until("nobody finds it", || async {
+        let got = outcome(&client, "fn.read").await;
+        got.contains("no authorized provider").then_some(())
+    })
+    .await;
+    let (_, reply) = f.withdraw("orders", "fn.read", 3).await;
+    assert_eq!(reply["code"], "stale_generation", "{reply}");
+}
+
+/// What stands on disk and cannot be offered is not passed over in silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_that_cannot_be_served_is_in_the_status() {
+    let org = Org::new();
+    let mut setup = Setup::new(&org);
+    let mut scope = setup.scope(&org);
+    scope.targets.push(scope.targets[0].clone());
+    scope.targets[1].capability = CapabilityDoc::Prefix("net-".into());
+    setup.add_with(&org, "orders", Some(scope), 1, DAY);
+    setup.sign(&org, 1);
+    let entry = |capability: &str| Registration {
+        deployment: "orders".into(),
+        capability: capability.into(),
+        generation: 1,
+        live: Some(Live {
+            endpoint: format!("https://{HOST}/"),
+            access: Access::SameOrg,
+            lease_until: now_ms() + 600_000,
+        }),
+    };
+    // The deployment's node serves the second one itself.
+    let list = [entry("fn.read"), entry("net-serverless.deployment")];
+    State::write_json(&setup.state.path("registrations.json"), &list).unwrap();
+    let forward = setup.open().await;
+    let status = forward.status(now_ms());
+    assert_eq!(status.not_served, ["orders net-serverless.deployment"]);
+    let health = forward.health(now_ms());
+    assert_eq!(
+        (&health["status"], &health["not_served"]),
+        (&json!("warning"), &json!(1))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -111,7 +166,7 @@ async fn a_restart_keeps_what_stands_and_ends_what_ran_out() {
     // Nobody registered anything again.
     until_outcome(&client, "fn.keeps", REACHED).await;
     let gone = outcome(&client, "fn.ends").await;
-    assert!(gone.starts_with("error org discovery: "), "{gone}");
+    assert!(gone.contains("no authorized provider"), "{gone}");
     let (_, reply) = f.renew("orders", "fn.ends", 1).await;
     assert_eq!(reply["code"], "stale_generation");
     assert_eq!(reply["current_generation"], 1);

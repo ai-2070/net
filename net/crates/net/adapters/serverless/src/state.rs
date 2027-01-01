@@ -181,6 +181,13 @@ impl State {
         );
     }
 
+    /// Whether [`Self::stage`] gave a file this name. Operators name their grants as
+    /// they like, so it takes more than [`STAGED`] somewhere in it.
+    fn is_staged(name: &str) -> bool {
+        name.rsplit_once(STAGED)
+            .is_some_and(|(_, random)| contract::hex_bytes::<8>(random).is_ok())
+    }
+
     /// Remove what a process that was killed in the middle of a write has left. Only
     /// for whoever holds the lock.
     pub(crate) fn clean(&self) {
@@ -190,7 +197,7 @@ impl State {
         }
         for dir in all {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                if entry.file_name().to_string_lossy().contains(STAGED) {
+                if entry.file_name().to_str().is_some_and(Self::is_staged) {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -443,13 +450,21 @@ mod tests {
         let orders = state.identity_dir("orders", false);
         State::create_dir(&orders).unwrap();
         for path in [
-            state.path("seen.json.tmp.1.0"),
             state.path("seen.json.tmp.0011223344556677"),
             orders.join("deployment.json.tmp.0011223344556677"),
         ] {
             std::fs::write(path, "{").unwrap();
         }
         State::write_json(&state.path("seen.json"), &1).unwrap();
+        // Somebody's own files, whatever they call them.
+        let own = [
+            "grant-a.tmp.json",
+            "grant-b.tmp.0011223344556677.json",
+            "x.tmp.1",
+        ];
+        for name in own {
+            std::fs::write(orders.join(name), "{").unwrap();
+        }
         state.clean();
         let files = |dir: &Path| -> Vec<_> {
             let all = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
@@ -458,7 +473,9 @@ mod tests {
                 .collect()
         };
         assert_eq!(files(dir.path()), ["seen.json"]);
-        assert!(files(&orders).is_empty());
+        let mut left = files(&orders);
+        left.sort();
+        assert_eq!(left, own);
     }
 
     #[test]
