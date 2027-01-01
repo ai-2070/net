@@ -45,7 +45,7 @@ impl Project {
         let package = here.join("../../sdk-serverless");
         let dir = tempfile::tempdir().unwrap();
         let npm = |at: &Path| {
-            let mut npm = Command::new("npm");
+            let mut npm = Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });
             // It has no dependencies, so this asks no registry.
             npm.current_dir(at).args(["--offline", "--ignore-scripts"]);
             npm
@@ -190,8 +190,10 @@ async fn a_native_node_calls_a_function() {
     let said: Value = serde_json::from_slice(&call("fn.echo", 5_000).await.unwrap()).unwrap();
     assert_eq!(said["said"], "hello");
     assert_eq!(said["caller"]["entity"], native.peer().entity);
+    // What the caller asked for, and what its clock may be behind.
+    let most = 5_000 + contract::CLOCK_TOLERANCE_MS;
     assert!(
-        (1_000..=5_000).contains(&said["left"].as_u64().unwrap()),
+        (most - 4_000..=most).contains(&said["left"].as_u64().unwrap()),
         "{said}"
     );
 
