@@ -430,6 +430,11 @@ impl Ledger {
         }
     }
 
+    /// Whether there is such a credential. It may have run out or be revoked.
+    pub fn knows(&self, id: &CredentialId) -> bool {
+        self.0.lock().entries.contains_key(&id.0)
+    }
+
     /// Whose workload credential `id` is, if it is one.
     pub fn deployment(&self, id: &CredentialId) -> Option<String> {
         match &self.0.lock().entries.get(&id.0)?.acts_as {

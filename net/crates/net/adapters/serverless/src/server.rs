@@ -3,6 +3,7 @@
 //! The operator comes over a loopback port of their own, which that proxy does not
 //! know, with a secret that is in the state directory.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::response::Response;
 use axum::Router;
 use http_body_util::BodyExt as _;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -29,14 +31,50 @@ use crate::state::State;
 
 /// The most requests at once.
 pub const MAX_IN_FLIGHT: usize = 256;
+/// The most bodies at once that are still on their way from one sender. Until a body is
+/// there, nobody knows whether the sender is who it says.
+pub const MAX_READING: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const OPERATOR_BYTES: u64 = 256 * 1024;
+/// The most connections to the operator's port at once.
+const OPERATORS: usize = 32;
 
 #[derive(Clone)]
 struct App {
     forward: Forward,
     room: Arc<Semaphore>,
+    reading: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// A body that is being read.
+struct Reading<'a> {
+    all: &'a Mutex<HashMap<String, usize>>,
+    sender: String,
+}
+
+impl<'a> Reading<'a> {
+    fn start(all: &'a Mutex<HashMap<String, usize>>, sender: String) -> Result<Self, Code> {
+        let mut now = all.lock();
+        let count = now.entry(sender.clone()).or_default();
+        if *count >= MAX_READING {
+            return Err(Code::Busy);
+        }
+        *count += 1;
+        Ok(Self { all, sender })
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        let mut now = self.all.lock();
+        if let Some(count) = now.get_mut(&self.sender) {
+            *count -= 1;
+            if *count == 0 {
+                now.remove(&self.sender);
+            }
+        }
+    }
 }
 
 /// What the operator may ask.
@@ -112,6 +150,7 @@ impl Server {
         let app = App {
             forward: forward.clone(),
             room: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            reading: Arc::default(),
         };
         let router = Router::new().fallback(serve).with_state(app);
         let clients = tokio::spawn(async move {
@@ -161,10 +200,21 @@ async fn serve(Shared(app): Shared<App>, request: Request) -> Response {
         // A query is not signed, so there is none.
         Err(Code::Malformed)
     } else {
-        let limit = contract::body_bytes(app.forward.config().max_payload_bytes);
-        tokio::time::timeout(READ_TIMEOUT, read(body, limit))
-            .await
-            .unwrap_or(Err(Code::DeadlineTooShort))
+        // Nobody gets to send a body, and to take their time with it, who does not at
+        // least name somebody that there is.
+        match app
+            .forward
+            .claimed_sender(&head.headers)
+            .and_then(|sender| Reading::start(&app.reading, sender))
+        {
+            Err(code) => Err(code),
+            Ok(_reading) => {
+                let limit = contract::body_bytes(app.forward.config().max_payload_bytes);
+                tokio::time::timeout(READ_TIMEOUT, read(body, limit))
+                    .await
+                    .unwrap_or(Err(Code::DeadlineTooShort))
+            }
+        }
     };
     let Reply {
         status,
@@ -216,13 +266,19 @@ fn json_response(status: u16, body: Vec<u8>) -> Response {
 }
 
 async fn operate(listener: TcpListener, forward: Forward, secret: String) {
+    // They end with this task, so that none goes on after the server has stopped.
+    let mut asks = tokio::task::JoinSet::new();
     loop {
+        while asks.try_join_next().is_some() {}
+        if asks.len() >= OPERATORS {
+            asks.join_next().await;
+        }
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
         let (forward, secret) = (forward.clone(), secret.clone());
-        tokio::spawn(async move {
+        asks.spawn(async move {
             let _ = tokio::time::timeout(READ_TIMEOUT, one_ask(stream, forward, secret)).await;
         });
     }

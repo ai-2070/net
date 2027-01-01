@@ -371,6 +371,13 @@ impl Forward {
         &self.0.state
     }
 
+    /// Who claims to send a request with these headers, to be asked before its body is
+    /// read. It proves nothing yet.
+    pub fn claimed_sender(&self, headers: &HeaderMap) -> Result<String, Code> {
+        let inner = &self.0;
+        inner.gate.claimed(&read_headers(headers)?, &inner.ledger)
+    }
+
     /// Answer a request whose headers were there at `received`. `body` is an error if
     /// it could not be read within its bound.
     pub async fn answer(

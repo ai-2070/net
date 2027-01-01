@@ -499,6 +499,15 @@ impl Running {
         (n("found"), n("callable"), n("connected"))
     }
 
+    /// What a query by `label` is refused for, or nothing.
+    pub async fn query_code(&self, label: &str, org: &Org) -> String {
+        let body = json!({
+            "contract": CONTRACT, "organization": org.hex(), "capability": "fn.a",
+        });
+        let (_, r) = self.signed(label, "/v1/query", body).await;
+        r["code"].as_str().unwrap_or("").to_string()
+    }
+
     pub async fn put(&self, label: &str, capability: &str, replaces: u64) -> (u16, Value) {
         self.put_with(label, capability, replaces, "same_org", HOST)
             .await

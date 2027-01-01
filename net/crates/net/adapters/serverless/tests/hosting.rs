@@ -11,6 +11,7 @@ use net_sdk::org::DispatcherScope;
 use net_serverless::contract::{self, CONTRACT};
 use net_serverless::forward::{now_ms, Forward};
 use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt as _;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_what_the_roster_lists_is_hosted_and_the_rest_says_why() {
@@ -315,6 +316,7 @@ async fn a_request_is_bounded_and_health_names_nobody() {
     let mut setup = Setup::new(&org);
     setup.config.max_payload_bytes = 1024;
     setup.add(&org, "orders");
+    setup.add(&org, "other");
     setup.sign(&org, 1);
     let f = setup.start().await;
     let addr = f.server.addr;
@@ -341,6 +343,13 @@ async fn a_request_is_bounded_and_health_names_nobody() {
     let nonce = format!("{json_type}x-net-nonce: {}\r\n", "ab".repeat(16));
     let forward = format!("x-net-forward: {}\r\n", hex::encode(f.public));
     let long = "x".repeat(20 * 1024);
+    let orders = format!("{nonce}{forward}x-net-deployment: orders\r\n");
+    let nobody = format!("{nonce}{forward}x-net-deployment: nobody\r\n");
+    let guessed = format!(
+        "{nonce}{forward}authorization: Bearer nsb1.{}.{}\r\n",
+        "A".repeat(43),
+        "A".repeat(43)
+    );
     let cases = [
         (post("/v1/invoke", "", 2), vec![b'{'; 2], "malformed"),
         (
@@ -349,10 +358,17 @@ async fn a_request_is_bounded_and_health_names_nobody() {
             "malformed",
         ),
         (
-            post("/v1/invoke", json_type, 60_000),
+            post("/v1/invoke", &orders, 60_000),
             vec![b'{'; 60_000],
             "too_large",
         ),
+        // These are answered without their bodies, which never come.
+        (
+            post("/v1/invoke", &nobody, 1_000),
+            vec![],
+            "unauthenticated",
+        ),
+        (post("/v1/invoke", &guessed, 1_000), vec![], "wrong_forward"),
         (
             post("/v1/invoke", &format!("{json_type}x-a: {long}\r\n"), 2),
             vec![b'{'; 2],
@@ -388,4 +404,27 @@ async fn a_request_is_bounded_and_health_names_nobody() {
         let reply: Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(reply["code"], code, "{}", &head[..head.len().min(200)]);
     }
+
+    // Somebody who names a deployment and never sends the bodies is in its way, and in
+    // nobody else's.
+    let mut slow = vec![];
+    for _ in 0..net_serverless::server::MAX_READING {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = post("/v1/invoke", &orders, 1_000);
+        stream
+            .write_all(format!("{head}\r\n{{").as_bytes())
+            .await
+            .unwrap();
+        slow.push(stream);
+    }
+    until("they are all being read", || async {
+        (f.query_code("orders", &org).await == "busy").then_some(())
+    })
+    .await;
+    assert_ne!(f.query_code("other", &org).await, "busy");
+    drop(slow);
+    until("they are gone", || async {
+        (f.query_code("orders", &org).await != "busy").then_some(())
+    })
+    .await;
 }

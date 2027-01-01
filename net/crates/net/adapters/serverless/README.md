@@ -33,7 +33,9 @@ members may connect, and `hosts` that functions may be on. Nothing is allowed th
 default.
 
 The forward listens on loopback without TLS. Put a proxy that ends TLS in front of it,
-and give that proxy the forward's port only.
+and give that proxy the forward's port only. Let it buffer request bodies, as most do by
+default: a signature can be checked only once the whole body is there, so up to 64
+bodies for each deployment may be on their way from somebody who merely knows its name.
 
 To **call**, a deployment needs a dispatcher grant, and for a partner's capability the
 partner's grant too (`grant-NAME.json` with `audience-NAME.key`). Membership alone lets it

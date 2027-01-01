@@ -112,6 +112,29 @@ impl Gate {
         contract::hex_bytes(headers.nonce.ok_or(Code::Malformed)?)
     }
 
+    /// Who claims to have sent this, as far as it can be told before the body is there:
+    /// a token that exists, or a deployment whose signature has yet to be checked.
+    pub fn claimed(&self, headers: &Headers<'_>, ledger: &Ledger) -> Result<String, Code> {
+        if headers.forward.map(contract::key) != Some(Ok(self.forward)) {
+            return Err(Code::WrongForward);
+        }
+        match (headers.authorization, headers.deployment) {
+            (Some(header), None) => {
+                let token = header
+                    .strip_prefix("Bearer ")
+                    .ok_or(Code::Unauthenticated)?;
+                let id = ledger.read_token(token)?;
+                // No label looks like this.
+                ledger
+                    .knows(&id)
+                    .then(|| format!("token {id}"))
+                    .ok_or(Code::Unauthenticated)
+            }
+            (None, Some(label)) if self.signers.lock().contains_key(label) => Ok(label.to_string()),
+            _ => Err(Code::Unauthenticated),
+        }
+    }
+
     /// Find out who sent this.
     pub fn check(
         &self,
