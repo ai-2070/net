@@ -71,7 +71,7 @@ jobs:
       - name: Install wasm-bindgen-cli 0.2.130
         uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli@0.2.131
+          tool: wasm-bindgen-cli@0.2.132
 
       - name: Build the leaf bundle
         working-directory: net/crates/net/leaf
